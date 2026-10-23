@@ -1,0 +1,850 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 17:19:55 -0600
+Subject: [PATCH 8/9] gfx: sdl_chutney video driver
+
+The Miyoo Mini has no GPU; its SoC's 2D engine copies, scales, turns by
+quarter turns, converts and alpha-blends, and SDL3's chutney renderer
+hands it those operations, presenting by page flips on chutney_drm. The
+driver draws everything through that renderer in a window of the panel
+mode's size, so each frame lands in the page that goes up. The core's
+frame is a texture in its own format, scaled nearest or, smoothed, as
+sharp bilinear: a whole-number nearest upscale no larger than the output
+into a render target and a bilinear scale from it. Core rotation is a
+turned copy. RGUI's frame (RGB565, as for the other SDL handheld
+drivers), input overlays blended with their opacity, and on-screen
+messages in RetroArch's bitmap font are textures too. Every texture is
+at least 128x128, the size below which the renderer stays on the CPU.
+Clearing is engine time, so pages are cleared only after a change
+outside the game picture (three, one per page). The renderer does not
+wait for the engine, but writing a texture waits for the engine to
+finish reading it, so the core's frames alternate between two textures.
+Play time stops while the menu is open, as with Onion's driver.
+---
+ Makefile.common               |   3 +-
+ gfx/drivers/sdl_chutney_gfx.c | 779 ++++++++++++++++++++++++++++++++++
+ gfx/video_driver.c            |   3 +
+ gfx/video_driver.h            |   1 +
+ menu/drivers/rgui.c           |   1 +
+ 5 files changed, 786 insertions(+), 1 deletion(-)
+ create mode 100644 gfx/drivers/sdl_chutney_gfx.c
+
+diff --git a/Makefile.common b/Makefile.common
+index 918de8d..227b7f6 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -1656,7 +1656,8 @@ else ifeq ($(HAVE_SDL_DINGUX), 1)
+ endif
+ 
+ ifeq ($(HAVE_SDL3), 1)
+-   OBJ += input/drivers/sdl_chutney_input.o \
++   OBJ += gfx/drivers/sdl_chutney_gfx.o \
++          input/drivers/sdl_chutney_input.o \
+           input/drivers_joypad/sdl_chutney_joypad.o
+    DEF_FLAGS += $(SDL3_CFLAGS)
+    LIBS += $(SDL3_LIBS)
+diff --git a/gfx/drivers/sdl_chutney_gfx.c b/gfx/drivers/sdl_chutney_gfx.c
+new file mode 100644
+index 0000000..99c2738
+--- /dev/null
++++ b/gfx/drivers/sdl_chutney_gfx.c
+@@ -0,0 +1,761 @@
++/*  RetroArch - A frontend for libretro.
++ *
++ *  RetroArch is free software: you can redistribute it and/or modify it under the terms
++ *  of the GNU General Public License as published by the Free Software Found-
++ *  ation, either version 3 of the License, or (at your option) any later version.
++ *
++ *  RetroArch is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
++ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
++ *  PURPOSE.  See the GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License along with RetroArch.
++ *  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/* The Miyoo Mini's video driver, on SDL3's chutney renderer: no GPU, the
++ * SoC's 2D engine does the copies, scaling, turns and blends.
++ *
++ * Footguns:
++ * - The engine's filter is one setting per device; the renderer sets it
++ *   from each texture's scale mode before each scaled copy.
++ * - Textures under 128x128 are scaled on the CPU into write-combined
++ *   memory, so every texture here is at least that, drawn from a sub-rect.
++ * - Pages are reused every third present and keep what was drawn there: a
++ *   change outside the game picture clears the next three pages; overlays
++ *   clear every page.
++ * - Writing a texture waits for the engine to finish reading it, so the
++ *   core's frames alternate between two textures. */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include <SDL3/SDL.h>
++
++#include <retro_inline.h>
++#include <encodings/utf.h>
++#include <formats/image.h>
++#include <features/features_cpu.h>
++#include <string/stdstring.h>
++
++#ifdef HAVE_CONFIG_H
++#include "../../config.h"
++#endif
++
++#ifdef HAVE_MENU
++#include "../../menu/menu_driver.h"
++#endif
++
++#include "../video_driver.h"
++#include "../drivers_font_renderer/bitmap.h"
++#include "../../configuration.h"
++#include "../../retroarch.h"
++#include "../../verbosity.h"
++
++#define CHUTNEY_RENDERER       "chutney"
++#define CHUTNEY_MIN_TEX        128   /* the renderer's engine threshold, per side */
++#define CHUTNEY_FF_FRAME_USEC  16667 /* one panel refresh */
++#define CHUTNEY_OSD_LINES      3
++#define CHUTNEY_OSD_SCALE      2
++#define CHUTNEY_OSD_MARGIN     4
++#define CHUTNEY_PAGES          3   /* the video driver's */
++
++typedef struct
++{
++   SDL_Texture *tex;
++   unsigned w, h;
++   SDL_PixelFormat format;
++} chutney_tex_t;
++
++typedef struct
++{
++   chutney_tex_t tex;
++   float x, y, w, h;         /* normalised to the screen or the viewport */
++   float alpha;
++} chutney_overlay_t;
++
++typedef struct
++{
++   SDL_Window *window;
++   SDL_Renderer *renderer;
++   unsigned screen_w, screen_h;
++
++   chutney_tex_t frame[2];   /* the core's frames in turn, each in its top-left */
++   unsigned frame_cur;       /* the one holding the latest */
++   unsigned content_w, content_h;
++   bool rgb32;
++   chutney_tex_t prescale;   /* sharp bilinear: the frame times a whole number */
++
++   chutney_tex_t menu;
++   unsigned menu_w, menu_h;
++   bool menu_active;
++
++   chutney_tex_t osd;
++   unsigned osd_h;           /* the rows of it the text takes */
++   char osd_msg[256];
++   bitmapfont_lut_t *osd_font;
++   uint32_t osd_color;
++
++   chutney_overlay_t *overlays;
++   unsigned overlay_count;
++   bool overlay_enable;
++   bool overlay_full_screen;
++
++   struct video_viewport vp;
++   unsigned rotation;        /* RetroArch's, quarter turns counter-clockwise */
++   bool smooth;
++   bool keep_aspect;
++   bool should_resize;
++   bool quitting;
++   unsigned clear_pages;     /* pages still to clear after a change */
++   retro_time_t last_frame_time;
++} chutney_video_t;
++
++static void chutney_tex_free(chutney_tex_t *t)
++{
++   if (t->tex)
++      SDL_DestroyTexture(t->tex);
++   memset(t, 0, sizeof(*t));
++}
++
++/* A texture of at least w x h, and at least the engine's threshold. */
++static bool chutney_tex_ensure(chutney_video_t *vid, chutney_tex_t *t,
++      unsigned w, unsigned h, SDL_PixelFormat format, SDL_TextureAccess access)
++{
++   w = MAX(w, CHUTNEY_MIN_TEX);
++   h = MAX(h, CHUTNEY_MIN_TEX);
++   if (t->tex && t->w >= w && t->h >= h && t->format == format)
++      return true;
++   chutney_tex_free(t);
++   t->tex = SDL_CreateTexture(vid->renderer, format, access, (int)w, (int)h);
++   if (!t->tex)
++   {
++      RARCH_ERR("[SDL chutney]: texture %ux%u: %s\n", w, h, SDL_GetError());
++      return false;
++   }
++   t->w      = w;
++   t->h      = h;
++   t->format = format;
++   return true;
++}
++
++static void chutney_update_viewport(chutney_video_t *vid)
++{
++   vid->vp.full_width  = vid->screen_w;
++   vid->vp.full_height = vid->screen_h;
++   video_driver_update_viewport(&vid->vp, false, vid->keep_aspect);
++   vid->should_resize  = false;
++   vid->clear_pages    = CHUTNEY_PAGES;
++}
++
++/* The rect a texture drawn turned by vid->rotation must be given for it to
++ * cover the viewport: the viewport's own, sides swapped for a quarter turn,
++ * about the same center. */
++static SDL_FRect chutney_unturned_rect(const chutney_video_t *vid)
++{
++   SDL_FRect r;
++   float cx = vid->vp.x + vid->vp.width  / 2.0f;
++   float cy = vid->vp.y + vid->vp.height / 2.0f;
++   r.w      = (vid->rotation & 1) ? vid->vp.height : vid->vp.width;
++   r.h      = (vid->rotation & 1) ? vid->vp.width  : vid->vp.height;
++   r.x      = cx - r.w / 2.0f;
++   r.y      = cy - r.h / 2.0f;
++   return r;
++}
++
++static void chutney_draw_frame(chutney_video_t *vid)
++{
++   SDL_FRect src = { 0, 0, (float)vid->content_w, (float)vid->content_h };
++   SDL_FRect dst = chutney_unturned_rect(vid);
++   /* RetroArch turns counter-clockwise, SDL clockwise */
++   double angle  = (double)((4 - vid->rotation) % 4) * 90.0;
++   SDL_Texture *tex = vid->frame[vid->frame_cur].tex;
++   unsigned k    = 0;
++
++   if (!tex || !vid->content_w || !vid->content_h)
++      return;
++
++   /* Sharp bilinear: a whole-number nearest upscale on the engine, at most
++    * the output size (at most 4x), then a bilinear scale for the rest */
++   if (vid->smooth)
++   {
++      float ratio = MIN(dst.w / vid->content_w, dst.h / vid->content_h);
++      k           = (unsigned)SDL_floorf(ratio);
++      if (k > 4)
++         k = 4;
++   }
++   if (k >= 2 && chutney_tex_ensure(vid, &vid->prescale,
++            vid->content_w * k, vid->content_h * k,
++            SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_TARGET))
++   {
++      SDL_FRect up = { 0, 0, (float)(vid->content_w * k), (float)(vid->content_h * k) };
++      SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
++      SDL_SetRenderTarget(vid->renderer, vid->prescale.tex);
++      SDL_RenderTexture(vid->renderer, tex, &src, &up);
++      SDL_SetRenderTarget(vid->renderer, NULL);
++      tex = vid->prescale.tex;
++      src = up;
++      SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
++   }
++   else
++      SDL_SetTextureScaleMode(tex, vid->smooth
++            ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
++
++   if (angle == 0.0)
++      SDL_RenderTexture(vid->renderer, tex, &src, &dst);
++   else
++      SDL_RenderTextureRotated(vid->renderer, tex, &src, &dst,
++            angle, NULL, SDL_FLIP_NONE);
++}
++
++static void chutney_upload_frame(chutney_video_t *vid, const void *frame,
++      unsigned width, unsigned height, unsigned pitch)
++{
++   SDL_Rect rect = { 0, 0, (int)width, (int)height };
++   SDL_PixelFormat format = vid->rgb32
++      ? SDL_PIXELFORMAT_XRGB8888 : SDL_PIXELFORMAT_RGB565;
++
++   chutney_tex_t *t;
++
++   vid->frame_cur ^= 1;
++   t = &vid->frame[vid->frame_cur];
++   if (!chutney_tex_ensure(vid, t, width, height, format,
++            SDL_TEXTUREACCESS_STREAMING))
++      return;
++   SDL_UpdateTexture(t->tex, &rect, frame, (int)pitch);
++   if (width != vid->content_w || height != vid->content_h)
++   {
++      vid->content_w     = width;
++      vid->content_h     = height;
++      vid->should_resize = true;
++   }
++}
++
++static void chutney_osd_render(chutney_video_t *vid, const char *msg)
++{
++   const unsigned glyph_w = FONT_WIDTH_STRIDE * CHUTNEY_OSD_SCALE;
++   const unsigned line_h  = FONT_HEIGHT_STRIDE * CHUTNEY_OSD_SCALE;
++   const unsigned per_line = (vid->screen_w - 2 * CHUTNEY_OSD_MARGIN) / glyph_w;
++   unsigned w = vid->screen_w, h = CHUTNEY_OSD_LINES * line_h + 2;
++   unsigned col = 0, line = 0;
++   const char *str = msg;
++   uint32_t *pixels;
++   void *locked;
++   int pitch;
++
++   if (!vid->osd_font || !chutney_tex_ensure(vid, &vid->osd, w, h,
++            SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING))
++      return;
++   if (!SDL_LockTexture(vid->osd.tex, NULL, &locked, &pitch))
++      return;
++   pixels = (uint32_t*)locked;
++   memset(pixels, 0, (size_t)pitch * vid->osd.h);
++   vid->osd_h = h;
++
++   while (*str && line < CHUTNEY_OSD_LINES)
++   {
++      uint32_t symbol = utf8_walk(&str);
++      unsigned i, j, x0, y0;
++      bool *lut;
++
++      if (symbol == '\n' || col >= per_line)
++      {
++         col = 0;
++         if (++line >= CHUTNEY_OSD_LINES)
++            break;
++         if (symbol == '\n')
++            continue;
++      }
++      if (symbol == 339) /* Latin small ligature oe */
++         symbol = 156;
++      if (symbol == 338) /* Latin capital ligature oe */
++         symbol = 140;
++      if (symbol > vid->osd_font->glyph_max)
++         symbol = '?';
++
++      x0  = CHUTNEY_OSD_MARGIN + col * glyph_w;
++      y0  = line * line_h;
++      lut = vid->osd_font->lut[symbol];
++      for (j = 0; j < FONT_HEIGHT; j++)
++         for (i = 0; i < FONT_WIDTH; i++)
++         {
++            unsigned dx, dy;
++            if (!lut[i + j * FONT_WIDTH])
++               continue;
++            for (dy = 0; dy < CHUTNEY_OSD_SCALE + 1; dy++)
++               for (dx = 0; dx < CHUTNEY_OSD_SCALE + 1; dx++)
++               {
++                  unsigned x = x0 + i * CHUTNEY_OSD_SCALE + dx;
++                  unsigned y = y0 + j * CHUTNEY_OSD_SCALE + dy;
++                  uint32_t *p = (uint32_t*)((uint8_t*)pixels + y * pitch) + x;
++                  /* the glyph's own pixels win over a neighbour's shadow */
++                  if (dx < CHUTNEY_OSD_SCALE && dy < CHUTNEY_OSD_SCALE)
++                     *p = vid->osd_color;
++                  else if (*p != vid->osd_color)
++                     *p = 0xFF000000;
++               }
++         }
++      col++;
++   }
++   SDL_UnlockTexture(vid->osd.tex);
++}
++
++static void chutney_draw_osd(chutney_video_t *vid, const char *msg)
++{
++   SDL_FRect src, r;
++   if (string_is_empty(msg))
++   {
++      if (vid->osd_msg[0])
++         vid->clear_pages = CHUTNEY_PAGES;
++      vid->osd_msg[0] = '\0';
++      return;
++   }
++   if (!string_is_equal(msg, vid->osd_msg))
++   {
++      vid->clear_pages = CHUTNEY_PAGES;
++      strlcpy(vid->osd_msg, msg, sizeof(vid->osd_msg));
++      chutney_osd_render(vid, msg);
++   }
++   if (!vid->osd.tex)
++      return;
++   src.x = src.y = 0;
++   src.w = (float)vid->screen_w;
++   src.h = (float)vid->osd_h;
++   r     = src;
++   r.y   = (float)vid->screen_h - CHUTNEY_OSD_MARGIN - r.h;
++   SDL_RenderTexture(vid->renderer, vid->osd.tex, &src, &r);
++}
++
++static void chutney_draw_menu(chutney_video_t *vid)
++{
++   SDL_FRect src = { 0, 0, (float)vid->menu_w, (float)vid->menu_h };
++   if (!vid->menu.tex || !vid->menu_w || !vid->menu_h)
++      return;
++   SDL_SetTextureScaleMode(vid->menu.tex, SDL_SCALEMODE_NEAREST);
++   SDL_RenderTexture(vid->renderer, vid->menu.tex, &src, NULL);
++}
++
++static void sdl_chutney_set_texture_frame(void *data, const void *frame,
++      bool rgb32, unsigned width, unsigned height, float alpha)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   SDL_Rect rect        = { 0, 0, (int)width, (int)height };
++   SDL_PixelFormat format = rgb32
++      ? SDL_PIXELFORMAT_XRGB8888 : SDL_PIXELFORMAT_RGB565;
++
++   if (!vid || !frame || !chutney_tex_ensure(vid, &vid->menu, width, height,
++            format, SDL_TEXTUREACCESS_STREAMING))
++      return;
++   SDL_UpdateTexture(vid->menu.tex, &rect, frame,
++         (int)(width * (rgb32 ? 4 : 2)));
++   vid->menu_w = width;
++   vid->menu_h = height;
++}
++
++/* Play time stops while the menu is up. */
++static void sdl_chutney_set_texture_enable(void *data, bool state,
++      bool full_screen)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (!vid || vid->menu_active == state)
++      return;
++   vid->menu_active = state;
++   vid->clear_pages = CHUTNEY_PAGES;
++   if (system(state ? "playActivity stop_all &" : "playActivity resume &") != 0)
++      RARCH_WARN("[SDL chutney]: playActivity failed.\n");
++}
++
++#ifdef HAVE_OVERLAY
++static void chutney_overlays_free(chutney_video_t *vid)
++{
++   unsigned i;
++   for (i = 0; i < vid->overlay_count; i++)
++      chutney_tex_free(&vid->overlays[i].tex);
++   free(vid->overlays);
++   vid->overlays      = NULL;
++   vid->overlay_count = 0;
++}
++
++static void chutney_draw_overlays(chutney_video_t *vid)
++{
++   unsigned i;
++   float bx = vid->overlay_full_screen ? 0 : vid->vp.x;
++   float by = vid->overlay_full_screen ? 0 : vid->vp.y;
++   float bw = vid->overlay_full_screen ? vid->screen_w : vid->vp.width;
++   float bh = vid->overlay_full_screen ? vid->screen_h : vid->vp.height;
++
++   for (i = 0; i < vid->overlay_count; i++)
++   {
++      chutney_overlay_t *o = &vid->overlays[i];
++      SDL_FRect dst;
++      if (!o->tex.tex || o->alpha <= 0.0f)
++         continue;
++      dst.x = bx + o->x * bw;
++      dst.y = by + o->y * bh;
++      dst.w = o->w * bw;
++      dst.h = o->h * bh;
++      SDL_SetTextureAlphaModFloat(o->tex.tex, o->alpha);
++      SDL_RenderTexture(vid->renderer, o->tex.tex, NULL, &dst);
++   }
++}
++
++static void sdl_chutney_overlay_enable(void *data, bool state)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid)
++      vid->overlay_enable = state;
++}
++
++static bool sdl_chutney_overlay_load(void *data,
++      const void *image_data, unsigned num_images)
++{
++   unsigned i;
++   chutney_video_t *vid = (chutney_video_t*)data;
++   const struct texture_image *images = (const struct texture_image*)image_data;
++
++   if (!vid)
++      return false;
++   chutney_overlays_free(vid);
++   if (!(vid->overlays = (chutney_overlay_t*)calloc(num_images,
++               sizeof(*vid->overlays))))
++      return false;
++   vid->overlay_count = num_images;
++
++   for (i = 0; i < num_images; i++)
++   {
++      chutney_overlay_t *o = &vid->overlays[i];
++      SDL_Texture *tex = SDL_CreateTexture(vid->renderer,
++            SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC,
++            (int)images[i].width, (int)images[i].height);
++      o->x = o->y = 0.0f;
++      o->w = o->h = o->alpha = 1.0f;
++      if (!tex)
++         continue;
++      SDL_UpdateTexture(tex, NULL, images[i].pixels,
++            (int)(images[i].width * sizeof(uint32_t)));
++      SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
++      SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
++      o->tex.tex    = tex;
++      o->tex.w      = images[i].width;
++      o->tex.h      = images[i].height;
++      o->tex.format = SDL_PIXELFORMAT_ARGB8888;
++   }
++   return true;
++}
++
++static void sdl_chutney_overlay_tex_geom(void *data, unsigned idx,
++      float x, float y, float w, float h) { }
++
++static void sdl_chutney_overlay_vertex_geom(void *data, unsigned idx,
++      float x, float y, float w, float h)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (!vid || idx >= vid->overlay_count)
++      return;
++   vid->overlays[idx].x = x;
++   vid->overlays[idx].y = y;
++   vid->overlays[idx].w = w;
++   vid->overlays[idx].h = h;
++}
++
++static void sdl_chutney_overlay_full_screen(void *data, bool enable)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid)
++      vid->overlay_full_screen = enable;
++}
++
++static void sdl_chutney_overlay_set_alpha(void *data, unsigned idx, float mod)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid && idx < vid->overlay_count)
++      vid->overlays[idx].alpha = mod;
++}
++
++static const video_overlay_interface_t sdl_chutney_overlay = {
++   sdl_chutney_overlay_enable,
++   sdl_chutney_overlay_load,
++   sdl_chutney_overlay_tex_geom,
++   sdl_chutney_overlay_vertex_geom,
++   sdl_chutney_overlay_full_screen,
++   sdl_chutney_overlay_set_alpha,
++};
++
++static void sdl_chutney_get_overlay_interface(void *data,
++      const video_overlay_interface_t **iface)
++{
++   *iface = &sdl_chutney_overlay;
++}
++#endif
++
++static void sdl_chutney_gfx_free(void *data)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (!vid)
++      return;
++#ifdef HAVE_OVERLAY
++   chutney_overlays_free(vid);
++#endif
++   chutney_tex_free(&vid->frame[0]);
++   chutney_tex_free(&vid->frame[1]);
++   chutney_tex_free(&vid->prescale);
++   chutney_tex_free(&vid->menu);
++   chutney_tex_free(&vid->osd);
++   if (vid->renderer)
++      SDL_DestroyRenderer(vid->renderer);
++   if (vid->window)
++      SDL_DestroyWindow(vid->window);
++   SDL_QuitSubSystem(SDL_INIT_VIDEO);
++   if (vid->osd_font)
++      bitmapfont_free_lut(vid->osd_font);
++   free(vid);
++}
++
++static void *sdl_chutney_gfx_init(const video_info_t *video,
++      input_driver_t **input, void **input_data)
++{
++   const SDL_DisplayMode *mode;
++   chutney_video_t *vid = NULL;
++   settings_t *settings = config_get_ptr();
++   const char *joypad   = settings->arrays.input_joypad_driver;
++
++   if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
++   {
++      RARCH_ERR("[SDL chutney]: SDL video: %s\n", SDL_GetError());
++      return NULL;
++   }
++   if (!(vid = (chutney_video_t*)calloc(1, sizeof(*vid))))
++      return NULL;
++
++   if (!(mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())))
++   {
++      RARCH_ERR("[SDL chutney]: no display mode: %s\n", SDL_GetError());
++      goto error;
++   }
++   vid->screen_w = (unsigned)mode->w;
++   vid->screen_h = (unsigned)mode->h;
++
++   /* the mode's size: the renderer draws in the page itself */
++   if (!(vid->window = SDL_CreateWindow("RetroArch",
++               mode->w, mode->h, 0)))
++   {
++      RARCH_ERR("[SDL chutney]: window: %s\n", SDL_GetError());
++      goto error;
++   }
++   if (!(vid->renderer = SDL_CreateRenderer(vid->window, CHUTNEY_RENDERER)))
++   {
++      RARCH_ERR("[SDL chutney]: the %s renderer: %s\n",
++            CHUTNEY_RENDERER, SDL_GetError());
++      goto error;
++   }
++   SDL_SetRenderDrawColor(vid->renderer, 0, 0, 0, 255);
++   video_driver_set_size(vid->screen_w, vid->screen_h);
++   RARCH_LOG("[SDL chutney]: %ux%u.\n", vid->screen_w, vid->screen_h);
++
++   vid->rgb32       = video->rgb32;
++   vid->smooth      = video->smooth;
++   vid->keep_aspect = video->force_aspect;
++   vid->rotation    = retroarch_get_rotation() % 4;
++   chutney_update_viewport(vid);
++
++   vid->osd_font  = bitmapfont_get_lut();
++   vid->osd_color = 0xFF000000
++      | ((uint32_t)(settings->floats.video_msg_color_r * 255.0f + 0.5f) & 0xFF) << 16
++      | ((uint32_t)(settings->floats.video_msg_color_g * 255.0f + 0.5f) & 0xFF) << 8
++      | ((uint32_t)(settings->floats.video_msg_color_b * 255.0f + 0.5f) & 0xFF);
++
++   if (input && input_data)
++   {
++      *input_data = input_driver_init_wrap(&input_sdl_chutney, joypad);
++      *input      = *input_data ? &input_sdl_chutney : NULL;
++   }
++   return vid;
++
++error:
++   sdl_chutney_gfx_free(vid);
++   return NULL;
++}
++
++static bool sdl_chutney_gfx_frame(void *data, const void *frame,
++      unsigned width, unsigned height, uint64_t frame_count,
++      unsigned pitch, const char *msg, video_frame_info_t *video_info)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++#ifdef HAVE_MENU
++   bool menu_is_alive   = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE)
++      ? true : false;
++#endif
++
++   /* a frame the core skipped: the last one stays on screen */
++   if (!vid || (!frame && !vid->menu_active))
++      return true;
++
++   /* The panel shows 60 frames a second; fast-forward's others are
++    * dropped before they cost the engine anything. */
++   if (video_info->input_driver_nonblock_state)
++   {
++      retro_time_t now = cpu_features_get_time_usec();
++      if (now - vid->last_frame_time < CHUTNEY_FF_FRAME_USEC)
++         return true;
++      vid->last_frame_time = now;
++   }
++
++#ifdef HAVE_MENU
++   menu_driver_frame(menu_is_alive, video_info);
++#endif
++
++   if (frame && !vid->menu_active)
++      chutney_upload_frame(vid, frame, width, height, pitch);
++   if (vid->should_resize)
++      chutney_update_viewport(vid);
++
++#ifdef HAVE_OVERLAY
++   if (vid->overlay_enable && vid->overlay_count)
++      vid->clear_pages = CHUTNEY_PAGES;
++#endif
++   if (vid->clear_pages)
++   {
++      SDL_RenderClear(vid->renderer);
++      vid->clear_pages--;
++   }
++   if (vid->menu_active)
++      chutney_draw_menu(vid);
++   else
++   {
++      chutney_draw_frame(vid);
++#ifdef HAVE_OVERLAY
++      if (vid->overlay_enable)
++         chutney_draw_overlays(vid);
++#endif
++   }
++   chutney_draw_osd(vid, msg);
++   SDL_RenderPresent(vid->renderer);
++   return true;
++}
++
++static void sdl_chutney_gfx_set_nonblock_state(void *data, bool toggle,
++      bool adaptive_vsync_enabled, unsigned swap_interval) { }
++
++static bool sdl_chutney_gfx_alive(void *data)
++{
++   SDL_Event event;
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (!vid)
++      return false;
++   SDL_PumpEvents();
++   while (SDL_PeepEvents(&event, 1, SDL_GETEVENT,
++            SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0)
++      vid->quitting = true;
++   return !vid->quitting;
++}
++
++static bool sdl_chutney_gfx_focus(void *data) { return true; }
++static bool sdl_chutney_gfx_suppress_screensaver(void *data, bool enable) { return false; }
++static bool sdl_chutney_gfx_has_windowed(void *data) { return false; }
++static bool sdl_chutney_gfx_set_shader(void *data,
++      enum rarch_shader_type type, const char *path) { return false; }
++
++static void sdl_chutney_gfx_set_rotation(void *data, unsigned rotation)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid)
++   {
++      vid->rotation      = rotation % 4;
++      vid->should_resize = true;
++   }
++}
++
++static void sdl_chutney_gfx_viewport_info(void *data,
++      struct video_viewport *vp)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid)
++      *vp = vid->vp;
++}
++
++static uint32_t sdl_chutney_get_flags(void *data) { return 0; }
++static float sdl_chutney_get_refresh_rate(void *data) { return 60.0f; }
++
++static void sdl_chutney_set_filtering(void *data, unsigned index,
++      bool smooth, bool ctx_scaling)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid)
++      vid->smooth = smooth;
++}
++
++static void sdl_chutney_set_aspect_ratio(void *data, unsigned aspect_ratio_idx)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid)
++   {
++      vid->keep_aspect   = true;
++      vid->should_resize = true;
++   }
++}
++
++static void sdl_chutney_apply_state_changes(void *data)
++{
++   chutney_video_t *vid = (chutney_video_t*)data;
++   if (vid)
++      vid->should_resize = true;
++}
++
++static const video_poke_interface_t sdl_chutney_poke_interface = {
++   sdl_chutney_get_flags,
++   NULL, /* load_texture */
++   NULL, /* unload_texture */
++   NULL, /* set_video_mode */
++   sdl_chutney_get_refresh_rate,
++   sdl_chutney_set_filtering,
++   NULL, /* get_video_output_size */
++   NULL, /* get_video_output_prev */
++   NULL, /* get_video_output_next */
++   NULL, /* get_current_framebuffer */
++   NULL, /* get_proc_address */
++   sdl_chutney_set_aspect_ratio,
++   sdl_chutney_apply_state_changes,
++   sdl_chutney_set_texture_frame,
++   sdl_chutney_set_texture_enable,
++   NULL, /* set_osd_msg */
++   NULL, /* show_mouse */
++   NULL, /* grab_mouse_toggle */
++   NULL, /* get_current_shader */
++   NULL, /* get_current_software_framebuffer */
++   NULL, /* get_hw_render_interface */
++   NULL, /* set_hdr_max_nits */
++   NULL, /* set_hdr_paper_white_nits */
++   NULL, /* set_hdr_contrast */
++   NULL  /* set_hdr_expand_gamut */
++};
++
++static void sdl_chutney_get_poke_interface(void *data,
++      const video_poke_interface_t **iface)
++{
++   *iface = &sdl_chutney_poke_interface;
++}
++
++video_driver_t video_sdl_chutney = {
++   sdl_chutney_gfx_init,
++   sdl_chutney_gfx_frame,
++   sdl_chutney_gfx_set_nonblock_state,
++   sdl_chutney_gfx_alive,
++   sdl_chutney_gfx_focus,
++   sdl_chutney_gfx_suppress_screensaver,
++   sdl_chutney_gfx_has_windowed,
++   sdl_chutney_gfx_set_shader,
++   sdl_chutney_gfx_free,
++   "sdl_chutney",
++   NULL, /* set_viewport */
++   sdl_chutney_gfx_set_rotation,
++   sdl_chutney_gfx_viewport_info,
++   NULL, /* read_viewport */
++   NULL, /* read_frame_raw */
++#ifdef HAVE_OVERLAY
++   sdl_chutney_get_overlay_interface,
++#endif
++   sdl_chutney_get_poke_interface,
++   NULL, /* wrap_type_to_enum */
++#ifdef HAVE_GFX_WIDGETS
++   NULL  /* gfx_widgets_enabled */
++#endif
++};
+diff --git a/gfx/video_driver.c b/gfx/video_driver.c
+index 7917922..941ee86 100644
+--- a/gfx/video_driver.c
++++ b/gfx/video_driver.c
+@@ -342,6 +342,9 @@ video_driver_t video_null = {
+ };
+ 
+ const video_driver_t *video_drivers[] = {
++#ifdef HAVE_SDL3
++   &video_sdl_chutney,
++#endif
+ #ifdef HAVE_GCM
+    &video_gcm,
+ #endif
+diff --git a/gfx/video_driver.h b/gfx/video_driver.h
+index ca6434c..51dc64e 100644
+--- a/gfx/video_driver.h
++++ b/gfx/video_driver.h
+@@ -1351,6 +1351,7 @@ extern video_driver_t video_xvideo;
+ extern video_driver_t video_sdl;
+ extern video_driver_t video_sdl2;
+ extern video_driver_t video_sdl_dingux;
++extern video_driver_t video_sdl_chutney;
+ extern video_driver_t video_sdl_rs90;
+ extern video_driver_t video_vg;
+ extern video_driver_t video_omap;
+diff --git a/menu/drivers/rgui.c b/menu/drivers/rgui.c
+index ebcd34c..6cd385a 100644
+--- a/menu/drivers/rgui.c
++++ b/menu/drivers/rgui.c
+@@ -1383,6 +1383,7 @@ static bool rgui_set_pixel_format_function(void)
+             || string_is_equal(driver_ident, "d3d12"))
+       argb32_to_pixel_platform_format = argb32_to_bgra4444;
+    else if (   string_is_equal(driver_ident, "sdl_dingux")    /* DINGUX SDL */
++            || string_is_equal(driver_ident, "sdl_chutney")   /* Miyoo Mini */
+             || string_is_equal(driver_ident, "sdl_rs90")
+             || string_is_equal(driver_ident, "xvideo"))
+    {

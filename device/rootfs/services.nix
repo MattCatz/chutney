@@ -1,0 +1,123 @@
+{ lib
+, runCommand
+, buildPackages
+, console ? "ttyS0"   # the unit's UART; QEMU's vexpress has ttyAMA0
+, display ? false     # /lib/modules holds the KMS modules (device/chutney-drm)
+, extra ? { }         # the store's services: given, this is the store's database;
+                      # boot = false keeps one out of default (started on demand)
+}:
+
+# The build machine's s6-rc-compile is nixpkgs-patched to record the target's
+# store paths.
+let
+  seed = runCommand "chutney-store-seed" { } ''
+    install -D -m 755 ${./store-seed.sh} $out/bin/store-seed
+  '';
+
+  services = {
+    mount-proc = { type = "oneshot"; up = "mount -t proc proc /proc"; };
+    mount-sys = { type = "oneshot"; up = "mount -t sysfs sysfs /sys"; };
+    # The writable scratch the read-only rootfs lacks.
+    mount-tmp = {
+      type = "oneshot";
+      up = ''
+        if { mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp }
+        if { mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /var }
+        mkdir -p /var/run /var/lock'';
+    };
+    mount-devpts = {
+      type = "oneshot";
+      up = ''
+        if { mkdir -p /dev/pts /dev/shm }
+        mount -t devpts devpts /dev/pts'';
+    };
+
+    mdevd = {
+      type = "longrun";
+      run = "mdevd -D 3";
+      notification-fd = 3;
+      dependencies = [ "mount-sys" ];
+    };
+    # No -O: nothing depends on coldplug having been handled (the store is
+    # event-started), and 4.9 refuses rebroadcasts nobody listens to.
+    mdevd-coldplug = { type = "oneshot"; up = "mdevd-coldplug"; dependencies = [ "mdevd" ]; };
+
+    # The rootfs's store is bound to /nix/.rootfs so Nix can reach it under the
+    # overlay. Nothing may write to /mnt/store/store directly while the
+    # whose lower layer is the rootfs's own store. Whatever the seed, what
+    # the rootfs runs stays visible; every write lands on the card. Nothing
+    # may write to /mnt/store/store directly while the overlay is up
+    # (overlayfs leaves that undefined), and deleting a rootfs path through
+    # /nix/store would leave a whiteout hiding it for good.
+    mount-card = { type = "oneshot"; up = "mount -t f2fs -o noatime /dev/mmcblk0p2 /mnt/store"; };
+    # NOR: Miyoo's proprietary modules (/config/modules) and its libraries.
+    mount-config = { type = "oneshot"; up = "mount -t squashfs -o ro /dev/mtdblock5 /config"; };
+    store-seed = {
+      type = "oneshot";
+      up = "${seed}/bin/store-seed";
+      dependencies = [ "mount-card" ];
+    };
+    mount-store = {
+      type = "oneshot";
+      up = ''
+        if { mkdir -p /mnt/store/store /mnt/store/.work }
+        mount -t overlay -o lowerdir=/nix/store,upperdir=/mnt/store/store,workdir=/mnt/store/.work overlay /nix/store'';
+      dependencies = [ "store-seed" ];
+    };
+
+    # s6-supervise starts it as a session leader, so opening the tty makes it
+    # the controlling terminal (job control, ^C); /dev/console cannot be one.
+    # An interactive shell ignores SIGTERM: stopped with SIGTERM it never dies,
+    # and shutdown waits on it forever.
+    console-shell = {
+      type = "longrun";
+      down-signal = "SIGHUP";
+      run = ''
+        redirfd -u 0 /dev/${console}
+        fdmove -c 1 0
+        fdmove -c 2 0
+        sh -l'';
+    };
+
+    # The display before the store: mhal.ko (device/mhal), DRM and
+    # chutney_drm from /lib/modules, which bring up the panel and register
+    # /dev/dri/card0 and /dev/fb0 (mdevd makes the nodes).
+    display = {
+      type = "oneshot";
+      up = ''
+        /bin/sh -c "for m in mhal i2c-algo-bit drm drm_kms_helper chutney_drm; do insmod /lib/modules/4.9.84/$m.ko || break; done; exit 0"'';
+      dependencies = [ "mount-config" "mdevd" ];
+    };
+    # The store's database (mdev.conf switches to it) also holds the store in
+    # default, so a later "telinit default" (s6-rc -p) does not unmount it.
+    default = {
+      type = "bundle";
+      contents = [ "mount-proc" "mount-sys" "mount-tmp" "mount-devpts" "mdevd" "mdevd-coldplug" "console-shell" ]
+        ++ lib.optional display "display"
+        ++ lib.optionals (extra != { }) ([ "store" ] ++ lib.attrNames (lib.filterAttrs (_: s: s.boot or true) extra));
+    };
+    store = { type = "bundle"; contents = [ "mount-store" ]; };
+  } // lib.mapAttrs (_: s: removeAttrs s [ "boot" ]) extra;
+
+  write = name: s:
+    let
+      d = "src/${name}";
+      line = file: text: "printf '%s\\n' ${lib.escapeShellArg text} > ${d}/${file}\n";
+      entries = dir: lib.concatMapStrings (e: "touch ${d}/${dir}/${e}\n");
+    in
+    "mkdir -p ${d}/dependencies.d ${d}/contents.d\n"
+    + line "type" s.type
+    + lib.optionalString (s ? up) (line "up" s.up)
+    + lib.optionalString (s ? down) (line "down" s.down)
+    + lib.optionalString (s ? run) (line "run" "#!/bin/execlineb -P\n${s.run}" + "chmod 755 ${d}/run\n")
+    + lib.optionalString (s ? finish) (line "finish" "#!/bin/execlineb -P\n${s.finish}" + "chmod 755 ${d}/finish\n")
+    + lib.optionalString (s ? timeout-finish) (line "timeout-finish" (toString s.timeout-finish))
+    + lib.optionalString (s ? notification-fd) (line "notification-fd" (toString s.notification-fd))
+    + lib.optionalString (s ? down-signal) (line "down-signal" s.down-signal)
+    + entries "dependencies.d" (s.dependencies or [ ])
+    + entries "contents.d" (s.contents or [ ]);
+in
+runCommand "chutney-s6-rc-db" { nativeBuildInputs = [ buildPackages.s6-rc ]; } ''
+  ${lib.concatStrings (lib.mapAttrsToList write services)}
+  s6-rc-compile $out src
+''

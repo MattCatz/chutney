@@ -1,0 +1,5 @@
+# The ALPU chip model: Miyoo's copy-protection protocol, kept local.
+qemu/ssd202d/alpu.c
+CLAUDE.md
+result*
+notes/*

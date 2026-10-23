@@ -1,0 +1,130 @@
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Fri, 23 Oct 2026 00:00:00 +0000
+Subject: [PATCH] usb: ehci: re-probe after RXACTIVE from a work item
+
+SigmaStar's ehci_monitor kthread polled a flag set by the interrupt
+handler, sleeping in msleep(100) between polls. msleep sleeps
+uninterruptibly, so the thread sat in D state for good and added 1.0 to
+the load average, and its loop never checked kthread_should_stop, so
+unloading the module hung. The interrupt handler now schedules a work
+item that does the same remove and re-probe, only when the error fires.
+---
+--- a/drivers/usb/host/ehci-hcd.c
++++ b/drivers/usb/host/ehci-hcd.c
+@@ -124,8 +124,8 @@
+ static bool ignore_oc;
+ #endif
+ #if MP_USB_MSTAR
+-int ehci_monitor_status = 0;
+-struct task_struct *ehci_monitor_task;
++static void ehci_monitor_work_fn(struct work_struct *work);
++static DECLARE_WORK(ehci_monitor_work, ehci_monitor_work_fn);
+ struct usb_hcd  *ehci_mstar_hcd;
+ struct platform_device *ehci_hcd_mstar_platform_dev;
+ int vbus_gpio = -1;
+@@ -914,7 +914,6 @@
+ 	}
+     #if MP_USB_MSTAR
+     if (status & STS_ERR_RXACTIVE){
+-        ehci_monitor_status = 1;
+ 		ehci_mstar_hcd = hcd;
+         ehci_hcd_mstar_platform_dev = container_of(hcd->self.controller, struct platform_device, dev);
+         printk("ERR_INT_SOF_RXACTIVE issue @platform:%p\n", ehci_hcd_mstar_platform_dev);
+@@ -923,6 +922,7 @@
+             vbus_gpio = vbus_gpio_of_parse_and_map(ehci_hcd_mstar_platform_dev->dev.of_node);
+         gpio_direction_output(vbus_gpio, 0);
+         #endif
++        schedule_work(&ehci_monitor_work);
+     }
+     #endif
+ 	/* PCI errors [4.15.2.4] */
+@@ -1515,54 +1515,28 @@
+ #endif
+ 
+ #if (MP_USB_MSTAR==1)
+-static int ehci_monitor_thread(void *data)
++/* Re-probes the controller after ERR_INT_SOF_RXACTIVE. usb_remove_hcd
++ * sleeps, so it cannot run in the interrupt that sees the error. */
++static void ehci_monitor_work_fn(struct work_struct *work)
+ {
+-	printk(KERN_INFO "ehci monitor start running\n");
+-	while(1)
+-	{
+-		if (ehci_monitor_status) {
+-			#if _USB_VBUS_RESET_PATCH
+-			gpio_direction_output(vbus_gpio, 1);
+-			#endif
+-			ehci_monitor_status = 0;
+-			if (ehci_mstar_hcd) {
+-				printk(KERN_EMERG "ERR_INT_SOF_RXACTIVE occur\n");
+-				usb_remove_hcd(ehci_mstar_hcd);
+-				usb_put_hcd(ehci_mstar_hcd);
+-
+-				if (ehci_hcd_mstar_platform_dev)
+-				{
+-					ehci_hcd_mstar_drv_probe(ehci_hcd_mstar_platform_dev);
+-				}
+-				else
+-					printk(KERN_EMERG "ehci_hcd_mstar_platform_dev null\n");
+-			} else {
+-				printk(KERN_EMERG "ehci_mstar_hcd null\n");
+-			}
++	#if _USB_VBUS_RESET_PATCH
++	gpio_direction_output(vbus_gpio, 1);
++	#endif
++	if (ehci_mstar_hcd) {
++		printk(KERN_EMERG "ERR_INT_SOF_RXACTIVE occur\n");
++		usb_remove_hcd(ehci_mstar_hcd);
++		usb_put_hcd(ehci_mstar_hcd);
++
++		if (ehci_hcd_mstar_platform_dev)
++		{
++			ehci_hcd_mstar_drv_probe(ehci_hcd_mstar_platform_dev);
+ 		}
+-		msleep(100);
++		else
++			printk(KERN_EMERG "ehci_hcd_mstar_platform_dev null\n");
++	} else {
++		printk(KERN_EMERG "ehci_mstar_hcd null\n");
+ 	}
+-	return 0;
+ }
+-
+-static int __init ehci_monitor_thread_init(void)
+-{
+-	ehci_monitor_task = kthread_create(ehci_monitor_thread, NULL, "ehci_monitor");
+-	if (IS_ERR(ehci_monitor_task))
+-	{
+-		printk(KERN_EMERG "Create ehci monitor thread fail\n");
+-		return PTR_ERR(ehci_monitor_task);
+-	}
+-	wake_up_process(ehci_monitor_task);
+-
+-	return 0;
+-}
+-
+-static void __exit ehci_monitor_thread_exit(void)
+-{
+-	kthread_stop(ehci_monitor_task);
+-	return;
+-}
+ #endif
+ 
+ static int __init ehci_hcd_init(void)
+@@ -1574,7 +1548,6 @@
+ 
+ #if (MP_USB_MSTAR==1)
+ 	ehci_init_driver(&ehci_mstar_hc_driver, NULL);
+-	ehci_monitor_thread_init();
+ #endif
+ 	printk(KERN_INFO "%s: " DRIVER_DESC "\n", hcd_name);
+ 	set_bit(USB_EHCI_LOADED, &usb_hcds_loaded);
+@@ -1689,7 +1662,7 @@
+ #endif
+ #ifdef PLATFORM_DRIVER
+ #if (MP_USB_MSTAR==1)
+-	ehci_monitor_thread_exit();
++	cancel_work_sync(&ehci_monitor_work);
+ 	platform_driver_unregister(&PLATFORM_DRIVER);
+ #if !defined(DISABLE_SECOND_EHC)
+ 	platform_driver_unregister(&SECOND_PLATFORM_DRIVER);

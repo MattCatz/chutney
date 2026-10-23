@@ -3,6 +3,6 @@
 
 set -euo pipefail
 
-nix-store -qR --include-outputs $(nix-instantiate default.nix) \
+nix-store -qR --include-outputs $(nix-instantiate default.nix -A all) \
   | grep -v '\.drv$' \
-  | cachix push night-onion
+  | cachix push chutney

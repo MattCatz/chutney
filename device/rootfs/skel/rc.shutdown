@@ -1,0 +1,8 @@
+#!/bin/execlineb -P
+# Onion's runtime swaps to a file on the FAT, which would keep it from
+# unmounting. The overlay is detached lazily: processes started after the
+# mount hold it until stage 4 kills them, and once detached /nix/store
+# resolves to the rootfs's own paths again, which are all stage 4 runs.
+foreground { s6-rc -v2 -bDa change }
+foreground { sh -c "while read -r f t r; do [ \"$t\" = Type ] || swapoff \"$f\"; done < /proc/swaps" }
+umount -l /nix/store

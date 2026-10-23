@@ -1,14 +1,29 @@
-{ onionSrc ? null }:
+{ onionSrc ? null
+, achdSrc ? ../achivmentsd   # a sibling checkout: the repo is private
+, mk64Debug ? false   # for perf's DWARF call graphs
+, nixpkgs ? fetchTarball {   # nixos-25.05 at 2026-10-10; pinned so builds and the cachix cache agree
+    url = "https://github.com/NixOS/nixpkgs/archive/ac62194c3917d5f474c1a844b6fd6da2db95077d.tar.gz";
+    sha256 = "0v6bd1xk8a2aal83karlvc853x44dg1n4nk08jg3dajqyy0s98np";
+  }
+}:
 
 let
-  nativePkgs = import <nixpkgs> {};
-  crossPkgs = import <nixpkgs> {
+  nativePkgs = import nixpkgs {
+    config.permittedInsecurePackages = [ "python-2.7.18.8" ];   # the 4.9 kernel's build scripts
+  };
+  crossPkgs = import nixpkgs {
+    # The one target: the Miyoo Mini Plus's SigmaStar SSD202D, dual Cortex-A7
+    # with NEON-VFPv4. GCC is built with these as its defaults, so every
+    # derivation is tuned for it without per-package flags.
     crossSystem = {
       config = "armv7l-unknown-linux-gnueabihf";
+      gcc = { cpu = "cortex-a7"; fpu = "neon-vfpv4"; float-abi = "hard"; };
     };
     overlays = [
-      (import ./sdl.nix)
+      (import ./packages/sdl)
     ];
+    # snes9x, MAME, FBA/FBNeo, PicoDrive and others are unfreeRedistributable
+    config.allowUnfreePredicate = pkg: builtins.substring 0 9 (pkg.pname or "") == "libretro-";
   };
 
   resolvedOnionSrc = if onionSrc != null then onionSrc else nativePkgs.fetchFromGitHub {
@@ -18,27 +33,198 @@ let
     hash  = "sha256-5bicZN1N2k/zGwgTyyNNF5JremHaEqBSV3dD8q+VFqI=";
   };
 
-  libmi = crossPkgs.callPackage ./mi.nix {};
-  retroarch = crossPkgs.callPackage ./retroarch.nix { inherit libmi; };
-  onion = crossPkgs.callPackage ./onion.nix { inherit libmi; onionSrc = resolvedOnionSrc; };
-  onionRuntime = crossPkgs.callPackage ./onion-runtime.nix { onionSrc = resolvedOnionSrc; };
+  libmi = crossPkgs.libmi;   # from packages/sdl, shared with sdl3's video driver
+  padsp = crossPkgs.callPackage ./packages/padsp { inherit libmi; onionSrc = resolvedOnionSrc; };
+  mainuiShim = crossPkgs.callPackage ./packages/mainui-shim {};   # MainUI on sdl12-compat
+  chutneyDrmHeaders = crossPkgs.chutneyDrmHeaders;   # from packages/sdl, shared with sdl3's video driver
+  lvgl = crossPkgs.callPackage ./packages/lvgl { inherit chutneyDrmHeaders; };
+  inherit (crossPkgs.callPackage ./packages/retroarch { inherit padsp; }) retroarch cores;   # Plus
+  retroarchMini = crossPkgs.callPackage ./packages/retroarch/retroarch.nix { inherit padsp; miyoo354 = false; };
+  libgamename = crossPkgs.callPackage ./onion/libgamename.nix { onionSrc = resolvedOnionSrc; };
+  miyooBlobs = crossPkgs.callPackage ./onion/miyoo-blobs {
+    inherit libmi padsp libgamename mainuiShim; onionSrc = resolvedOnionSrc;
+  };
+  onion = crossPkgs.callPackage ./onion {
+    inherit libmi padsp searchFilterSrc; onionSrc = resolvedOnionSrc; deps = onionDeps;
+  };
+  osd = crossPkgs.callPackage ./packages/osd { inherit lvgl onion libmi; onionSrc = resolvedOnionSrc; deps = onionDeps; };
+  # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
+  miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { inherit padsp; };
+  charging = crossPkgs.callPackage ./packages/charging { inherit lvgl; };
+  draining = crossPkgs.callPackage ./packages/draining { inherit lvgl; };
+  osdWrapped = nativePkgs.runCommand "osd-wrapped" {} (''
+    mkdir -p $out/bin
+  '' + wrapStore "osd" "${osd}/libexec/osd/osd" ./onion/store-wrapper.sh);
+  # Onion's third-party/SearchFilter submodule (the Onion fetch has no
+  # submodules), at the commit Onion pins
+  searchFilterSrc = nativePkgs.fetchFromGitHub {
+    owner = "OnionUI";
+    repo = "SearchFilter";
+    rev = "fc95ef8a3e67b54046fd03228df5b922f7bde834";
+    fetchSubmodules = true;
+    hash = "sha256-oKO4yMVYRq5mx/Uebfp/FYYd5/SsdOMegsqKGU0n7f0=";
+  };
+  searchFilter = crossPkgs.callPackage ./onion/searchfilter { src = searchFilterSrc; };
+  achivmentsd = crossPkgs.callPackage ./packages/achivmentsd {
+    src = nativePkgs.lib.cleanSourceWith {
+      src = nativePkgs.lib.cleanSource achdSrc;
+      filter = path: type: !(type == "directory" && nativePkgs.lib.hasPrefix "build" (baseNameOf path));
+    };
+  };
 
+  # Store programs get a wrapper that drops Miyoo's LD_LIBRARY_PATH (see
+  # onion/store-wrapper.sh) and keeps the program's own name for pgrep.
+  wrapStore = name: exe: template: ''
+    substitute ${template} $out/bin/${name} --subst-var-by exe ${exe}
+    chmod 755 $out/bin/${name}
+  '';
 
+  # RetroArch as `retroarch`, the process name keymon
+  # looks for when it decides a game is running.
+  retroarchPlus = nativePkgs.runCommand "retroarch-plus" {} (''
+    mkdir -p $out/bin $out/libexec/retroarch
+    ln -s ${retroarch}/bin/retroarch $out/libexec/retroarch/retroarch
+  '' + wrapStore "retroarch" "$out/libexec/retroarch/retroarch" ./onion/retroarch-wrapper.sh);
+
+  # Programs Onion's scripts call that nixpkgs builds, and jsonval (onion/jsonval.sh)
+  # over jq in place of the firmware's. dropbear keeps its host keys where
+  # Onion's did, on the card: the rootfs is read-only.
+  dropbear = crossPkgs.dropbear.overrideAttrs (o: {
+    postPatch = (o.postPatch or "") + ''
+      for k in dss rsa ecdsa ed25519; do
+        K=$(echo $k | tr a-z A-Z)
+        echo "#define ''${K}_PRIV_FILENAME \"/mnt/SDCARD/.tmp_update/etc/dropbear/dropbear_''${k}_host_key\"" >> localoptions.h
+      done
+    '';
+  });
+  tools = with crossPkgs; [
+    [ dropbear "dropbear" ]
+    [ (lib.getBin jq) "jq" ]
+    [ (lib.getBin sqlite) "sqlite3" ]
+    [ iw "iw" ]
+    [ p7zip "7z" ]
+  ];
+  storeTools = nativePkgs.runCommand "store-tools" {} (''
+    mkdir -p $out/bin
+    substitute ${./onion/jsonval.sh} $out/bin/jsonval --subst-var-by jq $out/bin/jq
+    chmod 755 $out/bin/jsonval
+  '' + nativePkgs.lib.concatMapStrings (t:
+    wrapStore (builtins.elemAt t 1) "${builtins.elemAt t 0}/bin/${builtins.elemAt t 1}" ./onion/store-wrapper.sh) tools);
+
+  # Everything Onion's code calls that is not Onion, as one tree its paths
+  # are pinned to (onion/pin.py). libretro-core-info: the .info files
+  # RetroArch pairs with cores by name (libretro_info_path, set by
+  # runtime.sh before each launch). busybox: the applets Onion's scripts
+  # are pinned to (onion/pin.py).
+  onionDeps = nativePkgs.buildEnv {
+    name = "onion-deps";
+    paths = [ retroarchPlus miyooBlobs libgamename searchFilter storeTools draining crossPkgs.libretro-core-info
+              (nativePkgs.lib.lowPrio storeBusybox) ]
+      ++ builtins.attrValues cores;
+  };
+
+  # What /nix/profile points at on the unit. Only what outlives a store
+  # generation goes through it: the rootfs's switch to the store's s6-rc
+  # database (storeServices), the card's bootstrap and launcher shims, ssh
+  # sessions.
+  profile = nativePkgs.buildEnv {
+    name = "onion-profile";
+    paths = [ onion osdWrapped (nativePkgs.lib.lowPrio onionDeps) storeServices nix (if mk64Debug then miyoo64.mario-kart-64-dbg else miyoo64.mario-kart-64) ];
+  };
+  # Nix from ssh sessions: measuring it on the unit.
+  nix = crossPkgs.callPackage ./packages/nix {};
+  storeServices = crossPkgs.callPackage ./onion/services {
+    inherit miyooBlobs onion charging achivmentsd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
+  };
+  # Busybox's halt, poweroff and reboot signal PID 1 as busybox init reads
+  # them; the rootfs's s6-svscan does not.
+  # inotifyd: network-watch (onion/services) follows system.json with it.
+  storeBusybox = crossPkgs.busybox.override {
+    extraConfig = ''
+      CONFIG_HALT n
+      CONFIG_POWEROFF n
+      CONFIG_REBOOT n
+      CONFIG_INOTIFYD y
+    '';
+  };
+
+  # Closure of everything above, as the hook on the unit unpacks it.
+  # profile path for the /nix/profile symlink and the closure's path list,
+  # which is everything the unit's store keeps.
   tarball = crossPkgs.stdenv.mkDerivation {
-    name = "OnionOS";
+    name = "chutney-seed";
     nativeBuildInputs = [
       nativePkgs.gnutar
       nativePkgs.gzip
     ];
 
     closure = nativePkgs.closureInfo {
-      rootPaths = [ libmi retroarch onionRuntime ] ++ onion;
+      rootPaths = [ profile ];
     };
 
     buildCommand = ''
       mkdir -p $out
       tar czf $out/outputs.tar.gz -T $closure/store-paths
+      sha256sum $out/outputs.tar.gz | cut -d' ' -f1 | tr -d '\n' > $out/outputs.sha256
+      echo -n ${profile} > $out/profile
+      cp $closure/store-paths $out/store-paths
     '';
   };
+
+  kernel = nativePkgs.callPackage ./device/kernel {};
+  fwimg = nativePkgs.callPackage ./device/fwimg { inherit kernel; };
+  # Also flashes the rootfs, /config (miservice) and the boot logo; not in
+  # `all` until units boot it (TODO.md).
+  fwimgRootfs = fwimg.override { inherit rootfs miservice logo; };
+  miservice = nativePkgs.callPackage ./device/miyoo-blobs { inherit kernel; };
+  logo = nativePkgs.callPackage ./device/logo {};
+  device = crossPkgs.pkgsStatic.callPackage ./device/bootstrap {};
+  perf = crossPkgs.pkgsStatic.callPackage ./packages/perf { linuxSrc = nativePkgs.linux_6_12; };   # not in the profile
+  strace = crossPkgs.pkgsStatic.callPackage ./packages/strace { };   # not in the profile
+  mhal = nativePkgs.callPackage ./device/mhal {};
+  chutneyDrm = nativePkgs.callPackage ./device/chutney-drm { inherit kernel mhal; };
+
+  # The repacked rootfs (s6 init) and a QEMU vexpress-a15 that boots it:
+  # nix-build -A qemu.run && result/bin/chutney-qemu
+  rootfs = crossPkgs.callPackage ./device/rootfs { kms = chutneyDrm; inherit logo; };
+
+  # The SSD202D machine (QEMU.md): the unit's own kernel on modelled hardware.
+  # nix-build -A qemu.ssd202d.run && result/bin/chutney-ssd202d
+  ssd202d = rec {
+    qemu = nativePkgs.callPackage ./qemu/ssd202d {};
+    run = nativePkgs.callPackage ./qemu/ssd202d/run.nix { qemu-ssd202d = qemu; inherit kernel; };
+  };
+  qemu = rec {
+    inherit ssd202d;
+    rootfs = crossPkgs.callPackage ./device/rootfs { console = "ttyAMA0"; };
+    profile = crossPkgs.callPackage ./qemu/store.nix { console = "ttyAMA0"; };
+    kernel = nativePkgs.callPackage ./qemu/kernel.nix {};
+    card = nativePkgs.callPackage ./qemu/card.nix { inherit profile; };
+    run = nativePkgs.callPackage ./qemu/run.nix { inherit kernel rootfs card; };
+  };
+
+  all = nativePkgs.symlinkJoin {
+    name = "chutney";
+    paths = [ tarball fwimg device ];
+  };
+  # `all` flashing the rootfs and the logo as well (fwimgRootfs), for seed.sh
+  allRootfs = nativePkgs.symlinkJoin {
+    name = "chutney";
+    paths = [ tarball fwimgRootfs device ];
+  };
 in
-  tarball
+{
+  inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps libgamename searchFilter cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm mhal nix rootfs qemu storeServices;
+  inherit lvgl osd charging draining miyoo64 achivmentsd;
+  bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
+  sdl3 = crossPkgs.sdl3;
+  fbtest = crossPkgs.callPackage ./tests/fbtest.nix {};
+  disptest = crossPkgs.callPackage ./tests/disptest.nix { inherit libmi; };
+  gfxscaletest = crossPkgs.callPackage ./tests/gfxscaletest.nix { inherit libmi; };
+  genearest = import ./tests/genearest.nix { inherit kernel; };
+  pagecheck = crossPkgs.callPackage ./tests/pagecheck.nix {};
+  lvgltest = crossPkgs.callPackage ./tests/lvgltest.nix { inherit lvgl; };
+  overlaytest = crossPkgs.callPackage ./tests/overlaytest.nix { inherit lvgl; };
+  lottietest = crossPkgs.callPackage ./tests/lottietest.nix { inherit lvgl; };
+  inherit mainuiShim;
+}

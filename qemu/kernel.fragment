@@ -1,0 +1,17 @@
+# Rootfs on virtio-blk (QEMU adds virtio-mmio nodes to the vexpress DTB).
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XZ=y
+# The unit's store and boot: as in kernel/miyoo-mini-plus.fragment.
+CONFIG_F2FS_FS=y
+# CONFIG_F2FS_STAT_FS is not set
+CONFIG_F2FS_FS_XATTR=y
+CONFIG_OVERLAY_FS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y
+CONFIG_USER_NS=y
+CONFIG_VFAT_FS=y
+CONFIG_MSDOS_PARTITION=y

@@ -1,0 +1,136 @@
+--- a/gba_memory.c
++++ b/gba_memory.c
+@@ -19,6 +19,11 @@
+ 
+ #include "common.h"
+ #include "streams/file_stream.h"
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ /* Sound */
+ #define gbc_sound_tone_control_low(channel, regn)                             \
+@@ -376,6 +381,10 @@
+ // a lot.
+ RFILE *gamepak_file_large = NULL;
+ 
++// The ROM mapped from its file, or NULL when it was read into gamepak_buffers.
++// Private and writable: GPIO registers are written into page 0.
++static u8 *gamepak_map = NULL;
++
+ // Writes to these respective locations should trigger an update
+ // so the related subsystem may react to it.
+ 
+@@ -2187,7 +2196,7 @@
+ u8 *load_gamepak_page(u32 physical_index)
+ {
+   if(physical_index >= (gamepak_size >> 15))
+-    return &gamepak_buffers[0][0];
++    return gamepak_map ? gamepak_map : &gamepak_buffers[0][0];
+ 
+   u32 entry = evict_gamepak_page();
+   u32 block_idx = entry / 32;
+@@ -2238,7 +2247,8 @@
+ {
+   // Returns whether the current gamepak buffer is not big enough to hold
+   // the full gamepak ROM. In these cases the device must swap.
+-  return gamepak_buffer_count * gamepak_buffer_blocksize < gamepak_size;
++  return !gamepak_map &&
++         gamepak_buffer_count * gamepak_buffer_blocksize < gamepak_size;
+ }
+ 
+ void init_memory(void)
+@@ -2306,6 +2316,12 @@
+ 
+ void memory_term(void)
+ {
++  if (gamepak_map)
++  {
++    munmap(gamepak_map, gamepak_size);
++    gamepak_map = NULL;
++  }
++
+   if (gamepak_file_large)
+   {
+     filestream_close(gamepak_file_large);
+@@ -2496,11 +2512,62 @@
+   bson_finish_document(dst, wbptr);
+ 
+   return (unsigned int)(dst - startp);
++}
++
++// Readahead is started so the game rarely waits on the card mid-frame.
++static s32 map_gamepak(const char *name)
++{
++  struct stat st;
++  u32 i, size, rom_blocks;
++  u8 *map;
++  int fd = open(name, O_RDONLY | O_CLOEXEC);
++
++  if (fd < 0)
++    return -1;
++  if (fstat(fd, &st) || st.st_size <= 0 || st.st_size > 32 * 1024 * 1024)
++  {
++    close(fd);
++    return -1;
++  }
++
++  // Touching a file mapping past the file's end is SIGBUS, so the 32KB
++  // rounding is anonymous zeroes with the file mapped over its start.
++  size = ((u32)st.st_size + 0x7FFF) & ~0x7FFF;
++  map = mmap(NULL, size, PROT_READ | PROT_WRITE,
++             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  if (map == MAP_FAILED)
++  {
++    close(fd);
++    return -1;
++  }
++  if (mmap(map, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
++           fd, 0) == MAP_FAILED)
++  {
++    munmap(map, size);
++    close(fd);
++    return -1;
++  }
++  close(fd);
++  madvise(map, st.st_size, MADV_WILLNEED);
++
++  gamepak_map = map;
++  gamepak_size = size;
++  rom_blocks = size >> 15;
++
++  map_null(read, 0x8000000, 0xD000000);
++  for (i = 0; i < rom_blocks; i++)
++    map_rom_entry(read, i, &map[i * 32 * 1024], rom_blocks);
++
++  return 0;
+ }
+ 
+ static s32 load_gamepak_raw(const char *name)
+ {
+   unsigned i, j;
++
++  if (!map_gamepak(name))
++    return 0;
++
+   gamepak_file_large = filestream_open(name, RETRO_VFS_FILE_ACCESS_READ,
+                                        RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   if(gamepak_file_large)
+@@ -2548,11 +2615,11 @@
+    if (load_gamepak_raw(name))
+       return -1;
+ 
+-   // Buffer 0 always has the first 1MB chunk of the ROM
++   const u8 *header = gamepak_map ? gamepak_map : gamepak_buffers[0];
+    memset(&gpinfo, 0, sizeof(gpinfo));
+-   memcpy(gpinfo.gamepak_title, &gamepak_buffers[0][0xA0], 12);
+-   memcpy(gpinfo.gamepak_code,  &gamepak_buffers[0][0xAC],  4);
+-   memcpy(gpinfo.gamepak_maker, &gamepak_buffers[0][0xB0],  2);
++   memcpy(gpinfo.gamepak_title, &header[0xA0], 12);
++   memcpy(gpinfo.gamepak_code,  &header[0xAC],  4);
++   memcpy(gpinfo.gamepak_maker, &header[0xB0],  2);
+ 
+    idle_loop_target_pc = 0xFFFFFFFF;
+    translation_gate_targets = 0;

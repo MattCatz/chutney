@@ -1,0 +1,37 @@
+diff --git a/gfx/drivers/sdl_chutney_gfx.c b/gfx/drivers/sdl_chutney_gfx.c
+index 99c2738..0fe6d6e 100644
+--- a/gfx/drivers/sdl_chutney_gfx.c
++++ b/gfx/drivers/sdl_chutney_gfx.c
+@@ -595,6 +595,32 @@ static bool sdl_chutney_gfx_frame(void *data, const void *frame,
+       ? true : false;
+ #endif
+ 
++   /* frametime-trace (test builds): gaps between frames, once a second */
++   {
++      static FILE *ft;
++      static retro_time_t last, worst, sum;
++      static unsigned n, late17, late20, late25, late33;
++      retro_time_t now = cpu_features_get_time_usec();
++      if (last) {
++         retro_time_t d = now - last;
++         sum += d; n++;
++         if (d > worst) worst = d;
++         if (d > 17500) late17++;
++         if (d > 20000) late20++;
++         if (d > 25000) late25++;
++         if (d > 33400) late33++;
++         if (n == 60) {
++            if (!ft && (ft = fopen("/tmp/frametime.log", "a")))
++               setvbuf(ft, NULL, _IOLBF, 0);
++            if (ft)
++               fprintf(ft, "avg_us=%u max_us=%u over17.5=%u over20=%u over25=%u over33=%u\n",
++                     (unsigned)(sum / n), (unsigned)worst, late17, late20, late25, late33);
++            sum = worst = 0; n = late17 = late20 = late25 = late33 = 0;
++         }
++      }
++      last = now;
++   }
++
+    /* a frame the core skipped: the last one stays on screen */
+    if (!vid || (!frame && !vid->menu_active))
+       return true;

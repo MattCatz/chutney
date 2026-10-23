@@ -1,0 +1,406 @@
+{ lib
+, buildPackages
+, runCommand
+, writeScript
+, writeText
+, cacert
+, callPackage
+, busybox
+, execline
+, miyooBlobs
+, onion
+, osd
+, covers
+, charging
+, achivmentsd
+, lighttpd
+, deps
+, deps    # what they call (onion-deps)
+}:
+
+# The store's half of the boot, as services in the store's s6-rc database
+# (etc/s6-rc/compiled, which the rootfs switches to once the store is up):
+# what stock /etc/profile, /customer/demo.sh and /customer/main do before
+# running the card's runtime.sh, then Onion's runtime itself. services.md
+# lists them, who brings each up and down, and the ones still to do.
+let
+  # The rootfs's /bin holds only what the rootfs's own services call: store
+  # services name their programs by store path.
+  bb = "${busybox}/bin";
+  el = "${lib.getBin execline}/bin";
+  path = "${onion}/bin:${deps}/bin";
+  # A path that does not exist fails the build.
+  pin = name: text: runCommand name { inherit text; passAsFile = [ "text" ]; } ''
+    cp $textPath $out
+    ${buildPackages.python3}/bin/python3 ${../pin.py} ${onion} ${deps} "" $out
+    chmod 755 $out
+  '';
+
+  # sshd is not stopped, so a stuck unit can still be reached.
+  suspendRun = writeScript "suspend-run" ''
+    #!${bb}/sh
+    export PATH=${path}:${bb}
+    for p in /proc/[0-9]*; do
+      pid=''${p#/proc/}
+      [ "$pid" -gt 2 ] || continue
+      [ "$pid" != "$$" ] || continue
+      comm=$(cat $p/comm 2>/dev/null) || continue
+      case "$comm" in osd|s6-*|sshd|dropbear|sleep) continue ;; esac
+      kill -STOP $pid 2>/dev/null
+    done
+    echo 4 > /sys/class/gpio/export 2>/dev/null
+    echo out > /sys/devices/gpiochip0/gpio/gpio4/direction
+    echo 0 > /sys/devices/gpiochip0/gpio/gpio4/value
+    gov=/sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+    cat $gov > /run/suspend.governor
+    echo powersave > $gov
+    minutes=$(sed -n 's/.*"hibernate":[^0-9]*\([0-9]*\).*/\1/p' /mnt/SDCARD/system.json)
+    [ -n "$minutes" ] || minutes=0
+    if [ "$minutes" -gt 0 ]; then
+      sleep $(( (minutes + 1) * 60 ))
+      touch /tmp/.offOrder
+      exec poweroff
+    fi
+    exec sleep infinity
+  '';
+  suspendFinish = writeScript "suspend-finish" ''
+    #!${bb}/sh
+    gov=/sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+    [ -f /run/suspend.governor ] && cat /run/suspend.governor > $gov
+    echo 1 > /sys/devices/gpiochip0/gpio/gpio4/value
+    echo 4 > /sys/class/gpio/unexport 2>/dev/null
+    for p in /proc/[0-9]*; do
+      pid=''${p#/proc/}
+      [ "$pid" -gt 2 ] || continue
+      kill -CONT $pid 2>/dev/null
+    done
+    exit 0
+  '';
+  # Low battery: on every write of /tmp/percBat (osd's), RetroArch is asked
+  # to save and quit once the level is at or below battery/exitAt
+  lowBattery = writeScript "low-battery" ''
+    #!${bb}/sh
+    export PATH=${path}:${bb}
+    check() {
+      level=$(cat /tmp/percBat 2>/dev/null) || return 0
+      exit_at=$(cat /mnt/SDCARD/.tmp_update/config/battery/exitAt 2>/dev/null) || return 0
+      [ "$level" -gt 0 ] && [ "$exit_at" -gt 0 ] && [ "$level" -le "$exit_at" ] || return 0
+      pidof retroarch > /dev/null || return 0
+      grep -q '^savestate_auto_save = "true"' /mnt/SDCARD/RetroArch/.retroarch/retroarch.cfg || return 0
+      touch /tmp/.lowBat
+      printf QUIT | nc -u -w1 127.0.0.1 55355
+    }
+    while :; do
+      [ -f /tmp/percBat ] && check
+      inotifyd - /tmp/percBat:cw 2>/dev/null | head -1 > /dev/null || sleep 30
+    done
+  '';
+
+  # demo.sh's module loading. mmc_core, mmc_block, kdrv_sdmmc, fat and vfat
+  # are built in (the rootfs reads the card before this runs); demo.sh's
+  # insmods of modules /config does not carry are left out. /dev/mi_* get
+  # minors in load order, as demo.sh does. The rootfs's display loaded mhal
+  # and chutney_drm, which drives the display and the panel in place of
+  # mi_disp, mi_panel, fbdev.ko and /dev/l.
+  loadModules = writeScript "load-modules" ''
+    #!${bb}/sh
+    PATH=${bb}
+    M=/config/modules/4.9.84
+    rc=0
+    load() {
+      m=$1; shift
+      insmod $M/$m.ko "$@" || { echo "load-modules: $m failed" >&2; return 1; }
+    }
+    for m in nls_utf8 msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do load $m; done
+    load mi_common || rc=1
+    major=$(awk '$2 == "mi" { print $1 }' /proc/devices)
+    minor=0
+    for m in mi_sys mi_gfx mi_divp mi_vdec mi_ao mi_ipu mi_ai mi_venc mi_alsa; do
+      if [ $m = mi_sys ]; then
+        load $m cmdQBufSize=128 logBufSize=0 || { rc=1; continue; }
+      else
+        load $m || continue
+      fi
+      mknod /dev/$m c $major $minor
+      minor=$((minor + 1))
+    done
+    mknod /dev/mi_poll c $(awk '$2 == "mi_poll" { print $1 }' /proc/devices) 0
+    exit $rc
+  '';
+
+  stockTweaks = writeScript "stock-tweaks" ''
+    #!${bb}/sh
+    echo 3 > /proc/sys/kernel/printk
+    echo 12 > /sys/class/gpio/unexport 2> /dev/null
+    exit 0
+  '';
+  wifiModule = writeScript "wifi-module" ''
+    #!${bb}/sh
+    ${bb}/insmod /mnt/SDCARD/8188fu.ko
+    for f in /mnt/SDCARD/boot/*.ko; do [ -e "$f" ] && ${bb}/insmod "$f"; done
+    exit 0
+  '';
+
+  # Snapshots for a unit without a serial console, read off the FAT with a
+  # card reader. The snapshot at shutdown goes to the store partition instead
+  # (the FAT is unmounted first) and moves to the FAT at the next boot.
+  bootLog = writeScript "boot-log" ''
+    #!${bb}/sh
+    PATH=${bb}:${path}:/bin
+    L=/mnt/SDCARD/.tmp_update/logs/chutney
+    S=/mnt/store/log
+    snap() {
+      d=$1/$2
+      rm -rf $d
+      mkdir -p $d
+      dmesg > $d/dmesg
+      cat /run/uncaught-logs/current > $d/s6.log 2>&1
+      s6-rc -a list > $d/s6-rc-up 2>&1
+      ps > $d/ps
+      lsmod > $d/lsmod
+      cat /proc/mounts /proc/swaps > $d/mounts
+      ifconfig -a > $d/ifconfig 2>&1
+      ls -la /tmp > $d/tmp 2>&1
+      cat /tmp/percBat > $d/percBat 2>&1
+      axp > $d/axp 2>&1
+      sync
+    }
+    mkdir -p $L
+    if [ -d $S/shutdown ]; then
+      rm -rf $L/last-shutdown
+      cp -r $S/shutdown $L/last-shutdown && rm -rf $S/shutdown && sync
+    fi
+    trap 'snap $S shutdown; exit 0' TERM
+    sleep 30 & wait $!
+    snap $L 30s
+    sleep 90 & wait $!
+    snap $L 2min
+    sleep 180 & wait $!
+    snap $L 5min
+    while :; do sleep 2147483647 & wait $!; done
+  '';
+
+  # On display timeout charging runs `shutdown`, whose teardown (s6-rc -bD)
+  # waits on the lock this boot transaction holds until the service returns:
+  # the shutdown on its PATH only flags it, and the service powers off and
+  # fails, which ends the transaction.
+  # reads the power button itself (held: boot). On unplug or display timeout it runs
+  # `shutdown`, whose teardown (s6-rc -bD) waits on the lock this boot
+  # transaction holds until the service returns: the shutdown on its PATH
+  # only flags it, and the service powers off and fails, which ends the
+  # transaction.
+  chargingBin = runCommand "charging-bin" { } ''
+    mkdir -p $out/bin
+    printf '#!${bb}/sh\n${bb}/touch /run/charging-off\n' > $out/bin/shutdown
+    chmod 755 $out/bin/shutdown
+  '';
+  chargingScreen = writeScript "charging" ''
+    #!${bb}/sh
+    PATH=${path}:${bb}:/bin
+    model=$(cat /tmp/deviceModel)
+    if [ "$model" = 283 ]; then
+      is_charging=$(cat /sys/devices/gpiochip0/gpio/gpio59/value)
+    else
+      axp_status="0x$(axp 0 | cut -d':' -f2)"
+      is_charging=$([ $(($axp_status & 0x4)) -eq 4 ] && echo 1 || echo 0)
+    fi
+    if [ "$is_charging" = 1 ]; then
+      PATH=${chargingBin}/bin:$PATH ${charging}/bin/charging
+      if [ -f /run/charging-off ]; then
+        [ "$model" = 283 ] && reboot || poweroff   # the Mini has no power-off
+        exit 1
+      fi
+    fi
+    touch /tmp/no_charging_ui
+    exit 0
+  '';
+
+  # retroarch_cfg: the token for replays before RetroArch has logged in
+  # through the proxy.
+  achdConfig = writeText "achivmentsd.json" (builtins.toJSON {
+    proxy_host = "127.0.0.1";
+    proxy_port = 8080;
+    state_dir = "/mnt/SDCARD/Saves/CurrentProfile/achivmentsd";
+    ca_file = "${cacert}/etc/ssl/certs/ca-bundle.crt";
+    retroarch_cfg = "/mnt/SDCARD/RetroArch/.retroarch/retroarch.cfg";
+  });
+
+  udhcpcScript = pin "udhcpc.script" (builtins.readFile ./udhcpc.script);
+
+  script = name: pin name (''
+    #!${bb}/sh
+    PATH=${path}:${bb}:/bin
+  '' + builtins.readFile (./scripts + "/${name}.sh"));
+  oneshot = name: dependencies: { type = "oneshot"; up = "${script name}"; inherit dependencies; };
+
+  db = callPackage ../../device/rootfs/services.nix {
+    display = true;   # the rootfs's display stays up in this database
+    extra = {
+      mount-appconfigs = { type = "oneshot"; up = "${bb}/mount -t jffs2 mtd:appconfigs /appconfigs"; };
+      load-modules = {
+        type = "oneshot";
+        up = "${loadModules}";
+        dependencies = [ "mount-proc" "mount-config" "mdevd-coldplug" "display" ];
+      };
+      mount-sdcard = {
+        type = "oneshot";
+        up = "${bb}/mount -t vfat -o iocharset=utf8,dirsync /dev/mmcblk0p1 /mnt/SDCARD";
+        dependencies = [ "load-modules" ];
+      };
+      stock-tweaks = { type = "oneshot"; up = "${stockTweaks}"; dependencies = [ "mount-proc" "mount-sys" ]; };
+      axp-poweron = { type = "oneshot"; up = "${miyooBlobs}/bin/axp_test poweron"; dependencies = [ "load-modules" ]; };
+      wifi-module = { type = "oneshot"; up = "${wifiModule}"; dependencies = [ "mount-sdcard" ]; };
+      loopback = { type = "oneshot"; up = "${bb}/ifconfig lo up"; };
+      boot-log = { type = "longrun"; run = "${bootLog}"; dependencies = [ "mount-sdcard" ]; };
+
+      # What runtime.sh's main() set up before its loop (runtime-s6.sh is
+      # what is left of it). Each exits 0 whatever happens: a failed step
+      # must not keep the UI from starting.
+      device-info = oneshot "device-info" [ "mount-tmp" "load-modules" ];
+      screen-resolution = oneshot "screen-resolution" [ "mount-tmp" "load-modules" ];
+      launcher-sync = {
+        type = "oneshot";
+        up = "${el}/foreground { ${el}/export PATH ${path}:/bin ${onion}/share/chutney/script/chutney-sync.sh } ${el}/exit 0";
+        dependencies = [ "mount-sdcard" ];
+      };
+      clear-logs = oneshot "clear-logs" [ "mount-sdcard" ];
+      swap = oneshot "swap-up" [ "mount-sdcard" ] // { down = "${bb}/swapoff /mnt/SDCARD/cachefile"; };
+      settings = oneshot "settings-up" [ "mount-sdcard" "mount-appconfigs" "device-info" ]
+        // { down = "${script "settings-down"}"; };
+      backlight = oneshot "backlight" [ "settings" "mount-sys" ];
+      lcdvolt = oneshot "lcdvolt" [ "device-info" "mount-sdcard" ];
+      clock = oneshot "clock" [ "mount-sdcard" ] // { down = "${script "clock-down"}"; };
+      theme = oneshot "theme" [ "settings" "clear-logs" ];
+      boot-flags = oneshot "boot-flags" [ "mount-sdcard" ];
+      ra-config = oneshot "ra-config" [ "mount-sdcard" "mount-tmp" ];
+      # blue_light.sh has no #!, so sh runs it. Not in onion's dependencies,
+      # so its fade does not hold up the UI.
+      blue-light = {
+        type = "oneshot";
+        up = ''
+          ${el}/export PATH ${path}:${bb}
+          ${el}/foreground { ${bb}/sh ${onion}/share/chutney/script/blue_light.sh check }
+          ${el}/exit 0'';
+        dependencies = [ "mount-sdcard" "clock" "load-modules" ];
+      };
+
+      # Daemons runtime.sh started and restarted itself
+      # Launchers that need the audio device stop it (stop_audioserver.sh)
+      # and runtime.sh starts it again, with s6-svc: below s6-rc, so onion,
+      # which depends on it, stays up. At shutdown it goes down after onion:
+      # MainUI's exit closes its audio through it (libpadsp) and waits.
+      audioserver = {
+        type = "longrun";
+        run = "${script "audioserver"}";
+        dependencies = [ "settings" "lcdvolt" "load-modules" ];
+      };
+      charging = {
+        type = "oneshot";
+        up = "${chargingScreen}";
+        dependencies = [ "mount-sdcard" "device-info" "settings" "load-modules" "lcdvolt" "backlight" ];
+      };
+      # After the charging screen, which reads the power button itself.
+      osd = {
+        type = "longrun";
+        run = ''
+          ${el}/export PATH ${path}:${bb}
+          ${el}/cd /mnt/SDCARD/.tmp_update
+          ${osd}/bin/osd'';
+        dependencies = [ "device-info" "screen-resolution" "settings" "clear-logs" "charging" ];
+      };
+      # Sleep, as osd asks for it on the power button or the idle timer.
+      # Down (the power button again) resumes.
+      suspend = {
+        type = "longrun";
+        boot = false;
+        run = "${suspendRun}";
+        finish = "${suspendFinish}";
+        dependencies = [ "osd" ];
+      };
+      blue-light-schedule = {
+        type = "longrun";
+        run = ''
+          ${el}/export PATH ${path}:${bb}
+          ${el}/cd /mnt/SDCARD/.tmp_update
+          ${el}/loopwhilex
+          ${el}/foreground { ${el}/if -n { ${bb}/test -f /mnt/SDCARD/.tmp_update/config/.blf } ${bb}/sh ${onion}/share/chutney/script/blue_light.sh check }
+          ${bb}/sleep 15'';
+        dependencies = [ "blue-light" "settings" ];
+      };
+      low-battery = {
+        type = "longrun";
+        run = "${lowBattery}";
+        dependencies = [ "osd" ];
+      };
+      # RetroArch's RetroAchievements traffic, through ra-config's
+      # cheevos_custom_host
+      achivmentsd = {
+        type = "longrun";
+        run = "${achivmentsd}/bin/achivmentsd -c ${achdConfig}";
+        dependencies = [ "mount-sdcard" "loopback" ];
+      };
+
+      # Networking: MainUI's Wi-Fi switch brings these up and down itself
+      # (net, patched into its binary); network-sync.sh brings them in line
+      # with system.json and Tweaks' flags at boot, on every system.json
+      # write (network-watch) and for Tweaks. None of it is in default.
+      network-watch = {
+        type = "longrun";
+        run = "${script "network-watch"}";
+        dependencies = [ "settings" "mount-appconfigs" "wifi-module" "boot-flags" "clear-logs" ];
+      };
+      wifi = oneshot "wifi-up" [ "wifi-module" ] // { boot = false; down = "${script "wifi-down"}"; };
+      wpa_supplicant = {
+        type = "longrun";
+        boot = false;
+        run = "${miyooBlobs}/bin/wpa_supplicant -D nl80211 -i wlan0 -c /appconfigs/wpa_supplicant.conf";
+        dependencies = [ "wifi" "mount-appconfigs" ];
+      };
+      udhcpc = {
+        type = "longrun";
+        boot = false;
+        run = "${bb}/udhcpc -f -i wlan0 -s ${udhcpcScript}";
+        dependencies = [ "wifi" "mount-appconfigs" ];
+      };
+      ntp = oneshot "ntp" [ "udhcpc" ] // { boot = false; };
+      # after ntp: TLS and the replay's backdate both want the real time; a
+      # failed ntp stays down, and the next network-sync retries both
+      achivmentsd-sync = oneshot "achivmentsd-sync" [ "ntp" "achivmentsd" ] // { boot = false; };
+      ssh-keys = oneshot "ssh-keys" [ "mount-sdcard" "mount-tmp" ];
+      sshd = { type = "longrun"; boot = false; run = "${script "sshd"}"; dependencies = [ "wifi" "ssh-keys" ]; };
+
+      # The UI session: what is left of runtime.sh (runtime-s6.sh), restarted
+      # by s6 when it returns. /bin/sh (the rootfs's ash) runs it, the store's
+      # busybox supplies the applets Onion's scripts call. Going down, s6
+      # signals runtime.sh alone: finish stops what it started, by its
+      # process group (run's pid, recorded since s6 does not pass it), before
+      # the services it depends on go down.
+      onion = {
+        type = "longrun";
+        run = ''
+          ${el}/cd /
+          ${el}/export PATH ${path}:/bin
+          /bin/sh -c "echo $$ > /run/onion.pgid && exec /bin/sh ${onion}/share/chutney/runtime.sh"'';
+        finish = "${script "onion-finish"}";
+        timeout-finish = 15000;
+        dependencies = [
+          "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "load-modules"
+          "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
+          "device-info" "screen-resolution" "launcher-sync" "clear-logs" "swap" "settings" "backlight"
+          "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "audioserver" "charging"
+        ];
+      };
+    };
+  };
+in
+runCommand "chutney-store-services" { } ''
+  # Paths into onion and onion-deps written into the services themselves
+  # are only strings to Nix: each has to exist.
+  paths=$(grep -rhoa -E '(${onion}|${deps})/[A-Za-z0-9._/+-]*' ${db}/ | sort -u)
+  [ -n "$paths" ]
+  for p in $paths; do
+    [ -e "$p" ] || { echo "$p does not exist" >&2; exit 1; }
+  done
+  mkdir -p $out/etc/s6-rc
+  ln -s ${db} $out/etc/s6-rc/compiled
+''

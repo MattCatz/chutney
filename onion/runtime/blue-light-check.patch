@@ -1,0 +1,64 @@
+--- a/static/build/.tmp_update/script/blue_light.sh
++++ b/static/build/.tmp_update/script/blue_light.sh
+@@ -68,18 +68,6 @@
+     rm $lockfile
+ }
+ 
+-check_disp_init() {
+-    if [ -z "$sysdir" ] || [ ! -x "$sysdir/bin/disp_init" ]; then
+-        echo "Error: disp_init not found or not executable"
+-        exit 
+-    fi
+-    
+-    if ! pgrep -f "/dev/l" > /dev/null || [ ! -e "/proc/mi_modules/mi_disp/mi_disp0" ]; then
+-        $sysdir/bin/disp_init &
+-        sleep 2.5
+-    fi
+-}
+-
+ blueLightStart() {
+     sync
+     value=$(cat $sysdir/config/display/blueLightLevel)
+@@ -109,7 +97,7 @@
+         newG=$(( lastG + (endG - lastG) * i / 20 ))
+         newR=$(( lastR + (endR - lastR) * i / 20 ))
+ 
+-        echo "colortemp 0 0 0 0 $newB $newG $newR" > /proc/mi_modules/mi_disp/mi_disp0
++        echo "$newB $newG $newR" > /sys/devices/platform/chutney-drm/colortemp
+         usleep 50000
+     done
+ 
+@@ -128,7 +116,6 @@
+ }
+ 
+ enable_blue_light_filter() {   
+-    check_disp_init
+     sync
+     blueLightStart
+     
+@@ -139,7 +126,6 @@
+ }
+ 
+ disable_blue_light_filter() {    
+-    check_disp_init
+     sync
+     
+     combinedBGR=$(cat $sysdir/config/display/blueLightRGB)
+@@ -157,7 +143,7 @@
+         newG=$(( lastG + (128 - lastG) * i / 20 ))
+         newB=$(( lastB + (128 - lastB) * i / 20 ))
+ 
+-        echo "colortemp 0 0 0 0 $newB $newG $newR" > /proc/mi_modules/mi_disp/mi_disp0
++        echo "$newB $newG $newR" > /sys/devices/platform/chutney-drm/colortemp
+         usleep 50000
+     done
+     
+@@ -211,6 +197,8 @@
+                 fi
+             fi
+         fi
++    elif [ ! -f "$blf_key" ] && [ -f "$blf_key_on_user" ] && [ ! -f "$blf_key_on" ]; then
++        enable_blue_light_filter
+     fi
+     rm -f "$lockfile"
+ }

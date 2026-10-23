@@ -1,0 +1,4 @@
+#!/bin/execlineb -S1
+# -p takes down whatever the bundle does not contain, including the
+# event-started store.
+s6-rc -v2 -up change $1

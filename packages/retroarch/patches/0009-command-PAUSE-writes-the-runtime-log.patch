@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 17:19:56 -0600
+Subject: [PATCH] command: PAUSE writes the runtime log
+
+RetroArch writes a content's runtime log only when the content is
+unloaded, so while a game runs its log lacks the current session. PAUSE
+now adds the time counted so far to the log and starts the count again;
+the unload adds the rest, so the total is unchanged. The osd pauses the
+game before it opens the switcher, which shows the play time from these
+logs.
+---
+ command.c |  7 +++++++
+ runloop.c | 21 +++++++++++++++++++++
+ runloop.h |  7 +++++++
+ 3 files changed, 35 insertions(+)
+
+diff --git a/command.c b/command.c
+index 6d29c88..ad43fd2 100644
+--- a/command.c
++++ b/command.c
+@@ -741,6 +741,13 @@ bool command_show_osd_msg(command_t *cmd, const char* arg)
+ /* PAUSE_TOGGLE flips; these set a known state whatever it was */
+ bool command_pause(command_t *cmd, const char *arg)
+ {
++   settings_t *settings = config_get_ptr();
++   /* the osd's switcher reads the log for the game under it */
++   runloop_runtime_log_flush(runloop_state_get_ptr(),
++         settings->bools.content_runtime_log,
++         settings->bools.content_runtime_log_aggregate,
++         settings->paths.directory_runtime_log,
++         settings->paths.directory_playlist);
+    return command_event(CMD_EVENT_PAUSE, NULL);
+ }
+ 
+diff --git a/runloop.c b/runloop.c
+index 679517b..0f4690f 100644
+--- a/runloop.c
++++ b/runloop.c
+@@ -661,6 +661,27 @@ static void runloop_update_runtime_log(
+ }
+ 
+ 
++/* Writes the play time so far and starts the count again, so the log is
++ * current while the content runs; the deinit adds the rest. */
++void runloop_runtime_log_flush(
++      runloop_state_t *runloop_st,
++      bool content_runtime_log,
++      bool content_runtime_log_aggregate,
++      const char *dir_runtime_log,
++      const char *dir_playlist)
++{
++   if (runloop_st->core_runtime_usec <= 0)
++      return;
++
++   if (content_runtime_log)
++      runloop_update_runtime_log(runloop_st, dir_runtime_log, dir_playlist, true);
++
++   if (content_runtime_log_aggregate)
++      runloop_update_runtime_log(runloop_st, dir_runtime_log, dir_playlist, false);
++
++   runloop_st->core_runtime_usec = 0;
++}
++
+ void runloop_runtime_log_deinit(
+       runloop_state_t *runloop_st,
+       bool content_runtime_log,
+diff --git a/runloop.h b/runloop.h
+index e9c72b7..54ce3c9 100644
+--- a/runloop.h
++++ b/runloop.h
+@@ -373,6 +373,13 @@ void runloop_runtime_log_deinit(
+       const char *dir_runtime_log,
+       const char *dir_playlist);
+ 
++void runloop_runtime_log_flush(
++      runloop_state_t *runloop_st,
++      bool content_runtime_log,
++      bool content_runtime_log_aggregate,
++      const char *dir_runtime_log,
++      const char *dir_playlist);
++
+ void runloop_event_deinit_core(void);
+ 
+ bool runloop_event_init_core(

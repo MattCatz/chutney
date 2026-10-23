@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 17:19:34 -0600
+Subject: [PATCH 5/9] oss: open /dev/dsp through libpadsp
+
+The unit's sound goes through audioserver, and libpadsp, first in
+RetroArch's DT_NEEDED, hands it /dev/dsp by interposing libc's open.
+The Makefile builds with _FILE_OFFSET_BITS=64, which turns open into
+open64 and walks past the shim to the real device that audioserver
+holds. The driver is built without it; it passes no off_t anywhere.
+Stopping and closing no longer send SNDCTL_DSP_RESET, which Onion's
+driver for this shim never sent either, and a failed reset no longer
+leaves the device open.
+---
+ audio/drivers/oss.c | 15 ++++-----------
+ 1 file changed, 4 insertions(+), 11 deletions(-)
+
+diff --git a/audio/drivers/oss.c b/audio/drivers/oss.c
+index eb5d75e..4bae649 100644
+--- a/audio/drivers/oss.c
++++ b/audio/drivers/oss.c
+@@ -13,6 +13,10 @@
+  *  You should have received a copy of the GNU General Public License along with RetroArch.
+  *  If not, see <http://www.gnu.org/licenses/>.
+  */
++/* libpadsp, which hands /dev/dsp to audioserver, interposes open, not the
++ * open64 that _FILE_OFFSET_BITS=64 selects; nothing here takes an off_t */
++#undef _FILE_OFFSET_BITS
++
+ #include <stdio.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+@@ -122,11 +126,6 @@ static bool oss_stop(void *data)
+ {
+    oss_audio_t *ossaudio  = (oss_audio_t*)data;
+ 
+-#if !defined(RETROFW)
+-   if (ioctl(ossaudio->fd, SNDCTL_DSP_RESET, 0) < 0)
+-      return false;
+-#endif
+-
+    ossaudio->is_paused = true;
+    return true;
+ }
+@@ -165,12 +164,6 @@ static void oss_free(void *data)
+ {
+    oss_audio_t *ossaudio  = (oss_audio_t*)data;
+ 
+-/*RETROFW IOCTL always returns EINVAL*/
+-#if !defined(RETROFW)
+-   if (ioctl(ossaudio->fd, SNDCTL_DSP_RESET, 0) < 0)
+-      return;
+-#endif
+-
+    close(ossaudio->fd);
+    free(data);
+ }

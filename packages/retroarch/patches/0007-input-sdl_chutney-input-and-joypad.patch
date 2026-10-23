@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 17:19:55 -0600
+Subject: [PATCH] input: sdl_chutney input and joypad drivers
+
+The Miyoo Mini's buttons are keys of a gpio-keys keyboard, which SDL3's
+evdev input (started by its chutney video driver) reports as key events.
+The sdl_chutney joypad takes those events off SDL's queue, leaving the
+quit event for the video driver, and keeps one pad's sixteen buttons:
+the face buttons, shoulders, triggers, Start and Select, with MENU as L3
+and POWER as R3, the button numbers Onion's driver gave them. Rumble
+drives the motor on GPIO 48 for a time scaled by the rumble gain and is
+stopped from the poll. The input driver is empty; both come first in
+their lists, and the pad has built-in binds.
+---
+ Makefile.common                           |   2 +
+ input/drivers/sdl_chutney_input.c         |  49 +++++
+ input/drivers_joypad/sdl_chutney_joypad.c | 247 ++++++++++++++++++++++
+ input/input_autodetect_builtin.c          |  23 ++
+ input/input_driver.c                      |   6 +
+ input/input_driver.h                      |   2 +
+ 6 files changed, 329 insertions(+)
+ create mode 100644 input/drivers/sdl_chutney_input.c
+ create mode 100644 input/drivers_joypad/sdl_chutney_joypad.c
+
+diff --git a/Makefile.common b/Makefile.common
+index fa06a5e..918de8d 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -1656,6 +1656,8 @@ else ifeq ($(HAVE_SDL_DINGUX), 1)
+ endif
+ 
+ ifeq ($(HAVE_SDL3), 1)
++   OBJ += input/drivers/sdl_chutney_input.o \
++          input/drivers_joypad/sdl_chutney_joypad.o
+    DEF_FLAGS += $(SDL3_CFLAGS)
+    LIBS += $(SDL3_LIBS)
+ endif
+diff --git a/input/drivers/sdl_chutney_input.c b/input/drivers/sdl_chutney_input.c
+new file mode 100644
+index 0000000..d1c2e35
+--- /dev/null
++++ b/input/drivers/sdl_chutney_input.c
+@@ -0,0 +1,49 @@
++/*  RetroArch - A frontend for libretro.
++ *
++ *  RetroArch is free software: you can redistribute it and/or modify it under the terms
++ *  of the GNU General Public License as published by the Free Software Found-
++ *  ation, either version 3 of the License, or (at your option) any later version.
++ *
++ *  RetroArch is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
++ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
++ *  PURPOSE.  See the GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License along with RetroArch.
++ *  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <stdint.h>
++#include <stdlib.h>
++
++#include <libretro.h>
++
++#include "../input_driver.h"
++
++/* Empty input driver: the Miyoo Mini's buttons are all the sdl_chutney
++ * joypad's */
++
++static void *sdl_chutney_input_init(const char *joypad_driver)
++{
++   return (void*)-1;
++}
++
++static void sdl_chutney_input_free(void *data) { }
++
++static uint64_t sdl_chutney_input_get_capabilities(void *data)
++{
++   return (1 << RETRO_DEVICE_JOYPAD);
++}
++
++input_driver_t input_sdl_chutney = {
++   sdl_chutney_input_init,
++   NULL,                              /* poll */
++   NULL,                              /* input_state */
++   sdl_chutney_input_free,
++   NULL,                              /* set_sensor_state */
++   NULL,                              /* get_sensor_input */
++   sdl_chutney_input_get_capabilities,
++   "sdl_chutney",
++   NULL,                              /* grab_mouse */
++   NULL,                              /* grab_stdin */
++   NULL                               /* keyboard_mapping_is_blocked */
++};
+diff --git a/input/drivers_joypad/sdl_chutney_joypad.c b/input/drivers_joypad/sdl_chutney_joypad.c
+new file mode 100644
+index 0000000..1a82cc0
+--- /dev/null
++++ b/input/drivers_joypad/sdl_chutney_joypad.c
+@@ -0,0 +1,247 @@
++/*  RetroArch - A frontend for libretro.
++ *
++ *  RetroArch is free software: you can redistribute it and/or modify it under the terms
++ *  of the GNU General Public License as published by the Free Software Found-
++ *  ation, either version 3 of the License, or (at your option) any later version.
++ *
++ *  RetroArch is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
++ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
++ *  PURPOSE.  See the GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License along with RetroArch.
++ *  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/* The Miyoo Mini's buttons (gpio-keys) as one joypad, from SDL3's key events. */
++ * driver had them. Rumble is the motor on GPIO 48, run for a time that
++ * scales with the rumble gain and stopped from the poll. */
++
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <SDL3/SDL.h>
++
++#include <libretro.h>
++#include <retro_miscellaneous.h>
++#include <features/features_cpu.h>
++
++#include "../input_driver.h"
++#include "../../config.def.h"
++#include "../../configuration.h"
++#include "../../tasks/tasks_internal.h"
++
++#define SDL_CHUTNEY_JOYPAD_NAME "Miyoo Mini Gamepad"
++#define SDL_CHUTNEY_RUMBLE_USEC 200000   /* at full gain */
++#define SDL_CHUTNEY_RUMBLE_GPIO "48"
++
++typedef struct
++{
++   uint16_t pad_state;
++   bool connected;
++   bool rumbling;
++   retro_time_t rumble_usec;   /* how long a pulse lasts at the current gain */
++   retro_time_t rumble_end;
++} sdl_chutney_joypad_t;
++
++static sdl_chutney_joypad_t sdl_chutney_joypad_st;
++
++static int sdl_chutney_joypad_id(SDL_Scancode code)
++{
++   switch (code)
++   {
++      case SDL_SCANCODE_SPACE:     return RETRO_DEVICE_ID_JOYPAD_A;
++      case SDL_SCANCODE_LCTRL:     return RETRO_DEVICE_ID_JOYPAD_B;
++      case SDL_SCANCODE_LSHIFT:    return RETRO_DEVICE_ID_JOYPAD_X;
++      case SDL_SCANCODE_LALT:      return RETRO_DEVICE_ID_JOYPAD_Y;
++      case SDL_SCANCODE_E:         return RETRO_DEVICE_ID_JOYPAD_L;
++      case SDL_SCANCODE_T:         return RETRO_DEVICE_ID_JOYPAD_R;
++      case SDL_SCANCODE_TAB:       return RETRO_DEVICE_ID_JOYPAD_L2;
++      case SDL_SCANCODE_BACKSPACE: return RETRO_DEVICE_ID_JOYPAD_R2;
++      case SDL_SCANCODE_RCTRL:     return RETRO_DEVICE_ID_JOYPAD_SELECT;
++      case SDL_SCANCODE_RETURN:    return RETRO_DEVICE_ID_JOYPAD_START;
++      case SDL_SCANCODE_ESCAPE:    return RETRO_DEVICE_ID_JOYPAD_L3;   /* MENU */
++      case SDL_SCANCODE_POWER:     return RETRO_DEVICE_ID_JOYPAD_R3;
++      case SDL_SCANCODE_UP:        return RETRO_DEVICE_ID_JOYPAD_UP;
++      case SDL_SCANCODE_DOWN:      return RETRO_DEVICE_ID_JOYPAD_DOWN;
++      case SDL_SCANCODE_LEFT:      return RETRO_DEVICE_ID_JOYPAD_LEFT;
++      case SDL_SCANCODE_RIGHT:     return RETRO_DEVICE_ID_JOYPAD_RIGHT;
++      default:                     return -1;
++   }
++}
++
++static void sdl_chutney_write(const char *path, const char *value)
++{
++   int fd = open(path, O_WRONLY);
++   if (fd >= 0)
++   {
++      if (write(fd, value, strlen(value)) < 0) { }
++      close(fd);
++   }
++}
++
++static void sdl_chutney_motor(bool on)
++{
++   static bool exported;
++   if (!exported)
++   {
++      sdl_chutney_write("/sys/class/gpio/export", SDL_CHUTNEY_RUMBLE_GPIO);
++      sdl_chutney_write("/sys/class/gpio/gpio" SDL_CHUTNEY_RUMBLE_GPIO "/direction", "out");
++      exported = true;
++   }
++   /* the motor runs while the line is low */
++   sdl_chutney_write("/sys/class/gpio/gpio" SDL_CHUTNEY_RUMBLE_GPIO "/value", on ? "0" : "1");
++}
++
++static bool sdl_chutney_joypad_set_rumble_gain(unsigned pad, unsigned gain)
++{
++   if (pad != 0)
++      return false;
++   sdl_chutney_joypad_st.rumble_usec =
++      (retro_time_t)SDL_CHUTNEY_RUMBLE_USEC * MIN(gain, 100) / 100;
++   return true;
++}
++
++static bool sdl_chutney_joypad_set_rumble(unsigned pad,
++      enum retro_rumble_effect effect, uint16_t strength)
++{
++   sdl_chutney_joypad_t *joypad = &sdl_chutney_joypad_st;
++   if (pad != 0)
++      return false;
++   if (strength && joypad->rumble_usec)
++   {
++      joypad->rumble_end = cpu_features_get_time_usec() + joypad->rumble_usec;
++      if (!joypad->rumbling)
++         sdl_chutney_motor(true);
++      joypad->rumbling = true;
++   }
++   return true;
++}
++
++static const char *sdl_chutney_joypad_name(unsigned port)
++{
++   return port == 0 ? SDL_CHUTNEY_JOYPAD_NAME : NULL;
++}
++
++static void *sdl_chutney_joypad_init(void *data)
++{
++   settings_t *settings = config_get_ptr();
++
++   memset(&sdl_chutney_joypad_st, 0, sizeof(sdl_chutney_joypad_st));
++   sdl_chutney_joypad_set_rumble_gain(0,
++         settings ? settings->uints.input_rumble_gain : DEFAULT_RUMBLE_GAIN);
++   input_autoconfigure_connect(SDL_CHUTNEY_JOYPAD_NAME, NULL, NULL,
++         sdl_chutney_joypad.ident, 0, 0, 0);
++   sdl_chutney_joypad_st.connected = true;
++   return (void*)-1;
++}
++
++static void sdl_chutney_joypad_destroy(void)
++{
++   if (sdl_chutney_joypad_st.connected)
++      input_autoconfigure_disconnect(0, sdl_chutney_joypad.ident);
++   if (sdl_chutney_joypad_st.rumbling)
++      sdl_chutney_motor(false);
++   memset(&sdl_chutney_joypad_st, 0, sizeof(sdl_chutney_joypad_st));
++}
++
++static bool sdl_chutney_joypad_query_pad(unsigned port)
++{
++   return port == 0 && sdl_chutney_joypad_st.connected;
++}
++
++static int32_t sdl_chutney_joypad_button(unsigned port, uint16_t joykey)
++{
++   if (port != 0 || joykey >= 16)
++      return 0;
++   return (sdl_chutney_joypad_st.pad_state & (1 << joykey)) != 0;
++}
++
++static void sdl_chutney_joypad_get_buttons(unsigned port, input_bits_t *state)
++{
++   if (port == 0)
++   {
++      BITS_COPY16_PTR(state, sdl_chutney_joypad_st.pad_state);
++   }
++   else
++   {
++      BIT256_CLEAR_ALL_PTR(state);
++   }
++}
++
++static int16_t sdl_chutney_joypad_axis(unsigned port, uint32_t joyaxis)
++{
++   return 0;
++}
++
++static int16_t sdl_chutney_joypad_state(rarch_joypad_info_t *joypad_info,
++      const struct retro_keybind *binds, unsigned port)
++{
++   size_t i;
++   int16_t ret = 0;
++
++   if (joypad_info->joy_idx != 0)
++      return 0;
++   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
++   {
++      /* Auto-binds are per joypad, not per user. */
++      const uint64_t joykey = (binds[i].joykey != NO_BTN)
++         ? binds[i].joykey : joypad_info->auto_binds[i].joykey;
++      if ((uint16_t)joykey != NO_BTN && (uint16_t)joykey < 16 &&
++            (sdl_chutney_joypad_st.pad_state & (1 << (uint16_t)joykey)))
++         ret |= (1 << i);
++   }
++   return ret;
++}
++
++/* Only key events are taken from the queue: the video driver reads the
++ * quit event from it. */
++static void sdl_chutney_joypad_poll(void)
++{
++   sdl_chutney_joypad_t *joypad = &sdl_chutney_joypad_st;
++   SDL_Event events[16];
++   int n, i;
++
++   if (joypad->rumbling && cpu_features_get_time_usec() >= joypad->rumble_end)
++   {
++      sdl_chutney_motor(false);
++      joypad->rumbling = false;
++   }
++
++   SDL_PumpEvents();
++   while ((n = SDL_PeepEvents(events, ARRAY_SIZE(events), SDL_GETEVENT,
++               SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP)) > 0)
++   {
++      for (i = 0; i < n; i++)
++      {
++         int id = sdl_chutney_joypad_id(events[i].key.scancode);
++         if (id < 0)
++            continue;
++         if (events[i].type == SDL_EVENT_KEY_DOWN)
++            BIT16_SET(joypad->pad_state, id);
++         else
++            BIT16_CLEAR(joypad->pad_state, id);
++      }
++   }
++}
++
++input_device_driver_t sdl_chutney_joypad = {
++   sdl_chutney_joypad_init,
++   sdl_chutney_joypad_query_pad,
++   sdl_chutney_joypad_destroy,
++   sdl_chutney_joypad_button,
++   sdl_chutney_joypad_state,
++   sdl_chutney_joypad_get_buttons,
++   sdl_chutney_joypad_axis,
++   sdl_chutney_joypad_poll,
++   sdl_chutney_joypad_set_rumble,
++   sdl_chutney_joypad_set_rumble_gain,
++   NULL, /* set_sensor_state */
++   NULL, /* get_sensor_input */
++   sdl_chutney_joypad_name,
++   "sdl_chutney",
++};
+diff --git a/input/input_autodetect_builtin.c b/input/input_autodetect_builtin.c
+index d2e59ef..cdd7dfc 100644
+--- a/input/input_autodetect_builtin.c
++++ b/input/input_autodetect_builtin.c
+@@ -94,6 +94,26 @@ DECL_AXIS_EX(r_y_plus,  +3, "R-Stick down") \
+ DECL_AXIS_EX(r_y_minus, -3, "R-Stick up")
+ #endif
+ 
++#ifdef HAVE_SDL3
++#define SDL_CHUTNEY_DEFAULT_BINDS \
++DECL_BTN_EX(a,           8, "A") \
++DECL_BTN_EX(b,           0, "B") \
++DECL_BTN_EX(x,           9, "X") \
++DECL_BTN_EX(y,           1, "Y") \
++DECL_BTN_EX(start,       3, "Start") \
++DECL_BTN_EX(select,      2, "Select") \
++DECL_BTN_EX(up,          4, "D-Pad Up") \
++DECL_BTN_EX(down,        5, "D-Pad Down") \
++DECL_BTN_EX(left,        6, "D-Pad Left") \
++DECL_BTN_EX(right,       7, "D-Pad Right") \
++DECL_BTN_EX(l,          10, "L") \
++DECL_BTN_EX(r,          11, "R") \
++DECL_BTN_EX(l2,         12, "L2") \
++DECL_BTN_EX(r2,         13, "R2") \
++DECL_BTN_EX(l3,         14, "Menu") \
++DECL_BTN_EX(r3,         15, "Power")
++#endif
++
+ #if defined(ANDROID)
+ #define ANDROID_DEFAULT_BINDS \
+ DECL_BTN(a, 97) \
+@@ -747,6 +767,9 @@ const char* const input_builtin_autoconfs[] =
+ #if defined(DINGUX) && defined(HAVE_SDL_DINGUX)
+    DECL_AUTOCONF_DEVICE("Dingux Gamepad", "sdl_dingux", DINGUX_SDL_DEFAULT_BINDS),
+ #endif
++#ifdef HAVE_SDL3
++   DECL_AUTOCONF_DEVICE("Miyoo Mini Gamepad", "sdl_chutney", SDL_CHUTNEY_DEFAULT_BINDS),
++#endif
+ #if defined(ANDROID)
+    DECL_AUTOCONF_DEVICE("Android Gamepad", "android", ANDROID_DEFAULT_BINDS),
+    DECL_AUTOCONF_DEVICE("XPERIA Play", "android", XPERIA_PLAY_DEFAULT_BINDS),
+diff --git a/input/input_driver.c b/input/input_driver.c
+index beba85e..b7f87fc 100644
+--- a/input/input_driver.c
++++ b/input/input_driver.c
+@@ -223,6 +223,9 @@ static hid_driver_t null_hid = {
+ #endif
+ 
+ input_device_driver_t *joypad_drivers[] = {
++#ifdef HAVE_SDL3
++   &sdl_chutney_joypad,
++#endif
+ #ifdef HAVE_XINPUT
+    &xinput_joypad,
+ #endif
+@@ -300,6 +303,9 @@ input_device_driver_t *joypad_drivers[] = {
+ };
+ 
+ input_driver_t *input_drivers[] = {
++#ifdef HAVE_SDL3
++   &input_sdl_chutney,
++#endif
+ #ifdef ORBIS
+    &input_ps4,
+ #endif
+diff --git a/input/input_driver.h b/input/input_driver.h
+index 3b54a0f..3c842e4 100644
+--- a/input/input_driver.h
++++ b/input/input_driver.h
+@@ -1181,6 +1181,7 @@ extern hid_driver_t *hid_drivers[];
+ extern input_driver_t input_android;
+ extern input_driver_t input_sdl;
+ extern input_driver_t input_sdl_dingux;
++extern input_driver_t input_sdl_chutney;
+ extern input_driver_t input_dinput;
+ extern input_driver_t input_x;
+ extern input_driver_t input_ps4;
+@@ -1211,6 +1212,7 @@ extern input_device_driver_t udev_joypad;
+ extern input_device_driver_t xinput_joypad;
+ extern input_device_driver_t sdl_joypad;
+ extern input_device_driver_t sdl_dingux_joypad;
++extern input_device_driver_t sdl_chutney_joypad;
+ extern input_device_driver_t ps4_joypad;
+ extern input_device_driver_t ps3_joypad;
+ extern input_device_driver_t psp_joypad;

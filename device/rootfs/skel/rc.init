@@ -1,0 +1,4 @@
+#!/bin/execlineb -S1
+# Run by s6-linux-init once s6-svscan (PID 1) is up; $1 is the runlevel.
+if { s6-rc-init /run/service }
+/etc/s6-linux-init/current/scripts/runlevel $1

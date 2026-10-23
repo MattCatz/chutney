@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 17:19:34 -0600
+Subject: [PATCH 4/9] file_path: the application directory is the card's
+ RetroArch
+
+Onion's retroarch.cfg names its directories relative to the executable
+(":/.retroarch/...", ":/cores", ...), which resolved to the card's
+RetroArch directory when RetroArch ran from there. It runs from the
+store, so ":" would point into a read-only store path. The application
+directory is /mnt/SDCARD/RetroArch/, where the configuration, states,
+saves and the rest of RetroArch's data stay.
+---
+ libretro-common/file/file_path.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libretro-common/file/file_path.c b/libretro-common/file/file_path.c
+index 21bfe96..b8622f5 100644
+--- a/libretro-common/file/file_path.c
++++ b/libretro-common/file/file_path.c
+@@ -1439,8 +1439,8 @@ size_t fill_pathname_application_dir(char *s, size_t len)
+ #ifdef __WINRT__
+    return strlcpy(s, uwp_dir_install, len);
+ #else
+-   fill_pathname_application_path(s, len);
+-   return path_basedir(s);
++   /* the executable is in the store; the data it names this way is on the card */
++   return strlcpy(s, "/mnt/SDCARD/RetroArch/", len);
+ #endif
+ }
+ 

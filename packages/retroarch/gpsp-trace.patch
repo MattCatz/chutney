@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 14:57:19 -0600
+Subject: [PATCH] gpsp-trace: log why translated code is rebuilt
+
+Test builds only. Counts every flush of the translation caches by cause
+(a CPU store into translated RAM code, a DMA into it, the RAM or ROM
+cache filling up, a full flush for a state load or cheat), and for each
+store the writer's PC, the address written, its code mark and whether
+that mark comes from code translated since the last flush (the range a
+flush clears) or is stale; counts translations by region and mode, with
+the bytes generated and the time spent, the blocks translated most and
+those entered at the top of IWRAM. Once a second it appends the totals,
+the last 16 flushes and the top 20 blocks to /tmp/gpsp-trace.log.
+---
+ arm/arm_stub.S |   2 +
+ cpu.h          |   7 ++
+ cpu_threaded.c | 183 +++++++++++++++++++++++++++++++++++++++++++++++--
+ gba_memory.c   |   8 +++
+ main.c         |   1 +
+ 5 files changed, 195 insertions(+), 6 deletions(-)
+
+diff --git a/arm/arm_stub.S b/arm/arm_stub.S
+index b192006..82b7221 100644
+--- a/arm/arm_stub.S
++++ b/arm/arm_stub.S
+@@ -552,6 +552,8 @@ ext_store_oam_ram_u##store_type:                                             ;\
+   add pc, lr, #4                          /* return                        */;\
+                                                                              ;\
+ 3: /* Flush RAM cache and "resume" execution via re-compile */               ;\
++  add r1, r0, r2                          /* gpsp-trace: sentinel address  */;\
++  str r1, [reg_base, #(62 * 4)]           /* reg[REG_TRACE_SMC_PTR]        */;\
+   ldr r0, [lr]                            /* load PC                       */;\
+   str r0, [reg_base, #REG_PC]             /* write out PC                  */;\
+   call_c_function(flush_translation_cache_ram)                               ;\
+diff --git a/cpu.h b/cpu.h
+index dd6cb89..45c011e 100644
+--- a/cpu.h
++++ b/cpu.h
+@@ -169,6 +169,13 @@ void flush_translation_cache_ram(void);
+ void dump_translation_cache(void);
+ void init_dynarec_caches(void);
+ void flush_dynarec_caches(void);
++
++/* gpsp-trace: why translated code is thrown away and rebuilt (test builds) */
++#define REG_TRACE_SMC_PTR 62   /* the sentinel word a store hit, from the stub */
++enum { TR_SMC_CPU, TR_SMC_DMA, TR_RAM_FULL, TR_ALL, TR_ROM_FULL, TR_CAUSES };
++extern u32 trace_cause_override;   /* TR_* + 1, or 0 */
++extern u32 trace_dma_pending, trace_dma_src, trace_dma_dst, trace_dma_len, trace_dma_chan;
++void trace_frame(void);
+ void init_emitter(bool);
+ void init_bios_hooks(void);
+ 
+diff --git a/cpu_threaded.c b/cpu_threaded.c
+index f491670..721c48c 100644
+--- a/cpu_threaded.c
++++ b/cpu_threaded.c
+@@ -2544,6 +2544,8 @@ inline static ramtag_type* get_ram_tag(u16 tagval) {
+   pc &= ~0x01                                                                 \
+ 
+ 
++static bool trace_translate(u32 pc, bool ram_region, bool thumb);
++
+ #define block_lookup_translate_builder(type)                                  \
+ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
+ {                                                                             \
+@@ -2575,7 +2577,7 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
+         bool result;                                                          \
+         u8 *blkptr = ram_translation_ptr + block_prologue_size;               \
+         trentry->offset_##type = blkptr - ram_translation_cache;              \
+-        result = translate_block_##type(pc, true);                            \
++        result = trace_translate(pc, true, thumb);                            \
+                                                                               \
+         if (result)                                                           \
+           return blkptr;                                                      \
+@@ -2615,7 +2617,7 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
+         *blk_offset_addr = (u32)(rom_translation_ptr - rom_translation_cache);\
+         rom_translation_ptr += sizeof(hashhdr_type);                          \
+         blkptr = rom_translation_ptr + block_prologue_size;                   \
+-        result = translate_block_##type(pc, false);                           \
++        result = trace_translate(pc, false, thumb);                           \
+                                                                               \
+         if (result)                                                           \
+           return blkptr;                                                      \
+@@ -3102,9 +3104,10 @@ bool translate_block_arm(u32 pc, bool ram_region)
+        the beginning. */
+ 
+     if(translation_ptr > translation_cache_limit) {
+-      if (ram_region)
++      if (ram_region) {
++        trace_cause_override = TR_RAM_FULL + 1;
+         flush_translation_cache_ram();
+-      else
++      } else
+         flush_translation_cache_rom();
+       return false;
+     }
+@@ -3264,9 +3267,10 @@ bool translate_block_thumb(u32 pc, bool ram_region)
+ 
+     if(translation_ptr > translation_cache_limit)
+     {
+-      if (ram_region)
++      if (ram_region) {
++        trace_cause_override = TR_RAM_FULL + 1;
+         flush_translation_cache_ram();
+-      else
++      } else
+         flush_translation_cache_rom();
+       return false;
+     }
+@@ -3339,8 +3343,165 @@ void init_bios_hooks(void)
+   rom_cache_watermark = (u32)(rom_translation_ptr - rom_translation_cache);
+ }
+ 
++#include <time.h>
++
++#define TRACE_HASH 4096
++#define TRACE_RING 16
++
++u32 trace_cause_override;
++u32 trace_dma_pending, trace_dma_src, trace_dma_dst, trace_dma_len, trace_dma_chan;
++
++static FILE *trace_out;
++static u32 trace_frames, trace_seconds;
++static u32 trace_flush[TR_CAUSES];
++static u32 trace_xlate[2][2];          /* [ram][thumb] */
++static u32 trace_bytes;
++static u64 trace_ns;
++static struct { u32 key, count; } trace_blocks[TRACE_HASH];
++static struct { u32 cause, pc, addr, extra, extra2; } trace_ring[TRACE_RING];
++static u32 trace_ring_n;
++static u32 trace_stack_xlate, trace_stack_pcs[8];   /* blocks entered at 0x03007000 and up */
++static u32 trace_smc_cur, trace_smc_stale;           /* store hit a current / a stale mark */
++
++static u64 trace_now(void)
++{
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++/* GBA address of the sentinel word reg[REG_TRACE_SMC_PTR] points at */
++static u32 trace_smc_addr(void)
++{
++  u8 *p = (u8 *)(uintptr_t)reg[REG_TRACE_SMC_PTR];
++  if (p >= iwram && p < iwram + 0x8000)
++    return 0x03000000 + (u32)(p - iwram);
++  if (p >= ewram + 0x40000 && p < ewram + 0x80000)
++    return 0x02000000 + (u32)(p - (ewram + 0x40000));
++  return 0;
++}
++
++static void trace_record(u32 cause, u32 pc, u32 addr, u32 extra, u32 extra2)
++{
++  u32 i = trace_ring_n++ % TRACE_RING;
++  trace_flush[cause]++;
++  trace_ring[i].cause = cause;
++  trace_ring[i].pc = pc;
++  trace_ring[i].addr = addr;
++  trace_ring[i].extra = extra;
++  trace_ring[i].extra2 = extra2;
++}
++
++static void trace_block(u32 key)
++{
++  u32 h = (key * 2654435761U) >> 20, n;
++  for (n = 0; n < TRACE_HASH; n++, h = (h + 1) & (TRACE_HASH - 1)) {
++    if (trace_blocks[h].key == key || !trace_blocks[h].count) {
++      trace_blocks[h].key = key;
++      trace_blocks[h].count++;
++      return;
++    }
++  }
++}
++
++static bool trace_translate(u32 pc, bool ram_region, bool thumb)
++{
++  u8 *before = ram_region ? ram_translation_ptr : rom_translation_ptr;
++  u64 t0 = trace_now();
++  bool ok = thumb ? translate_block_thumb(pc, ram_region)
++                  : translate_block_arm(pc, ram_region);
++  u8 *after = ram_region ? ram_translation_ptr : rom_translation_ptr;
++  trace_ns += trace_now() - t0;
++  trace_xlate[ram_region][thumb]++;
++  if (after > before)
++    trace_bytes += (u32)(after - before);
++  trace_block(pc | (thumb ? 1 : 0));
++  if (ram_region && (pc >> 24) == 3 && (pc & 0x7FFF) >= 0x7000)
++    trace_stack_pcs[trace_stack_xlate++ % 8] = pc | (thumb ? 1 : 0);
++  return ok;
++}
++
++static const char *trace_names[TR_CAUSES] = { "smc_cpu", "smc_dma", "ram_full", "all", "rom_full" };
++
++void trace_frame(void)
++{
++  u32 i, j;
++  if (++trace_frames < 60)
++    return;
++  trace_frames = 0;
++  trace_seconds++;
++  if (!trace_out) {
++    trace_out = fopen("/tmp/gpsp-trace.log", "a");
++    if (!trace_out)
++      return;
++    setvbuf(trace_out, NULL, _IOLBF, 0);
++  }
++  fprintf(trace_out, "t=%u xlate rom_arm=%u rom_thumb=%u ram_arm=%u ram_thumb=%u bytes=%u time_us=%u |",
++          trace_seconds, trace_xlate[0][0], trace_xlate[0][1], trace_xlate[1][0], trace_xlate[1][1],
++          trace_bytes, (u32)(trace_ns / 1000));
++  for (i = 0; i < TR_CAUSES; i++)
++    fprintf(trace_out, " %s=%u", trace_names[i], trace_flush[i]);
++  fprintf(trace_out, " | iwram_code=%x-%x ewram_code=%x-%x | smc_mark cur=%u stale=%u | stack_xlate=%u",
++          iwram_code_min, iwram_code_max, ewram_code_min, ewram_code_max,
++          trace_smc_cur, trace_smc_stale, trace_stack_xlate);
++  for (i = 0; i < MIN(trace_stack_xlate, 8); i++)
++    fprintf(trace_out, " %08x", trace_stack_pcs[i]);
++  fprintf(trace_out, "\n");
++
++  for (i = 0; i < MIN(trace_ring_n, TRACE_RING); i++) {
++    u32 k = (trace_ring_n - 1 - i) % TRACE_RING;
++    if (trace_ring[k].cause == TR_SMC_DMA)
++      fprintf(trace_out, "  flush smc_dma ch=%u src=%08x dst=%08x len=%u\n", trace_ring[k].extra,
++              trace_ring[k].pc, trace_ring[k].addr, trace_ring[k].extra2);
++    else
++      fprintf(trace_out, "  flush %s pc=%08x addr=%08x %s mark=%08x\n", trace_names[trace_ring[k].cause],
++              trace_ring[k].pc, trace_ring[k].addr, trace_ring[k].extra ? "cur" : "STALE", trace_ring[k].extra2);
++  }
++
++  for (j = 0; j < 20; j++) {
++    u32 best = TRACE_HASH;
++    for (i = 0; i < TRACE_HASH; i++)
++      if (trace_blocks[i].count && (best == TRACE_HASH || trace_blocks[i].count > trace_blocks[best].count))
++        best = i;
++    if (best == TRACE_HASH)
++      break;
++    fprintf(trace_out, "  block %08x %s x%u\n", trace_blocks[best].key & ~1U,
++            (trace_blocks[best].key & 1) ? "thumb" : "arm", trace_blocks[best].count);
++    trace_blocks[best].count = 0;
++  }
++
++  memset(trace_blocks, 0, sizeof(trace_blocks));
++  memset(trace_flush, 0, sizeof(trace_flush));
++  memset(trace_xlate, 0, sizeof(trace_xlate));
++  trace_bytes = 0;
++  trace_ns = 0;
++  trace_ring_n = 0;
++  trace_stack_xlate = trace_smc_cur = trace_smc_stale = 0;
++}
++
+ void flush_translation_cache_ram(void)
+ {
++  if (trace_cause_override) {
++    trace_record(trace_cause_override - 1, reg[REG_PC], 0, 0, 0);
++    trace_cause_override = 0;
++  } else if (trace_dma_pending) {
++    trace_record(TR_SMC_DMA, trace_dma_src, trace_dma_dst, trace_dma_chan, trace_dma_len);
++    trace_dma_pending = 0;
++  } else {
++    u32 addr = trace_smc_addr(), cur = 0, mark = 0;
++    if ((addr >> 24) == 3) {
++      u32 off = addr & 0x7FFC;
++      cur  = iwram_code_max && off + 8 >= (iwram_code_min & ~15U) && off <= iwram_code_max + 8;
++      mark = address32(iwram, off);
++    } else if ((addr >> 24) == 2) {
++      u32 off = addr & 0x3FFFC;
++      cur  = ewram_code_max && off + 8 >= (ewram_code_min & ~15U) && off <= ewram_code_max + 8;
++      mark = address32(ewram, 0x40000 + off);
++    }
++    if (cur) trace_smc_cur++; else trace_smc_stale++;
++    trace_record(TR_SMC_CPU, reg[REG_PC], addr, cur, mark);
++  }
++
+   /* Flushes RAM caches avoiding doing too much work (ie. wiping unused memory) */
+   flush_ram_count++;
+   /*printf("ram flush %d (pc %x), %x to %x, %x to %x\n",
+@@ -3379,6 +3540,11 @@ void flush_translation_cache_ram(void)
+ 
+ void flush_translation_cache_rom(void)
+ {
++  if (trace_cause_override) {
++    trace_record(trace_cause_override - 1, reg[REG_PC], 0, 0, 0);
++    trace_cause_override = 0;
++  } else
++    trace_record(TR_ROM_FULL, reg[REG_PC], 0, 0, 0);
+   /* We flush the generated code except for everything below the watermark. */
+   last_rom_translation_ptr = &rom_translation_cache[rom_cache_watermark];
+   rom_translation_ptr      = &rom_translation_cache[rom_cache_watermark];
+@@ -3405,7 +3571,9 @@ void init_dynarec_caches(void)
+ void flush_dynarec_caches(void)
+ {
+   /* Flush ROM and RAM caches. */
++  trace_cause_override = TR_ALL + 1;
+   flush_translation_cache_rom();
++  trace_cause_override = TR_ALL + 1;
+   ewram_code_min = 0;
+   ewram_code_max = 0x40000;
+   iwram_code_min = 0;
+diff --git a/gba_memory.c b/gba_memory.c
+index fd1c7de..825b0a1 100644
+--- a/gba_memory.c
++++ b/gba_memory.c
+@@ -2118,6 +2118,14 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
+   if (dmach->irq)
+     ret |= flag_interrupt(IRQ_DMA0 << dma_chan);
+ 
++  if (ret & CPU_ALERT_SMC) {
++    trace_dma_pending = 1;
++    trace_dma_chan    = dma_chan;
++    trace_dma_src     = src_ptr;
++    trace_dma_dst     = dst_ptr;
++    trace_dma_len     = byte_length;
++  }
++
+   // This is an approximation for the most common case (no region cross)
+   if (usedcycles)
+     *usedcycles += dmach->length * (
+diff --git a/main.c b/main.c
+index 55401d7..973e1f7 100644
+--- a/main.c
++++ b/main.c
+@@ -228,6 +228,7 @@ u32 function_cc update_gba(int remaining_cycles)
+           gbc_update_count = 0;
+           oam_update_count = 0;
+           flush_ram_count = 0;
++          trace_frame();
+ 
+           // Force audio generation. Need to flush samples for this frame.
+           render_gbc_sound();

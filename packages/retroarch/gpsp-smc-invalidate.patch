@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 15:26:51 -0600
+Subject: [PATCH] dynarec: invalidate only the RAM blocks a write hits
+
+A store or DMA into translated RAM code flushed the whole RAM
+translation cache, so games that rewrite a few words of code every frame
+(Golden Sun patches operands into a loop and builds routines at the top
+of IWRAM) had every routine in RAM retranslated hundreds of times a
+second. Each translated RAM block is now recorded with its GBA range and
+host code, indexed by 64-byte chunk; a write kills only the blocks
+covering it. A killed block's tag lookup is cleared and its entry
+becomes a stub that sends the direct branches still aimed at it through
+the indirect-branch lookup, which translates it anew. Direct branches
+into RAM blocks only come from other RAM blocks and always land on an
+entry, so no branch is left pointing at stale code. The writer resumes
+in place unless its own block was killed. Dead code is reclaimed when
+the cache fills and is flushed whole; overflowing the tables, or a host
+without the stub, falls back to whole flushes.
+---
+ arm/arm_stub.S |  14 ++-
+ cpu.h          |   8 ++
+ cpu_threaded.c | 254 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ gba_memory.c   |   8 ++
+ 4 files changed, 278 insertions(+), 6 deletions(-)
+
+diff --git a/arm/arm_stub.S b/arm/arm_stub.S
+index b192006..539939e 100644
+--- a/arm/arm_stub.S
++++ b/arm/arm_stub.S
+@@ -551,11 +551,17 @@ ext_store_oam_ram_u##store_type:                                             ;\
+   str r2, [reg_base, #OAM_UPDATED]        /* write non zero to signal      */;\
+   add pc, lr, #4                          /* return                        */;\
+                                                                              ;\
+-3: /* Flush RAM cache and "resume" execution via re-compile */               ;\
++3: /* Invalidate what the store hit, resume via re-lookup if needed */     ;\
++  add r1, r0, r2                          /* the shadow word hit           */;\
++  str r1, [reg_base, #(62 * 4)]           /* reg[REG_SMC_PTR]              */;\
+   ldr r0, [lr]                            /* load PC                       */;\
+   str r0, [reg_base, #REG_PC]             /* write out PC                  */;\
+-  call_c_function(flush_translation_cache_ram)                               ;\
+-  b resume_pc                             /* continue execution            */;\
++  mov r0, lr                              /* the writer's host code        */;\
++  call_c_function(smc_store_hit)                                             ;\
++  cmp r0, #0                                                                 ;\
++  bne resume_pc                           /* writer's block is gone        */;\
++  restore_flags()                                                            ;\
++  add pc, lr, #4                          /* return to the writer          */;\
+ 
+ @ for ignored areas, just return
+ ext_store_ignore:
+@@ -680,7 +686,7 @@ write_epilogue:
+   mov r2, r0                              @ r2 is stored across C calls
+   tst r2, #CPU_ALERT_SMC                  @ check for SMC code
+   beq 1f
+-  call_c_function(flush_translation_cache_ram)   @ Flush RAM if bit is set
++  call_c_function(smc_dma_hit)            @ invalidate what the DMA wrote
+ 
+ 1:
+   tst r2, #CPU_ALERT_IRQ                  @ check for IRQs
+diff --git a/cpu.h b/cpu.h
+index dd6cb89..468ffc5 100644
+--- a/cpu.h
++++ b/cpu.h
+@@ -169,6 +169,14 @@ void flush_translation_cache_ram(void);
+ void dump_translation_cache(void);
+ void init_dynarec_caches(void);
+ void flush_dynarec_caches(void);
++
++/* reg[REG_SMC_PTR] is the shadow word a CPU store hit; the DMA range is
++   the span of the last DMAs that hit code. */
++#define REG_SMC_PTR 62
++u32 function_cc smc_store_hit(u8 *writer);
++void function_cc smc_dma_hit(void);
++extern u32 smc_dma_lo, smc_dma_hi;
+ void init_emitter(bool);
+ void init_bios_hooks(void);
+ 
+diff --git a/cpu_threaded.c b/cpu_threaded.c
+index f491670..aab728a 100644
+--- a/cpu_threaded.c
++++ b/cpu_threaded.c
+@@ -3007,6 +3007,8 @@ if (ram_region) {                                                             \
+   }                                                                           \
+ }                                                                             \
+ 
++static void smc_register(u32 start, u32 end, bool thumb, u8 *host, u8 *host_end);
++
+ bool translate_block_arm(u32 pc, bool ram_region)
+ {
+   u32 opcode = 0;
+@@ -3049,6 +3051,7 @@ bool translate_block_arm(u32 pc, bool ram_region)
+   }
+ 
+   generate_block_prologue();
++  u8 *block_host_entry = translation_ptr;
+ 
+   /* This is a function because it's used a lot more than it might seem (all
+      of the data processing functions can access it), and its expansion was
+@@ -3152,8 +3155,10 @@ bool translate_block_arm(u32 pc, bool ram_region)
+     }
+   }
+ 
+-  if (ram_region)
++  if (ram_region) {
++    smc_register(block_start_pc, block_end_pc, false, block_host_entry, translation_ptr);
+     ram_translation_ptr = translation_ptr;
++  }
+   else
+     rom_translation_ptr = translation_ptr;
+ 
+@@ -3212,6 +3217,7 @@ bool translate_block_thumb(u32 pc, bool ram_region)
+   }
+ 
+   generate_block_prologue();
++  u8 *block_host_entry = translation_ptr;
+ 
+   /* This is a function because it's used a lot more than it might seem (all
+      of the data processing functions can access it), and its expansion was
+@@ -3309,8 +3315,10 @@ bool translate_block_thumb(u32 pc, bool ram_region)
+     }
+   }
+ 
+-  if (ram_region)
++  if (ram_region) {
++    smc_register(block_start_pc, block_end_pc, true, block_host_entry, translation_ptr);
+     ram_translation_ptr = translation_ptr;
++  }
+   else
+     rom_translation_ptr = translation_ptr;
+ 
+@@ -3339,8 +3347,250 @@ void init_bios_hooks(void)
+   rom_cache_watermark = (u32)(rom_translation_ptr - rom_translation_cache);
+ }
+ 
++/* Direct branches into RAM blocks only come from other RAM blocks (ARM and
++   Thumb branch ranges cannot reach RAM from ROM) and always land on an
++   entry, so the stub smc_kill writes catches every stale branch. */
++   indexed by 64-byte chunk. A write into code invalidates only the blocks
++   covering it: its tag lookup is cleared, so the next lookup translates it
++   anew, and its entry is overwritten with a stub that sends every direct
++   branch still pointing at it through the indirect-branch lookup. Direct
++   branches into RAM blocks only come from other RAM blocks (ARM and Thumb
++   branch ranges cannot reach RAM from ROM), and always land on an entry.
++   Dead code stays in the cache until it fills and is flushed whole; the
++   tables overflowing falls back to whole flushes until then. */
++
++#define SMC_MAX_BLOCKS   16384
++#define SMC_MAX_NODES    49152
++#define SMC_CHUNK_SHIFT  6
++#define SMC_STUB_SIZE    12
++
++typedef struct
++{
++  u32 start, end;      /* GBA range [start, end), region bits included */
++  u8 *host, *host_end;
++  u8 thumb, live;
++} smc_block_type;
++
++typedef struct
++{
++  u32 next;            /* node index + 1, 0 ends the list */
++  u32 block;
++} smc_node_type;
++
++static smc_block_type smc_blocks[SMC_MAX_BLOCKS];
++static smc_node_type smc_nodes[SMC_MAX_NODES];
++static u32 smc_nblocks, smc_nnodes, smc_free;
++static u32 smc_iwram_head[0x8000 >> SMC_CHUNK_SHIFT];
++static u32 smc_ewram_head[0x40000 >> SMC_CHUNK_SHIFT];
++static bool smc_overflow;
++u32 smc_dma_lo = ~0U, smc_dma_hi = 0;
++
++static void smc_reset(void)
++{
++  smc_nblocks = smc_nnodes = smc_free = 0;
++  smc_overflow = false;
++  memset(smc_iwram_head, 0, sizeof(smc_iwram_head));
++  memset(smc_ewram_head, 0, sizeof(smc_ewram_head));
++}
++
++/* A RAM address with its mirror bits cleared, or 0 outside IWRAM/EWRAM */
++static u32 smc_norm(u32 addr)
++{
++  switch (addr >> 24) {
++    case 0x2: return 0x02000000 | (addr & 0x3FFFF);
++    case 0x3: return 0x03000000 | (addr & 0x7FFF);
++  }
++  return 0;
++}
++
++static u32 *smc_chunk(u32 naddr)
++{
++  if ((naddr >> 24) == 0x3)
++    return &smc_iwram_head[(naddr & 0x7FFF) >> SMC_CHUNK_SHIFT];
++  return &smc_ewram_head[(naddr & 0x3FFFF) >> SMC_CHUNK_SHIFT];
++}
++
++static void smc_register(u32 start, u32 end, bool thumb, u8 *host, u8 *host_end)
++{
++  u32 b, a, last;
++  start = smc_norm(start);
++  end = smc_norm(end - 1) + 1;
++  if (smc_overflow || !start || end <= start || (start >> 24) != ((end - 1) >> 24))
++    goto overflow;
++  if (smc_nblocks == SMC_MAX_BLOCKS)
++    goto overflow;
++  b = smc_nblocks++;
++  smc_blocks[b].start = start;
++  smc_blocks[b].end = end;
++  smc_blocks[b].host = host;
++  smc_blocks[b].host_end = host_end;
++  smc_blocks[b].thumb = thumb;
++  smc_blocks[b].live = 1;
++
++  last = (end - 1) >> SMC_CHUNK_SHIFT;
++  for (a = start >> SMC_CHUNK_SHIFT; a <= last; a++) {
++    u32 *head = smc_chunk(a << SMC_CHUNK_SHIFT), n;
++    if (smc_free) {
++      n = smc_free - 1;
++      smc_free = smc_nodes[n].next;
++    } else if (smc_nnodes < SMC_MAX_NODES)
++      n = smc_nnodes++;
++    else
++      goto overflow;
++    smc_nodes[n].block = b;
++    smc_nodes[n].next = *head;
++    *head = n + 1;
++  }
++  return;
++
++overflow:
++  smc_overflow = true;
++}
++
++/* Kills a block: no lookup finds it, and its entry re-dispatches through
++   the indirect-branch lookup. False if its code is too short for the stub. */
++static bool smc_kill(smc_block_type *b)
++{
++  u32 *stub = (u32 *)b->host;
++  u16 *tagp = ((b->start >> 24) == 0x3)
++    ? (u16 *)(iwram + (b->start & 0x7FFF))
++    : (u16 *)(ewram + 0x40000 + (b->start & 0x3FFFF));
++  u32 offset = (u32)(b->host - ram_translation_cache);
++
++#if defined(ARM_ARCH)
++  if (b->host_end - b->host < SMC_STUB_SIZE)
++    return false;
++#else
++  return false;   /* no entry stub for this host: whole flushes */
++#endif
++  b->live = 0;
++  if (VALID_TAG(*tagp)) {
++    ramtag_type *t = get_ram_tag(*tagp);
++    if (b->thumb && t->offset_thumb == offset)
++      t->offset_thumb = 0;
++    else if (!b->thumb && t->offset_arm == offset)
++      t->offset_arm = 0;
++  }
++#if defined(ARM_ARCH)
++  stub[0] = 0xE59F0000;                           /* ldr r0, [pc]       */
++  stub[1] = 0xE59BF000 | (4 * (REG_USERDEF +      /* ldr pc, [r11, #fn] */
++            (b->thumb ? armfn_indirect_thumb : armfn_indirect_arm)));
++  stub[2] = b->start;                             /* the GBA entry      */
++  platform_cache_sync(stub, stub + 3);
++#endif
++  return true;
++}
++
++static u16 *smc_shadow(u32 naddr)
++{
++  if ((naddr >> 24) == 0x3)
++    return (u16 *)(iwram + (naddr & 0x7FFF));
++  return (u16 *)(ewram + 0x40000 + (naddr & 0x3FFFF));
++}
++
++static bool smc_covered(u32 naddr)
++{
++  u32 n = *smc_chunk(naddr);
++  for (; n; n = smc_nodes[n - 1].next) {
++    smc_block_type *b = &smc_blocks[smc_nodes[n - 1].block];
++    if (b->live && b->start <= naddr && naddr < b->end)
++      return true;
++  }
++  return false;
++}
++
++/* The marks of a killed block's words, so writes over dead code stop
++   trapping; block-start tags stay (their table only grows until a whole
++   flush), as do marks another live block still needs. */
++static void smc_clear_marks(const smc_block_type *b)
++{
++  u32 a;
++  for (a = b->start; a < b->end; a += 2) {
++    u16 *s = smc_shadow(a);
++    if (*s && !VALID_TAG(*s) && !smc_covered(a))
++      *s = 0;
++  }
++}
++
++/* Kills every live block overlapping [lo, hi); drops dead nodes on the way.
++   Sets *hit_writer if one of them holds the host address writer. */
++#define SMC_MAX_KILLS 32
++static bool smc_invalidate(u32 lo, u32 hi, u8 *writer, bool *hit_writer)
++{
++  u32 a, last, nkilled = 0, i;
++  smc_block_type *killed[SMC_MAX_KILLS];
++  bool marks = true;
++  if (!lo || hi <= lo)
++    return false;
++  last = (hi - 1) >> SMC_CHUNK_SHIFT;
++  for (a = lo >> SMC_CHUNK_SHIFT; a <= last; a++) {
++    u32 *link = smc_chunk(a << SMC_CHUNK_SHIFT);
++    while (*link) {
++      u32 n = *link - 1;
++      smc_block_type *b = &smc_blocks[smc_nodes[n].block];
++      if (b->live && b->start < hi && lo < b->end) {
++        if (writer && writer >= b->host && writer < b->host_end)
++          *hit_writer = true;
++        if (!smc_kill(b))
++          return false;
++        if (nkilled < SMC_MAX_KILLS)
++          killed[nkilled++] = b;
++        else
++          marks = false;   /* too many to track: their marks stay */
++      }
++      if (!b->live) {
++        *link = smc_nodes[n].next;
++        smc_nodes[n].next = smc_free;
++        smc_free = n + 1;
++        continue;
++      }
++      link = &smc_nodes[n].next;
++    }
++  }
++  if (marks)
++    for (i = 0; i < nkilled; i++)
++      smc_clear_marks(killed[i]);
++  return true;
++}
++
++/* A CPU store hit a word marked as code. Returns non-zero when the writer
++   must resume through a lookup (its own block is gone, or all of RAM's). */
++u32 function_cc smc_store_hit(u8 *writer)
++{
++  u8 *p = (u8 *)(uintptr_t)reg[REG_SMC_PTR];
++  u32 addr = 0;
++  bool hit_writer = false;
++
++  if (p >= iwram && p < iwram + 0x8000)
++    addr = 0x03000000 + (u32)(p - iwram);
++  else if (p >= ewram + 0x40000 && p < ewram + 0x80000)
++    addr = 0x02000000 + (u32)(p - (ewram + 0x40000));
++
++  if (smc_overflow || !addr || !smc_invalidate(addr & ~3U, (addr & ~3U) + 4, writer, &hit_writer)) {
++    flush_translation_cache_ram();
++    return 1;
++  }
++  return hit_writer;
++}
++
++/* DMAs wrote into code; execution resumes through a lookup either way */
++void function_cc smc_dma_hit(void)
++{
++  u32 lo = smc_norm(smc_dma_lo), hi = smc_dma_hi;
++  bool hit_writer = false;
++  if (lo && (hi - 1) >> 24 == lo >> 24)
++    hi = smc_norm(hi - 1) + 1;
++  else
++    lo = 0;
++  smc_dma_lo = ~0U;
++  smc_dma_hi = 0;
++  if (smc_overflow || !smc_invalidate(lo, hi, NULL, &hit_writer))
++    flush_translation_cache_ram();
++}
++
+ void flush_translation_cache_ram(void)
+ {
++  smc_reset();
++
+   /* Flushes RAM caches avoiding doing too much work (ie. wiping unused memory) */
+   flush_ram_count++;
+   /*printf("ram flush %d (pc %x), %x to %x, %x to %x\n",
+diff --git a/gba_memory.c b/gba_memory.c
+index fd1c7de..b022f17 100644
+--- a/gba_memory.c
++++ b/gba_memory.c
+@@ -2118,6 +2118,14 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
+   if (dmach->irq)
+     ret |= flag_interrupt(IRQ_DMA0 << dma_chan);
+ 
++#ifdef HAVE_DYNAREC
++  if (ret & CPU_ALERT_SMC) {
++    u32 lo = MIN(dst_ptr, dst_end), hi = MAX(dst_ptr, dst_end);
++    smc_dma_lo = MIN(smc_dma_lo, lo);
++    smc_dma_hi = MAX(smc_dma_hi, hi);
++  }
++#endif
++
+   // This is an approximation for the most common case (no region cross)
+   if (usedcycles)
+     *usedcycles += dmach->length * (

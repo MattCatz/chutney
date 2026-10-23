@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 17:19:34 -0600
+Subject: [PATCH 3/9] command: GET_STATUS without a core info system_id
+
+GET_STATUS copied core_info->system_id without a NULL check. When the
+core-info list is empty (libretro_directory not matching the running
+core) the current core's entry has none, and RetroArch died on the osd's
+status query. A core without a system_id is now reported by its library
+name, as when there is no core info at all.
+---
+ command.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/command.c b/command.c
+index 51d61cf..6d29c88 100644
+--- a/command.c
++++ b/command.c
+@@ -1084,7 +1084,7 @@ bool command_get_status(command_t *cmd, const char* arg)
+       else
+          _len += strlcpy(reply + _len, "PLAYING", sizeof(reply) - _len);
+       _len    += strlcpy(reply + _len, " ", sizeof(reply) - _len);
+-      if (core_info)
++      if (core_info && core_info->system_id)
+          _len += strlcpy(reply + _len, core_info->system_id,
+                sizeof(reply) - _len);
+       else

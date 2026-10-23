@@ -1,0 +1,503 @@
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Mon, 12 Oct 2026 00:00:00 +0000
+Subject: [PATCH] sstar: sdmmc, crypto: use the TAKOYAKI_DLC00V030 sources
+
+Miyoo's kernel builds drivers/sstar/sdmmc and drivers/sstar/crypto from
+SigmaStar's TAKOYAKI_DLC00V030 release, not the DLS00V050 tree this applies
+to. With these sources kdrv_sdmmc.ko and mdrv_crypto.ko match the unit's
+/config/modules copies in every loaded section and relocation.
+
+DLS00V050's sdmmc probe fails without a `slot-pwr-on-delay` DT property,
+which replaces the fixed 1 ms WT_POWERON; the stock Miyoo Mini Plus DTS has
+no such property, so the SD card would not come up. DLC00V030 keeps the fixed
+delay. The crypto differences move MIU address translation between the HAL
+(a mask) and the callers (Chip_Phys_to_MIU), and put suspend/resume behind
+CONFIG_PM_SLEEP, which this kernel does not set.
+
+Source: 100ask DongShanPi One SDK,
+https://e.coding.net/weidongshan/sigmstar-202d/kernel.git
+branch TAKOYAKI_DLC00V030, commit d2c6508276bf52baac13cf46653db1768d7a9653.
+Only the files the infinity2m build compiles are included.
+---
+ drivers/sstar/crypto/halAESDMA.c                       |    6 +
+ drivers/sstar/crypto/mdrv_aes.c                        |    8 -
+ drivers/sstar/crypto/mdrv_sha.c                        |    4
+ drivers/sstar/sdmmc/inc/hal_card_platform.h            |    4
+ drivers/sstar/sdmmc/inc/hal_card_regs_v5.h             |    2
+ drivers/sstar/sdmmc/ms_sdmmc_lnx.c                     |   71 +++----------
+ drivers/sstar/sdmmc/src/infinity2m/hal_card_platform.c |   87 ++---------------
+ 7 files changed, 41 insertions(+), 141 deletions(-)
+
+--- a/drivers/sstar/crypto/halAESDMA.c
++++ b/drivers/sstar/crypto/halAESDMA.c
+@@ -118,6 +118,8 @@
+ 
+ void HAL_AESDMA_SetFileinAddr(U32 u32addr)
+ {
++    u32addr = u32addr & (~0xF0000000); //mask bit to avoid MIU/IMI wrap
++
+     //SHA_SetLength:5c~5d(sha_message_length)
+     RIU[(AESDMA_BASE_ADDR+(0x52<<1))]= (U16)((0x0000ffff)&(u32addr));
+     RIU[(AESDMA_BASE_ADDR+(0x53<<1))]= (U16)(((0xffff0000)&(u32addr))>>16);
+@@ -125,6 +127,8 @@
+ 
+ void HAL_AESDMA_SetFileoutAddr(U32 u32addr, U32 u32Size)
+ {
++    u32addr = u32addr & (~0xF0000000); //mask bit to avoid MIU/IMI wrap
++
+     //SHA_SetLength:5c~5d(sha_message_length)
+     RIU[(AESDMA_BASE_ADDR+(0x56<<1))]= (U16)((0x0000ffff)&(u32addr));
+     RIU[(AESDMA_BASE_ADDR+(0x57<<1))]= (U16)(((0xffff0000)&(u32addr))>>16);
+@@ -524,10 +528,12 @@
+ void HAL_SHA_SetAddress(U32 u32Address)
+ {
+     /**/
++   // u32Address = u32Address & (~0xF0000000); //mask bit to avoid MIU/IMI wrap
+     if (u32Address < ARM_MIU1_BASE_ADDR) {
+         RIU[(SHARNG_BASE_ADDR+(0x0E<<1))]= 0x80;
+     }
+     else {
++        u32Address -= ARM_MIU1_BASE_ADDR;
+         RIU[(SHARNG_BASE_ADDR+(0x0E<<1))]= 0x20;
+     }
+ 
+--- a/drivers/sstar/crypto/mdrv_aes.c
++++ b/drivers/sstar/crypto/mdrv_aes.c
+@@ -1164,19 +1164,15 @@
+ };
+ #endif
+ 
+-#ifdef CONFIG_PM_SLEEP
+ static int infinity_aes_resume(struct platform_device *pdev)
+ {
+-    enableClock();
+     return 0;
+ }
+ 
+ static int infinity_aes_suspend(struct platform_device *pdev, pm_message_t state)
+ {
+-    disableClock();
+     return 0;
+ }
+-#endif
+ 
+ static int infinity_aes_remove(struct platform_device *pdev)
+ {
+@@ -1311,10 +1307,8 @@
+ static struct platform_driver infinity_aes_driver = {
+ 	.probe		= infinity_aes_probe,
+ 	.remove		= infinity_aes_remove,
+-#ifdef CONFIG_PM_SLEEP
+ 	.suspend    = infinity_aes_suspend,
+-	.resume     = infinity_aes_resume,
+-#endif
++    .resume     = infinity_aes_resume,
+ 	.driver		= {
+ 		.name	= "infinity_aes",
+ 		.owner	= THIS_MODULE,
+--- a/drivers/sstar/crypto/mdrv_sha.c
++++ b/drivers/sstar/crypto/mdrv_sha.c
+@@ -166,7 +166,7 @@
+         HAL_SHA_SetAddress(Chip_Phys_to_MIU(ALLOC_DMEM.aesdma_phy_SHABuf_addr));
+         HAL_SHA_SetLength(SHA256_BLOCK_SIZE);
+         HAL_SHA_ManualMode(1);
+-
++        
+         HAL_SHA_Start();
+         udelay(1);  //sha256 cost about 1~1.4us
+ 
+@@ -300,7 +300,7 @@
+     }
+ 
+     Chip_Flush_MIU_Pipe();
+-    HAL_SHA_SetAddress((u32)Chip_Phys_to_MIU((u64)(uintptr_t)in));
++    HAL_SHA_SetAddress((U32)in);
+     HAL_SHA_SetLength(len);
+     if (once)
+     {
+--- a/drivers/sstar/sdmmc/inc/hal_card_platform.h
++++ b/drivers/sstar/sdmmc/inc/hal_card_platform.h
+@@ -63,10 +63,6 @@
+ //----------------------------------------------------------------------------------------------------------
+ void Hal_CARD_SetClock(IpOrder eIP, U32_T u32ClkFromIPSet);
+ U32_T Hal_CARD_FindClockSetting(IpOrder eIP, U32_T u32ReffClk);
+-#ifdef CONFIG_PM_SLEEP
+-void Hal_CARD_devpm_GetClock(IpOrder eIP, U32_T *pu32PmIPClk, U32_T *pu32PmBlockClk);
+-void Hal_CARD_devpm_setClock(IpOrder eIP, U32_T u32PmIPClk, U32_T u32PmBlockClk);
+-#endif
+ 
+ // Power and Voltage Setting for Card Platform
+ //----------------------------------------------------------------------------------------------------------
+--- a/drivers/sstar/sdmmc/inc/hal_card_regs_v5.h
++++ b/drivers/sstar/sdmmc/inc/hal_card_regs_v5.h
+@@ -85,7 +85,7 @@
+ #define R_DATASYNC              BIT05_T
+ #define R_DMA_RD_CLK_STOP       BIT07_T
+ #define R_DIS_WR_BUSY_CHK       BIT08_T
+-#define R_STOP_BLK              BIT09_T
++
+ 
+ //============================================
+ //SD_CTL: offset 0x0C
+--- a/drivers/sstar/sdmmc/ms_sdmmc_lnx.c
++++ b/drivers/sstar/sdmmc/ms_sdmmc_lnx.c
+@@ -110,16 +110,10 @@
+ static U32_T    gu32_CdzNoSlot[3]           = {DEF_CDZ_PAD_SLOT0, DEF_CDZ_PAD_SLOT1, DEF_CDZ_PAD_SLOT2};
+ static U32_T    gu32_PwrNoSlot[3]           = {DEF_PWR_PAD_SLOT0, DEF_PWR_PAD_SLOT1, DEF_PWR_PAD_SLOT2};
+ static U32_T    gu32_PwrOffDelaySlot[3]     = {WT_POWEROFF, WT_POWEROFF, WT_POWEROFF};
+-static U32_T    gu32_PwrOnDelaySlot[3]     = {WT_POWERON, WT_POWERON, WT_POWERON};
+ static BOOL_T   gb_SdioUseSlot[3]           = {FALSE, FALSE, FALSE};
+ static U16_T    gu16_MieIntNoSlot[3]        = {0};
+ static U16_T    gu16_CdzIntNoSlot[3]        = {0};
+ 
+-#ifdef CONFIG_PM_SLEEP
+-static U16_T    gu16_SlotIPClk[3]           = {0};
+-static U16_T    gu16_SlotBlockClk[3]        = {0};
+-#endif
+-
+ static const char gu8_mie_irq_name[3][20] = {"mie0_irq", "mie1_irq", "mie2_irq"};
+ static const char gu8_irq_name[3][20] = {"cdz_slot0_irq", "cdz_slot1_irq", "cdz_slot2_irq"};
+ 
+@@ -131,8 +125,6 @@
+ 
+ static volatile IpType geIpTypeIp[3] = {IP_0_TYPE, IP_1_TYPE, IP_2_TYPE};
+ 
+-u32 gu32_SlotEnPwrHighValid[3] = {0, 0, 0};
+-
+ #if defined(CONFIG_OF)
+ struct clk* gp_clkSlot[3];
+ struct clk* gp_clkMCMSlot[3];
+@@ -290,7 +282,7 @@
+         Hal_SDMMC_Reset(eIP);
+ 
+         //
+-        Hal_Timer_mSleep(gu32_PwrOnDelaySlot[eSlot]);
++        Hal_Timer_mSleep(WT_POWERON);
+     }
+ }
+ 
+@@ -762,6 +754,7 @@
+         eEJTOPT = EV_GPIO_OPT3;
+     }
+ 
++
+     pr_sd_dbg("\n>> [sdmmc_%u] CDZ... ", eSlot);
+ 
+ LABEL_LOOP_HOTPLUG:
+@@ -1211,7 +1204,6 @@
+     U32_T u32_CdzNoSlot[3];
+     U32_T u32_PwrNoSlot[3];
+     U32_T u32_PwrOffDelaySlot[3];
+-    U32_T u32_PwrOnDelaySlot[3];
+     U32_T u32_SdioUseSlot[3];
+ 
+     // Get u32_SlotNums first for getting other DTS entry !
+@@ -1272,21 +1264,12 @@
+         }
+     }
+ 
+-    if (of_property_read_u32_array(p_dev->dev.of_node, "slot-en-pwr-high-valid", (U32_T *)gu32_SlotEnPwrHighValid, u32_SlotNums))
+-        pr_err(">> [sdmmc] Err: Could not get dts [slot-en-pwr-high-valid] option!\n");
+-
+     if (of_property_read_u32_array(p_dev->dev.of_node, "slot-pwr-off-delay", (U32_T *)u32_PwrOffDelaySlot, u32_SlotNums))
+     {
+         pr_err(">> [sdmmc] Err: Could not get dts [slot-pwr-off-delay] option!\n");
+         return 1;
+     }
+ 
+-    if (of_property_read_u32_array(p_dev->dev.of_node, "slot-pwr-on-delay", (U32_T *)u32_PwrOnDelaySlot, u32_SlotNums))
+-    {
+-        pr_err(">> [sdmmc] Err: Could not get dts [slot-pwr-on-delay] option!\n");
+-        return 1;
+-    }
+-
+     if (of_property_read_u32_array(p_dev->dev.of_node, "slot-sdio-use", (U32_T *)u32_SdioUseSlot, u32_SlotNums))
+     {
+         pr_err(">> [sdmmc] Err: Could not get dts [slot-sdio-use] option!\n");
+@@ -1341,7 +1324,6 @@
+         gu32_CdzNoSlot[eSlot] = (U32_T)u32_CdzNoSlot[eSlot];
+         gu32_PwrNoSlot[eSlot] = (U32_T)u32_PwrNoSlot[eSlot];
+         gu32_PwrOffDelaySlot[eSlot] = (U32_T)u32_PwrOffDelaySlot[eSlot];
+-        gu32_PwrOnDelaySlot[eSlot] = (U32_T)u32_PwrOnDelaySlot[eSlot];
+         gb_SdioUseSlot[eSlot] = (BOOL_T)u32_SdioUseSlot[eSlot];
+ 
+         // MIE irq depend on which IP
+@@ -1362,7 +1344,6 @@
+     pr_sd_dbg(">> [sdmmc] gu32_CdzNoSlot[0-2]= %u, %u, %u \n", gu32_CdzNoSlot[0], gu32_CdzNoSlot[1], gu32_CdzNoSlot[2]);
+     pr_sd_dbg(">> [sdmmc] PwrNoSlot[0-2]= %u, %u, %u \n", gu32_PwrNoSlot[0], gu32_PwrNoSlot[1], gu32_PwrNoSlot[2]);
+     pr_sd_dbg(">> [sdmmc] PwrOffDelaySlot[0-2]= %u, %u, %u \n", gu32_PwrOffDelaySlot[0], gu32_PwrOffDelaySlot[1], gu32_PwrOffDelaySlot[2]);
+-    pr_sd_dbg(">> [sdmmc] PwrOnDelaySlot[0-2]= %u, %u, %u \n", gu32_PwrOnDelaySlot[0], gu32_PwrOnDelaySlot[1], gu32_PwrOnDelaySlot[2]);
+     pr_sd_dbg(">> [sdmmc] gb_SdioUseSlot[0-2]= %u, %u, %u \n", gb_SdioUseSlot[0], gb_SdioUseSlot[1], gb_SdioUseSlot[2]);
+     pr_sd_dbg(">> [sdmmc] MieIntNoSlot[0-2]= %u, %u, %u \n", gu16_MieIntNoSlot[0], gu16_MieIntNoSlot[1], gu16_MieIntNoSlot[2]);
+     pr_sd_dbg(">> [sdmmc] CdzIntNoSlot[0-2]= %u, %u, %u \n", gu16_CdzIntNoSlot[0], gu16_CdzIntNoSlot[1], gu16_CdzIntNoSlot[2]);
+@@ -1773,15 +1754,8 @@
+ //###########################################################################################################
+ #if !(EN_MSYS_REQ_DMEM)
+ //###########################################################################################################
+-
+-#if (EN_SDMMC_ADV_DMA) // ADMA
+-    if (p_sdmmc_slot->adma_buffer)
+-        dma_free_coherent(NULL, sizeof(AdmaDescStruct) * MAX_SEG_CNT, p_sdmmc_slot->adma_buffer, p_sdmmc_slot->adma_phy_addr);
+-#else
+     if (p_sdmmc_slot->dma_buffer)
+         dma_free_coherent(NULL, MAX_BLK_COUNT*MAX_BLK_SIZE, p_sdmmc_slot->dma_buffer, p_sdmmc_slot->dma_phy_addr);
+-#endif
+-
+ //###########################################################################################################
+ #else
+ //###########################################################################################################
+@@ -1851,15 +1825,13 @@
+ 
+     }
+ 
+-    kfree(p_sdmmc_host);
+-
+     return 0;
+ }
+ 
+ 
+ #if defined(CONFIG_OF)
+ 
+-    #ifdef CONFIG_PM_SLEEP
++    #ifdef CONFIG_PM
+     static int ms_sdmmc_devpm_prepare(struct device *dev)
+     {
+         return 0;
+@@ -1874,20 +1846,12 @@
+     {
+         unsigned int slotNo = 0;
+         int tret = 0;
+-        unsigned int TmpIPClk = 0;
+-        unsigned int TmpBlockClk = 0;
+ 
+         for(slotNo=0; slotNo<gu8_SlotNums; slotNo++)
+         {
+-#ifdef CONFIG_CAM_CLK
+-            CamClkSetOnOff(gp_clkSlot[slotNo],0);
+-#else
+             clk_disable_unprepare(gp_clkSlot[slotNo]);
+-#endif
+-            //backup current clk
+-            Hal_CARD_devpm_GetClock(ge_IPOrderSlot[slotNo], &TmpIPClk, &TmpBlockClk);
+-            gu16_SlotIPClk[slotNo] = TmpIPClk;
+-            gu16_SlotBlockClk[slotNo] = TmpBlockClk;
++            clk_disable_unprepare(gp_clkMCMSlot[slotNo]);
++            clk_disable_unprepare(gp_clkSRAMSlot[slotNo]);
+ 
+             pr_sd_dbg(">> [sdmmc_%u] Suspend device pm...(Ret:%u) \n", slotNo);
+         }
+@@ -1898,28 +1862,25 @@
+     static int ms_sdmmc_devpm_resume(struct device *dev)
+     {
+         unsigned int slotNo = 0;
+-#ifdef CONFIG_CAM_CLK
+-        int tret = 0;
+-#else
+         int ret = 0, tret = 0;
+-#endif
+ 
+         for(slotNo=0; slotNo<gu8_SlotNums; slotNo++)
+         {
+-#ifdef CONFIG_CAM_CLK
+-            CamClkSetOnOff(gp_clkSlot[slotNo], 1);
+-#else
+-            ret = clk_prepare_enable(gp_clkSlot[slotNo]);
++            ret = clk_prepare_enable(gp_clkMCMSlot[slotNo]);
+ 
+             if(ret!=0)
+                 tret = ret;
+-#endif
+-            //clock restore
+-            Hal_CARD_devpm_setClock(ge_IPOrderSlot[slotNo], gu16_SlotIPClk[slotNo], gu16_SlotBlockClk[slotNo]);
+ 
+-            //pad restore
+-            _SwitchPAD(slotNo);
++            ret = clk_prepare_enable(gp_clkSRAMSlot[slotNo]);
+ 
++            if(ret!=0)
++                tret = ret;
++
++            ret = clk_prepare_enable(gp_clkSlot[slotNo]);
++
++            if(ret!=0)
++                tret = ret;
++
+             pr_sd_dbg(">> [sdmmc_%u] Resume device pm...(Ret:%u) \n", slotNo, ret);
+         }
+ 
+@@ -1953,7 +1914,7 @@
+ 
+ #else
+ 
+-    #ifdef CONFIG_PM_SLEEP
++    #ifdef CONFIG_PM
+ 
+         #if 0 //( LINUX_VERSION_CODE < KERNEL_VERSION(3, 11, 0) ) // CONFIG_PM
+ 
+--- a/drivers/sstar/sdmmc/src/infinity2m/hal_card_platform.c
++++ b/drivers/sstar/sdmmc/src/infinity2m/hal_card_platform.c
+@@ -114,14 +114,13 @@
+ 
+ 
+ #define REG_CLK_IP_SDIO (0x45)
+-#define REG_CKG_CLK     (0x25)
+ 
++
+ #define pr_sd_err(fmt, arg...)  printk(fmt, ##arg)
+ 
+ static volatile U16_T _gu16PowerPadNumForEachIp[IP_TOTAL] = {PAD_UNKNOWN};
+ static volatile U16_T _gu16CdzPadNumForEachIp[IP_TOTAL] = {PAD_UNKNOWN};
+ 
+-extern u32 gu32_SlotEnPwrHighValid[3];
+ 
+ //***********************************************************************************************************
+ // IP Setting for Card Platform
+@@ -524,38 +523,6 @@
+     }
+ }
+ 
+-#ifdef CONFIG_PM_SLEEP
+-//***********************************************************************************************************
+-// Get pm clock from Card Platform
+-//***********************************************************************************************************
+-void Hal_CARD_devpm_GetClock(IpOrder eIP, U32_T *pu32PmIPClk, U32_T *pu32PmBlockClk)
+-{
+-    IpSelect eIpSel = (IpSelect)eIP;
+-
+-    *pu32PmBlockClk = CARD_REG(GET_CARD_REG_ADDR(A_SC_GP_CTRL_BANK, REG_CKG_CLK));
+-
+-    if (eIpSel == IP_SDIO)
+-    {
+-        *pu32PmIPClk = CARD_REG(GET_CARD_REG_ADDR(A_CLKGEN_BANK, REG_CLK_IP_SDIO));
+-    }
+-}
+-
+-//***********************************************************************************************************
+-// Set pm clock to Card Platform
+-//***********************************************************************************************************
+-void Hal_CARD_devpm_setClock(IpOrder eIP, U32_T u32PmIPClk, U32_T u32PmBlockClk)
+-{
+-    IpSelect eIpSel = (IpSelect)eIP;
+-
+-    CARD_REG(GET_CARD_REG_ADDR(A_SC_GP_CTRL_BANK, REG_CKG_CLK)) = u32PmBlockClk;
+-
+-    if (eIpSel == IP_SDIO)
+-    {
+-        CARD_REG(GET_CARD_REG_ADDR(A_CLKGEN_BANK, REG_CLK_IP_SDIO)) = u32PmIPClk;
+-    }
+-}
+-#endif
+-
+ U32_T Hal_CARD_FindClockSetting(IpOrder eIP, U32_T u32ReffClk)
+ {
+     U8_T  u8LV = 0;
+@@ -602,10 +569,7 @@
+ #if (GPIO_SET == GPIO_SET_BY_FUNC)
+ 
+     // Whatever mdrv_padmux_active is ON or OFF, just do GPIO_set.
+-    if(gu32_SlotEnPwrHighValid[eIP])
+-        MDrv_GPIO_Set_High(nPadNo);
+-    else
+-        MDrv_GPIO_Set_Low(nPadNo);
++    MDrv_GPIO_Set_Low(nPadNo);
+ 
+ #else
+ 
+@@ -613,18 +577,12 @@
+     {
+         case PAD_TTL0:
+             CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT05_T);   // output mode
+-            if(gu32_SlotEnPwrHighValid[eIP])
+-                CARD_REG_SETBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT04_T);   // output:1
+-            else
+-                CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT04_T);   // output:0
++            CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT04_T);   // output:0
+             break;
+ 
+         case PAD_GPIO0:
+             CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT05_T);   // output mode
+-            if(gu32_SlotEnPwrHighValid[eIP])
+-                CARD_REG_SETBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT04_T);   // output:1
+-            else
+-                CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT04_T);   // output:0
++            CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT04_T);   // output:0
+             break;
+ 
+         default:
+@@ -660,10 +618,7 @@
+ #if (GPIO_SET == GPIO_SET_BY_FUNC)
+ 
+     // Whatever mdrv_padmux_active is ON or OFF, just do GPIO_set.
+-    if(gu32_SlotEnPwrHighValid[eIP])
+-        MDrv_GPIO_Set_Low(nPadNo);
+-    else
+-        MDrv_GPIO_Set_High(nPadNo);
++    MDrv_GPIO_Set_High(nPadNo);
+ 
+ #else
+ 
+@@ -671,18 +626,12 @@
+     {
+         case PAD_TTL0:
+             CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT05_T);   // output mode
+-            if(gu32_SlotEnPwrHighValid[eIP])
+-                CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT04_T);   // output:0
+-            else
+-                CARD_REG_SETBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT04_T);   // output:1
++            CARD_REG_SETBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x20), BIT04_T);   // output:1
+             break;
+ 
+         case PAD_GPIO0:
+             CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT05_T);   // output mode
+-            if(gu32_SlotEnPwrHighValid[eIP])
+-                CARD_REG_CLRBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT04_T);   // output:0
+-            else
+-                CARD_REG_SETBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT04_T);   // output:1
++            CARD_REG_SETBIT(GET_CARD_REG_ADDR(A_PADTOP_BANK, 0x00), BIT04_T);   // output:1
+             break;
+ 
+         default:
+@@ -722,16 +671,7 @@
+ 
+     if (0 == mdrv_padmux_active())
+     {
+-        // This is a special case, SD_CDZ mode ON/OFF status will use different GIC path.
+-        // We must switch ON - SD_CDZ mode
+-        if (nPadNo == PAD_PM_SD_CDZ)
+-        {
+-            MDrv_GPIO_PadVal_Set(nPadNo, PINMUX_FOR_PM_SD_CDZ_MODE);
+-        }
+-        else
+-        {
+-            MDrv_GPIO_PadVal_Set(nPadNo, PINMUX_FOR_GPIO_MODE);
+-        }
++        MDrv_GPIO_PadVal_Set(nPadNo, PINMUX_FOR_GPIO_MODE);
+     }
+ 
+ #else
+@@ -753,11 +693,7 @@
+ // GPIO
+ #if (GPIO_SET == GPIO_SET_BY_FUNC)
+     // Whatever mdrv_padmux_active is ON or OFF, just set it to input mode.
+-#if 1 // Harry test
+-    MDrv_GPIO_Pad_Oen(nPadNo);
+-#else
+     MDrv_GPIO_Pad_Odn(nPadNo);
+-#endif
+ #else
+ 
+     switch (nPadNo)
+@@ -773,6 +709,13 @@
+     }
+ 
+ #endif
++
++    // This is a special case, SD_CDZ mode ON/OFF status will use different GIC path.
++    // We must switch ON - SD_CDZ mode
++    if (nPadNo == PAD_PM_SD_CDZ)
++    {
++        CARD_REG_SETBIT(GET_CARD_REG_ADDR(A_PM_SLEEP_BANK, 0x28), BIT14_T); //SD_CDZ mode en
++    }
+ 
+     // Save CDZ PadNum
+     _gu16CdzPadNumForEachIp[(U16_T)eIpSel] = nPadNo;

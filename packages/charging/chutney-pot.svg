@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="720" viewBox="-4 7 72 72">
+  <title>Chutney pot</title>
+  <!-- Delete this group for a transparent background -->
+  <g id="background">
+    <rect x="-4" y="7" width="72" height="72" fill="#0B0F10"/>
+  </g>
+
+  <!-- Chutney (red liquid). charging writes its surface anew each frame (the d value) -->
+  <path id="liquid" d="M17.5 36c4-3 8.5 3 14.5 0s10-3 14.5 0v10a7 7 0 0 1-7 7h-15a7 7 0 0 1-7-7z" fill="#D62839"/>
+
+  <!-- Gas burner: four flames (dark blue outer, light blue inner cone) and the burner bar.
+       charging flickers each flame with a transform on its group -->
+  <g id="burner" stroke-linejoin="round">
+    <g id="flame1">
+      <path d="M21.5 60c1.7 2.4 2.5 4.4 2.5 6.3h-5c0-1.9.8-3.9 2.5-6.3z" fill="#2F6BFF" stroke="#2F6BFF" stroke-width="1"/>
+      <path d="M21.5 62.8c.9 1.3 1.3 2.4 1.3 3.5h-2.6c0-1.1.4-2.2 1.3-3.5z" fill="#9CC2FF" stroke="#9CC2FF" stroke-width="0.6"/>
+    </g>
+    <g id="flame2">
+      <path d="M28.5 60c1.7 2.4 2.5 4.4 2.5 6.3h-5c0-1.9.8-3.9 2.5-6.3z" fill="#2F6BFF" stroke="#2F6BFF" stroke-width="1"/>
+      <path d="M28.5 62.8c.9 1.3 1.3 2.4 1.3 3.5h-2.6c0-1.1.4-2.2 1.3-3.5z" fill="#9CC2FF" stroke="#9CC2FF" stroke-width="0.6"/>
+    </g>
+    <g id="flame3">
+      <path d="M35.5 60c1.7 2.4 2.5 4.4 2.5 6.3h-5c0-1.9.8-3.9 2.5-6.3z" fill="#2F6BFF" stroke="#2F6BFF" stroke-width="1"/>
+      <path d="M35.5 62.8c.9 1.3 1.3 2.4 1.3 3.5h-2.6c0-1.1.4-2.2 1.3-3.5z" fill="#9CC2FF" stroke="#9CC2FF" stroke-width="0.6"/>
+    </g>
+    <g id="flame4">
+      <path d="M42.5 60c1.7 2.4 2.5 4.4 2.5 6.3h-5c0-1.9.8-3.9 2.5-6.3z" fill="#2F6BFF" stroke="#2F6BFF" stroke-width="1"/>
+      <path d="M42.5 62.8c.9 1.3 1.3 2.4 1.3 3.5h-2.6c0-1.1.4-2.2 1.3-3.5z" fill="#9CC2FF" stroke="#9CC2FF" stroke-width="0.6"/>
+    </g>
+    <path id="burner-bar" d="M17 68h30" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  </g>
+
+  <!-- Pot: lid knob, rim, body, handles -->
+  <g id="pot" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="28" y="17" width="8" height="7" rx="2"/>
+    <path d="M10 24h44"/>
+    <path d="M14 24v22a10 10 0 0 0 10 10h16a10 10 0 0 0 10-10V24"/>
+    <path d="M14 30H8M50 30h6"/>
+  </g>
+</svg>

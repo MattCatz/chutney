@@ -1,0 +1,6 @@
+#!/bin/sh
+# nix-run CMD [args...]: run a store program with /nix present.
+# An LD_LIBRARY_PATH starting with /lib would make a store binary load the stock libc.
+unset LD_LIBRARY_PATH
+[ -d /nix/store ] && exec "$@"
+exec /mnt/SDCARD/.tmp_update/bin/nsrun /mnt/SDCARD/nix "$@"

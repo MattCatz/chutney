@@ -1,0 +1,123 @@
+# Stock-derived config deltas on top of infinity2m_ssc011a_s01a_defconfig
+# (linux-chenxing-vendor-slop, branch takoyaki_dls00v050). Evidence in
+# phase2/exports-only-in-*-summary.txt, stock/runtime/, stock/dmesg-boot.txt.
+# No /proc/kallsyms on stock; also shrinks struct module from 0x200 to 0x1c0.
+# CONFIG_KALLSYMS is not set
+# CONFIG_KALLSYMS_ALL is not set
+# __raw_spin_lock_init/__rwlock_init exported and imported by stock modules.
+CONFIG_DEBUG_SPINLOCK=y
+# mutex_destroy exported and imported by stock modules.
+CONFIG_DEBUG_MUTEXES=y
+# In-tree stock modules carry srcversion=.
+CONFIG_MODULE_SRCVERSION_ALL=y
+# No phylib/mii/mdio exports in stock; Mini Plus has no Ethernet.
+# CONFIG_MS_EMAC is not set
+# CONFIG_PHYLIB is not set
+# CONFIG_FIXED_PHY is not set
+# CONFIG_OF_MDIO is not set
+# CONFIG_MII is not set
+# CONFIG_SSTAR_NETPHY is not set
+# nr_swap_pages exported.
+CONFIG_SWAP=y
+# pm_runtime_*/dev_pm_qos_*/pm_clk_* exported; register_pm_notifier is not.
+CONFIG_PM=y
+CONFIG_PM_OPP=y
+CONFIG_CPU_PM=y
+# CONFIG_SUSPEND is not set
+# hrtimer_resolution exported (only built with HIGH_RES_TIMERS here); cmdline has highres=off.
+CONFIG_HIGH_RES_TIMERS=y
+# No IR platform driver or ms_ir module on stock.
+# CONFIG_MS_IR is not set
+# cpuidle_* exported; "cpuidle: using governor menu" at boot.
+CONFIG_CPU_IDLE=y
+CONFIG_CPU_IDLE_GOV_MENU=y
+# request_firmware exported.
+CONFIG_FW_LOADER=y
+# ALSA core and OSS emulation: mi_alsa imports snd_*.
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_TIMER=y
+CONFIG_SND_PCM=y
+CONFIG_SND_PROC_FS=y
+CONFIG_SND_OSSEMUL=y
+CONFIG_SND_MIXER_OSS=y
+CONFIG_SND_PCM_OSS=y
+# CONFIG_SND_SEQUENCER is not set
+# USB audio/MIDI, and the rawmidi/hwdep layers only they use: nothing imports them.
+# CONFIG_SND_USB is not set
+# CONFIG_SND_HWDEP is not set
+# CONFIG_SND_RAWMIDI is not set
+# usbcore built in (not in /config/modules, no depends= in usb-storage.ko).
+CONFIG_USB=y
+CONFIG_USB_COMMON=y
+CONFIG_USB_EHCI_HCD=m
+CONFIG_USB_STORAGE=m
+# HID is for USB keyboards and gamepads only; the buttons are gpio-keys. Loadable.
+CONFIG_HID=m
+CONFIG_HID_GENERIC=m
+CONFIG_USB_HID=m
+# input core and polled gpio keys (soc:gpio_keys), read through evdev.
+CONFIG_INPUT=y
+CONFIG_INPUT_POLLDEV=y
+CONFIG_INPUT_EVDEV=y
+CONFIG_INPUT_KEYBOARD=y
+CONFIG_KEYBOARD_GPIO_POLLED=y
+# No PS/2 port, no mouse.
+# CONFIG_INPUT_MOUSEDEV is not set
+# CONFIG_KEYBOARD_ATKBD is not set
+# CONFIG_INPUT_MOUSE is not set
+# CONFIG_SERIO is not set
+# "Console: colour dummy device 80x30", vc/vcs char devices, vt_get_leds exported.
+CONFIG_VT=y
+CONFIG_HW_CONSOLE=y
+CONFIG_DUMMY_CONSOLE=y
+# No camera; V4L2, videobuf2 and UVC have no importers.
+# CONFIG_MEDIA_SUPPORT is not set
+# No SATA; libata and SigmaStar's SATA host are the reference board's.
+# CONFIG_ATA is not set
+# CONFIG_SS_SATA_HOST is not set
+# cfg80211 built in (8188fu.ko has empty depends=).
+CONFIG_CFG80211=y
+# Nothing imports rsa_*/mpi_*.
+# CONFIG_CRYPTO_RSA is not set
+# lz4_decompress exported, no lz4 in /proc/crypto.
+CONFIG_SQUASHFS_LZ4=y
+# No i2c mux on the board; nothing imports i2c_mux_*.
+# CONFIG_I2C_MUX is not set
+# MDrv_GPIO_*, ms_sar_*, mdrv_padmux_* exported; infinity-sar/padmux platform drivers.
+CONFIG_MS_GPIO=y
+CONFIG_MS_SAR=y
+CONFIG_MS_PADMUX=y
+# Phase 3 additions on top of phase2/stock-delta.fragment.
+# Stock DTB, decompiled from the stock Image (stock/devicetree-dts/kernel-builtin.dts).
+CONFIG_SS_DTB_NAME="infinity2m-miyoo-mini-plus"
+CONFIG_USER_NS=y
+CONFIG_LOCALVERSION=""
+# sstar-pwm platform driver drives the backlight; present on stock (/sys/class/pwm/pwmchip0).
+CONFIG_MS_PWM=y
+# The store partition (mmcblk0p2): f2fs survives power loss mid-write; stats
+# live in debugfs. Xattrs because it is the upper layer of the /nix/store
+# overlay (overlayfs keeps its opaque-directory marks in trusted.* xattrs).
+CONFIG_F2FS_FS=y
+# CONFIG_F2FS_STAT_FS is not set
+CONFIG_F2FS_FS_XATTR=y
+CONFIG_OVERLAY_FS=y
+# The SD stack built in: the rootfs mounts the store from mmcblk0p2 before
+# anything could load a module, and the modules would live in that store.
+CONFIG_MMC=y
+CONFIG_MMC_BLOCK=y
+CONFIG_MS_SDMMC=y
+# FAT built in too: the rootfs reads the seed off the card's FAT before
+# anything could load a module (vfat's default codepage and charset are
+# built in; nls_utf8, for the store's iocharset=utf8 mount, stays a module).
+CONFIG_FAT_FS=y
+CONFIG_VFAT_FS=y
+# KMS for the panel (device/chutney-drm). DRM's own fbdev emulation stays off:
+# it needs FB_DEFERRED_IO, which reshapes struct fb_info under the stock fbdev.ko.
+CONFIG_DRM=m
+# CONFIG_DRM_FBDEV_EMULATION is not set
+CONFIG_DRM_CHUTNEY=m
+CONFIG_CMA_SIZE_MBYTES=16
+# The vendor defconfig's CMA_DEBUG logs every allocation, which fills the
+# kernel log within seconds of boot.
+# CONFIG_CMA_DEBUG is not set

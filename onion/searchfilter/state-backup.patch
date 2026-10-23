@@ -1,0 +1,37 @@
+--- a/src/search/main.cpp
++++ b/src/search/main.cpp
+@@ -20,6 +20,9 @@
+ #define EMU_DIR "/mnt/SDCARD/Emu/SEARCH"
+ #define EMU_CONFIG_DST EMU_DIR "/config.json"
+ #define EMU_CONFIG_SRC "/mnt/SDCARD/.tmp_update/res/search_config.json"
++// MainUI's state from before the search; keymon deletes /tmp/state.json on
++// the way in, so there may be none to keep
++#define STATE_BACKUP "config/search_state_backup.json"
+ 
+ int main(int argc, char** argv)
+ {
+@@ -65,8 +68,8 @@
+                 system("mkdir -p " EMU_DIR);
+                 copyFile(EMU_CONFIG_SRC, EMU_CONFIG_DST);
+             }
+-            if (!exists("res/state-backup.json"))
+-                copyFile("/tmp/state.json", "res/state-backup.json");
++            if (!exists(STATE_BACKUP) && exists("/tmp/state.json"))
++                copyFile("/tmp/state.json", STATE_BACKUP);
+             copyFile("res/search_state.json", "/tmp/state.json");
+         }
+         else {
+@@ -74,8 +77,11 @@
+             if (!exists("config/.keepSearch")) {
+                 if (exists(EMU_CONFIG_DST))
+                     remove(EMU_CONFIG_DST);
+-                copyFile("res/state-backup.json", "/tmp/state.json");
+-                remove("res/state-backup.json");
++                if (exists(STATE_BACKUP))
++                    copyFile(STATE_BACKUP, "/tmp/state.json");
++                else
++                    remove("/tmp/state.json");
++                remove(STATE_BACKUP);
+             }
+         }
+ 

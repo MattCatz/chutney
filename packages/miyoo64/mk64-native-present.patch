@@ -1,0 +1,106 @@
+--- a/src/port/sdl/miyoo_video.c
++++ b/src/port/sdl/miyoo_video.c
+@@ -3,6 +3,8 @@
+  *
+  * The panel size comes from /dev/fb0 (640x480 on the Mini and Mini Plus, 752x560 on the Mini
+  * v4), MK64_MIYOO_MODE=<w>x<h> overrides it, and a mode SDL refuses falls back to 640x480.
++ * MK64_MIYOO_NATIVE=1 (an SDL that scales): the panel surface is the game's size and SDL
++ * scales it; the 640x480 menu goes onto it at every other pixel (it draws on a 2-pixel grid).
+  *
+  * The panel surface is 32 bpp: the Mini's SDL accepts a 16 bpp mode but shows it as streaks (the
+  * first device run, 2026-09-30; the GoldenEye port's 32 bpp screen works). It doesn't turn the
+@@ -64,10 +66,15 @@
+     }
+ }
+ 
+-static void open_real(void) {
++static void open_real(int w, int h) {
+     int pw, ph;
++    const char *native = getenv("MK64_MIYOO_NATIVE");
+     panel_size(&pw, &ph);
+-    sReal = SDL_SetVideoMode(pw, ph, 32, SDL_HWSURFACE | SDL_DOUBLEBUF);
++    if (native && native[0] == '1') {
++        sReal = SDL_SetVideoMode(w, h, 32, SDL_HWSURFACE | SDL_DOUBLEBUF | SDL_FULLSCREEN);
++        if (sReal) { pw = w; ph = h; }
++    }
++    if (!sReal) sReal = SDL_SetVideoMode(pw, ph, 32, SDL_HWSURFACE | SDL_DOUBLEBUF);
+     if (!sReal && (pw != 640 || ph != 480)) sReal = SDL_SetVideoMode(640, 480, 32, SDL_HWSURFACE | SDL_DOUBLEBUF);
+     if (!sReal) sReal = SDL_SetVideoMode(640, 480, 16, SDL_HWSURFACE | SDL_DOUBLEBUF);
+     if (!sReal) { fprintf(stderr, "miyoo: SDL_SetVideoMode: %s\n", SDL_GetError()); return; }
+@@ -80,7 +87,7 @@
+ 
+ SDL_Surface *miyoo_set_video_mode(int w, int h, int bpp, Uint32 flags) {
+     (void) bpp; (void) flags;
+-    if (!sReal) open_real();
++    if (!sReal) open_real(w, h);
+     if (!sReal) return NULL;
+     if (sShadow && (sShadow->w != w || sShadow->h != h)) { SDL_FreeSurface(sShadow); sShadow = NULL; }
+     if (!sShadow) {
+@@ -187,10 +194,10 @@
+ }
+ 
+ int miyoo_can_draw32(int w, int h) {
+-    if (!sReal || !sShadow || (sScale != 2 && !sFill) || w != sShadow->w || h != sShadow->h) return 0;
++    if (!sReal || !sShadow || (sScale != 1 && sScale != 2 && !sFill) || w != sShadow->w || h != sShadow->h) return 0;
+     const SDL_PixelFormat *f = sReal->format;
+     return f->BitsPerPixel == 32 && f->Rshift == 16 && f->Gshift == 8 && f->Bshift == 0 &&
+-           (sFill || (sOx + w * 2 <= sReal->w && sOy + h * 2 <= sReal->h));
++           (sFill || (sOx + w * sScale <= sReal->w && sOy + h * sScale <= sReal->h));
+ }
+ 
+ /* MK64_D32_CHECK=1: the first 30 frames compared, pixel by pixel, with a scalar reference of the
+@@ -199,7 +206,7 @@
+     static int sOn SAVESTATE_EXCLUDE = -1, sDone SAVESTATE_EXCLUDE;
+     static long sBad SAVESTATE_EXCLUDE;
+     if (sOn < 0) { const char *e = getenv("MK64_D32_CHECK"); sOn = e && e[0] == '1'; }
+-    if (!sOn || sDone >= 30 || sFill) return;
++    if (!sOn || sDone >= 30 || sFill || sScale != 2) return;
+     const int dw = sReal->w, dh = sReal->h;
+     const uint32_t a = sReal->format->Amask;
+     for (int y = 0; y < h * 2; y++)
+@@ -233,6 +240,18 @@
+             for (int x = 0; x < dw; x++) d[x] = a;
+             if (sRot) { uint32_t *o = d + dw - 1 - sFx; for (int x = 0; x < sFw; x++) o[-x] = s[sXmap[x]] | a; }
+             else      { uint32_t *o = d + sFx;          for (int x = 0; x < sFw; x++) o[x]  = s[sXmap[x]] | a; }
++        }
++        if (SDL_MUSTLOCK(sReal)) SDL_UnlockSurface(sReal);
++        panel_dump();
++        return;
++    }
++    if (sScale == 1) { /* MK64_MIYOO_NATIVE: SDL scales */
++        for (int y = 0; y < h; y++) {
++            const uint32_t *s = src + y * w;
++            const int py = sOy + y;
++            if (sRot) { uint32_t *d = (uint32_t *) (base + (dh - 1 - py) * dp) + (dw - 1 - sOx); for (int x = 0; x < w; x++) d[-x] = s[x] | a; }
++            else if (!a) memcpy((uint32_t *) (base + py * dp) + sOx, s, (size_t) w * 4);
++            else { uint32_t *d = (uint32_t *) (base + py * dp) + sOx; for (int x = 0; x < w; x++) d[x] = s[x] | a; }
+         }
+         if (SDL_MUSTLOCK(sReal)) SDL_UnlockSurface(sReal);
+         panel_dump();
+@@ -285,6 +304,26 @@
+ 
+ void miyoo_show_full(SDL_Surface *s) {
+     if (!sReal || !s || s->format->BitsPerPixel != 32) return;
++    /* a native-size panel (MK64_MIYOO_NATIVE): the menu at every n-th pixel */
++    const int n = s->w > sReal->w && s->w % sReal->w == 0 && s->h == sReal->h * (s->w / sReal->w) ? s->w / sReal->w : 1;
++    if (n > 1) {
++        const int dw = sReal->w, dh = sReal->h;
++        const Uint32 amask = sReal->format->Amask;
++        const int same = sReal->format->Rshift == 16 && sReal->format->Gshift == 8 && sReal->format->Bshift == 0;
++        if (SDL_MUSTLOCK(sReal)) SDL_LockSurface(sReal);
++        for (int y = 0; y < dh; y++) {
++            const uint32_t *src = (const uint32_t *) ((const uint8_t *) s->pixels + y * n * s->pitch);
++            uint32_t *row = (uint32_t *) ((uint8_t *) sReal->pixels + (sRot ? dh - 1 - y : y) * sReal->pitch);
++            for (int x = 0; x < dw; x++) {
++                const uint32_t p = src[x * n];
++                row[sRot ? dw - 1 - x : x] = same ? p | amask : SDL_MapRGB(sReal->format, (p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF) | amask;
++            }
++        }
++        if (SDL_MUSTLOCK(sReal)) SDL_UnlockSurface(sReal);
++        panel_dump();
++        SDL_Flip(sReal);
++        return;
++    }
+     const int ox = (sReal->w - s->w) / 2, oy = (sReal->h - s->h) / 2;
+     const int dw = sReal->w, dh = sReal->h, bpp = sReal->format->BitsPerPixel;
+     const int same = bpp == 32 && sReal->format->Rshift == 16 && sReal->format->Gshift == 8 && sReal->format->Bshift == 0;

@@ -1,0 +1,30 @@
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 14 Oct 2026 00:00:00 +0000
+Subject: [PATCH] input: gpio-keys-polled: claim device-tree buttons as inputs
+
+devm_get_gpiod_from_child() requests a pin without setting its direction,
+so a button keeps whatever the bootloader left on its pad. On the Miyoo
+Mini Plus U-Boot leaves the Y button's pad (GPIO 8) driving high, and only
+a hard press pulls it below the input threshold. Miyoo's kernel builds its
+button table in code and claims each pin with GPIOF_IN; do the same for
+buttons from the device tree.
+
+--- a/drivers/input/keyboard/gpio_keys_polled.c
++++ b/drivers/input/keyboard/gpio_keys_polled.c
+@@ -178,7 +178,16 @@
+ 			fwnode_handle_put(child);
+ 			return ERR_PTR(error);
+ 		}
+
++		/* the request above leaves the pad's direction as U-Boot set it */
++		error = gpiod_direction_input(desc);
++		if (error) {
++			dev_err(dev, "Failed to set gpio as input, error: %d\n",
++				error);
++			fwnode_handle_put(child);
++			return ERR_PTR(error);
++		}
++
+ 		button = &pdata->buttons[pdata->nbuttons++];
+ 		button->gpiod = desc;
+

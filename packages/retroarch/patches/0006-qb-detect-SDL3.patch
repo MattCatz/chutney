@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Wed, 21 Oct 2026 17:19:55 -0600
+Subject: [PATCH 6/9] qb: detect SDL3
+
+configure looks for SDL3 (3.2 or later) through pkg-config as it does
+for SDL and SDL2, and HAVE_SDL3 brings its compiler and linker flags
+into the build. SDL3 sits beside the SDL 1.x and SDL2 drivers rather
+than replacing them: its drivers are the sdl_chutney ones for the Miyoo
+Mini, which present through SDL3's chutney video driver and renderer and
+read the buttons from its evdev input. --disable-sdl3 leaves it out.
+---
+ Makefile.common     | 5 +++++
+ qb/config.libs.sh   | 1 +
+ qb/config.params.sh | 2 ++
+ 3 files changed, 8 insertions(+)
+
+diff --git a/Makefile.common b/Makefile.common
+index 57dabf5..fa06a5e 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -1655,6 +1655,11 @@ else ifeq ($(HAVE_SDL_DINGUX), 1)
+    LIBS += $(SDL_DINGUX_LIBS)
+ endif
+ 
++ifeq ($(HAVE_SDL3), 1)
++   DEF_FLAGS += $(SDL3_CFLAGS)
++   LIBS += $(SDL3_LIBS)
++endif
++
+ ifeq ($(HAVE_SDL_COMMON), 1)
+    OBJ += input/drivers/sdl_input.o \
+           input/drivers_joypad/sdl_joypad.o \
+diff --git a/qb/config.libs.sh b/qb/config.libs.sh
+index d5315b8..a97d410 100644
+--- a/qb/config.libs.sh
++++ b/qb/config.libs.sh
+@@ -273,6 +273,7 @@ check_val '' PIPEWIRE -lpipewire-0.3 '' libpipewire-0.3 '' '' false
+ check_val '' PIPEWIRE_STABLE -lpipewire-0.3 '' libpipewire-0.3 1.0.0 '' false
+ check_val '' SDL -lSDL SDL sdl 1.2.10 '' true
+ check_val '' SDL2 -lSDL2 SDL2 sdl2 2.0.0 '' true
++check_val '' SDL3 -lSDL3 '' sdl3 3.2.0 '' false
+ 
+ if [ "$HAVE_SDL2" = 'yes' ] && [ "$HAVE_SDL" = 'yes' ]; then
+    die : 'Notice: SDL drivers will be replaced by SDL2 ones.'
+diff --git a/qb/config.params.sh b/qb/config.params.sh
+index d1115a7..851421a 100644
+--- a/qb/config.params.sh
++++ b/qb/config.params.sh
+@@ -49,6 +49,8 @@ HAVE_SDL=auto              # SDL support
+ C89_SDL=no
+ HAVE_SDL2=auto             # SDL2 support (disables SDL 1.x)
+ C89_SDL2=no
++HAVE_SDL3=auto             # SDL3 support (the sdl_chutney drivers)
++C89_SDL3=no
+ HAVE_LIBUSB=auto           # Libusb HID support
+ C89_LIBUSB=no
+ HAVE_DBUS=no               # dbus support
