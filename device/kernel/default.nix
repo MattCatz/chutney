@@ -42,6 +42,7 @@ stdenv.mkDerivation {
     ./ehci-iso-stream-last-frame.patch
     ./ehci-monitor-work.patch
     ./gpio-keys-polled-input.patch
+    ./squashfs-zstd.patch
   ];
 
   nativeBuildInputs = [ toolchain python2 bc bison flex xz perl openssl ubootTools lzop which ];

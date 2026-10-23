@@ -49,9 +49,7 @@ fi
 [ ${#files[@]} -gt 0 ] || { echo "nothing to copy" >&2; exit 1; }
 
 if [[ $card == *@* ]]; then
-  # dropbear takes passwords only (root's is "chutney"); with SSHPASS set,
-  # sshpass supplies it.
-  ssh=(ssh -o PubkeyAuthentication=no -o LogLevel=ERROR)
+  ssh=(ssh -o LogLevel=ERROR)
   [ -n "${SSHPASS:-}" ] && ssh=(sshpass -e "${ssh[@]}")
   for f in "${files[@]}"; do IFS=: read -r src dst mode <<<"$f"
     echo "  -> $dst"

@@ -186,6 +186,6 @@ runCommand "chutney-rootfs"
   for l in $R/bin/*; do [ -n "''${keep[$l]:-}" ] || rm "$l"; done
 
   mkdir -p $out
-  mksquashfs $R $out/rootfs.squashfs -comp xz -b 131072 -all-root -noappend -quiet \
+  mksquashfs $R $out/rootfs.squashfs -comp zstd -Xcompression-level 19 -b 131072 -all-root -noappend -quiet \
     -p 'etc/s6-linux-init/current/run-image/uncaught-logs m 2750 0 0'
 ''

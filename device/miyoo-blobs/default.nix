@@ -35,5 +35,5 @@ runCommand "miservice" { nativeBuildInputs = [ squashfsTools ]; } ''
   install -m 755 ${../../onion/miyoo-blobs/riu_r} $R/riu_r
   install -m 644 ${./mmap.ini} $R/mmap.ini
   mkdir -p $out
-  mksquashfs $R $out/miservice.squashfs -comp xz -b 131072 -all-root -noappend -quiet
+  mksquashfs $R $out/miservice.squashfs -comp zstd -Xcompression-level 19 -b 131072 -all-root -noappend -quiet
 ''

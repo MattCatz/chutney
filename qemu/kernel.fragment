@@ -3,7 +3,7 @@ CONFIG_VIRTIO=y
 CONFIG_VIRTIO_MMIO=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_SQUASHFS=y
-CONFIG_SQUASHFS_XZ=y
+CONFIG_SQUASHFS_ZSTD=y
 # The unit's store and boot: as in kernel/miyoo-mini-plus.fragment.
 CONFIG_F2FS_FS=y
 # CONFIG_F2FS_STAT_FS is not set

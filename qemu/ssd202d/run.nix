@@ -15,7 +15,8 @@
 #   CHUTNEY_SERIAL   QEMU chardev for UART0
 #   CHUTNEY_CARD     an SD card image (QEMU wants a power-of-two size)
 #   CHUTNEY_RIU      registers as IPL/U-Boot leave them ("bank register value"
-#                    lines, riu_r numbering), e.g. ../onion-peel/stock/riu-handover.txt
+#                    lines, riu_r numbering); without them the kernel finds no
+#                    flash. Empty: none.
 #   CHUTNEY_AXP      the AXP223's registers as Onion's `axp` tool prints them
 #   CHUTNEY_DMESG    file: run CHUTNEY_SECONDS, then write the guest's kernel
 #                    log there
@@ -68,8 +69,9 @@ writeShellScriptBin "chutney-ssd202d" ''
     chmod u+w "$work/card.img"
     qemu+=(-drive "if=sd,format=raw,file=$work/card.img")
   fi
-  if [ -n "''${CHUTNEY_RIU:-}" ]; then
-    qemu+=(-global "ssd202d-unimp.riu-init=$(realpath "$CHUTNEY_RIU")")
+  riu=''${CHUTNEY_RIU-${./riu-handover.txt}}
+  if [ -n "$riu" ]; then
+    qemu+=(-global "ssd202d-unimp.riu-init=$(realpath "$riu")")
   fi
   if [ -n "''${CHUTNEY_AXP:-}" ]; then
     qemu+=(-global "ssd202d-axp223.regs=$(realpath "$CHUTNEY_AXP")")

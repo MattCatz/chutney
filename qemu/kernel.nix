@@ -38,6 +38,9 @@ stdenv.mkDerivation {
   KBUILD_BUILD_USER = "nix";
   KBUILD_BUILD_HOST = "chutney";
 
+  # the rootfs is zstd, as on the unit
+  patches = [ ../device/kernel/squashfs-zstd.patch ];
+
   postPatch = "patchShebangs scripts";
 
   configurePhase = ''

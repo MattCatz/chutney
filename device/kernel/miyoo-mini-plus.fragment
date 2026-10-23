@@ -80,8 +80,16 @@ CONFIG_DUMMY_CONSOLE=y
 CONFIG_CFG80211=y
 # Nothing imports rsa_*/mpi_*.
 # CONFIG_CRYPTO_RSA is not set
-# lz4_decompress exported, no lz4 in /proc/crypto.
-CONFIG_SQUASHFS_LZ4=y
+# Squashfs reads zstd only (squashfs-zstd.patch): the rootfs and /config are
+# zstd, so this kernel cannot mount stock's xz rootfs or /config; it is only
+# flashed with ours. Stock exports the xz, lz4, lzo and zlib decoders, but no
+# module imports them.
+CONFIG_SQUASHFS_ZSTD=y
+# CONFIG_SQUASHFS_XZ is not set
+# CONFIG_SQUASHFS_LZ4 is not set
+# CONFIG_SQUASHFS_LZO is not set
+# CONFIG_SQUASHFS_ZLIB is not set
+# CONFIG_XZ_DEC is not set
 # No i2c mux on the board; nothing imports i2c_mux_*.
 # CONFIG_I2C_MUX is not set
 # MDrv_GPIO_*, ms_sar_*, mdrv_padmux_* exported; infinity-sar/padmux platform drivers.
