@@ -10,14 +10,13 @@ let
   # The targets' -Ofast/-O3 become -O2; `upstreamOpt` keeps a target's own
   # optimization level. Cores with no tuned Cortex-A7 target build as `unix`,
   # which the cross compiler's defaults tune all the same.
-  # compiler, at -O2 in place of the targets' -Ofast/-O3, keeping their LTO.
-  coreTarget = { platform ? "classic_armv7_a7", target ? null, makeFlags ? [], tools ? {}, patches ? [], ... }: args: mkLibretroCore (args // {
+  coreTarget = { platform ? "classic_armv7_a7", target ? null, makeFlags ? [], tools ? {}, patches ? [], upstreamOpt ? false, ... }: args: mkLibretroCore (args // {
     patches = (args.patches or []) ++ patches;
     makeFlags = (args.makeFlags or []) ++ [ "platform=${platform}" ] ++ lib.optional (target != null) "TARGET=${target}" ++ makeFlags;
     # the targets check the gcc version with bc
     extraNativeBuildInputs = (args.extraNativeBuildInputs or []) ++ [ bc ];
     # nixpkgs' postPatch/preBuild may lack a trailing newline
-    postPatch = (args.postPatch or "") + ''
+    postPatch = (args.postPatch or "") + lib.optionalString (!upstreamOpt) ''
 
       { grep -rlE --include='[Mm]akefile*' --include='*.mk' -- '-Ofast|-O3' . || true; } | xargs -r sed -i -E 's/-Ofast|-O3/-O2/g'
     '';
@@ -29,7 +28,7 @@ let
   });
 
   core = file: opts: callPackage "${libretroDir}/cores/${file}.nix" (
-    builtins.removeAttrs opts [ "platform" "target" "makeFlags" "tools" "patches" ] // { mkLibretroCore = coreTarget opts; });
+    builtins.removeAttrs opts [ "platform" "target" "makeFlags" "tools" "patches" "upstreamOpt" ] // { mkLibretroCore = coreTarget opts; });
 in
 {
   "2048"              = core "twenty-fortyeight" {};
@@ -58,6 +57,7 @@ in
   gpsp                = core "gpsp" {
     platform = "miyoomini";
     target = "gpsp_libretro.so";   # the target names it gpsp_plus_libretro.so
+    upstreamOpt = true;            # -Ofast: the scanline renderers are its hot loops
     patches = [
       ./gpsp-mmap.patch
       ./gpsp-smc-invalidate.patch  # a write into RAM code kills only the blocks it hits
