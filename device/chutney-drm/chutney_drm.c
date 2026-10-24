@@ -317,6 +317,56 @@ static const struct drm_mode_config_funcs chutney_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
+/*
+ * drm_atomic_helper_commit_tail with an interruptible vblank wait: the
+ * helper's wait puts the flip kworker in D state, adding 1.0 to the load
+ * average. A kworker takes no signals, so the interruptible wait behaves the same.
+ */
+static void chutney_wait_for_vblanks(struct drm_device *dev, struct drm_atomic_state *old_state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_crtc_state;
+	int i;
+
+	for_each_crtc_in_state(old_state, crtc, old_crtc_state, i) {
+		/* the helper's trick: ->enable marks a held vblank reference */
+		old_crtc_state->enable = false;
+		if (!crtc->state->enable || old_state->legacy_cursor_update ||
+		    !drm_atomic_helper_framebuffer_changed(dev, old_state, crtc) ||
+		    drm_crtc_vblank_get(crtc))
+			continue;
+		old_crtc_state->enable = true;
+		old_crtc_state->last_vblank_count = drm_crtc_vblank_count(crtc);
+	}
+
+	for_each_crtc_in_state(old_state, crtc, old_crtc_state, i) {
+		if (!old_crtc_state->enable)
+			continue;
+		if (!wait_event_interruptible_timeout(dev->vblank[i].queue,
+				old_crtc_state->last_vblank_count != drm_crtc_vblank_count(crtc),
+				msecs_to_jiffies(50)))
+			WARN(1, "[CRTC:%d] vblank wait timed out\n", crtc->base.id);
+		drm_crtc_vblank_put(crtc);
+	}
+}
+
+static void chutney_commit_tail(struct drm_atomic_state *state)
+{
+	struct drm_device *dev = state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, 0);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_hw_done(state);
+	chutney_wait_for_vblanks(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
+static struct drm_mode_config_helper_funcs chutney_mode_config_helpers = {
+	.atomic_commit_tail = chutney_commit_tail,
+};
+
+/* ---- the panel ---- */
 /* A mode for a source size; the GOP stretches it over the panel timing. */
 static void fill_mode(struct drm_display_mode *m, u16 w, u16 h)
 {
@@ -1394,6 +1444,7 @@ static int __init chutney_init(void)
 	drm->mode_config.max_width = MAX_W;
 	drm->mode_config.max_height = MAX_H * 3;   /* fbdev's paged buffer */
 	drm->mode_config.funcs = &chutney_mode_config_funcs;
+	drm->mode_config.helper_private = &chutney_mode_config_helpers;
 	ret = drm_connector_init(drm, &c->connector, &chutney_connector_funcs,
 				 DRM_MODE_CONNECTOR_DPI);
 	if (ret)
