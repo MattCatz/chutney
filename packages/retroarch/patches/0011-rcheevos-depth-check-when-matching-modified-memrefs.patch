@@ -1,0 +1,111 @@
+From: Jamiras <32680403+Jamiras@users.noreply.github.com>
+Date: Mon, 1 Dec 2025 07:55:24 -0700
+Subject: [PATCH] rcheevos: greatly improve performance converting long AddSource chains into modified_memref chains
+
+Upstream rcheevos commit 84f3f9bd (PR #482), merged eleven days after
+v1.22.2 was tagged, with its test dropped (RetroArch does not ship
+rcheevos's tests) and the paths re-rooted under deps/rcheevos.
+
+Matching an AddSource chain against the modified memrefs already
+allocated walked up every candidate's parent chain before rejecting it,
+so a set with long chains spent its load in rc_operands_are_equal: on the
+Mini Plus, Pokemon Emerald Rogue froze for 18 seconds on the main thread
+at "Starting session". Each modified memref now records its depth, and
+the comparison rejects on depth and on the modifier before it walks
+parents.
+
+---
+From 84f3f9bdf7bb2d825e80bce55fb688a01b0f9353 Mon Sep 17 00:00:00 2001
+From: Jamiras <32680403+Jamiras@users.noreply.github.com>
+Date: Mon, 1 Dec 2025 07:55:24 -0700
+Subject: [PATCH] greatly improve performance converting long AddSource chains
+ into modified_memref chains (#482)
+
+---
+ src/rcheevos/condset.c       |  8 +++--
+ src/rcheevos/memref.c        |  6 ++++
+ src/rcheevos/operand.c       |  5 ++-
+ src/rcheevos/rc_internal.h   |  3 +-
+ test/rcheevos/test_condset.c | 67 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 85 insertions(+), 4 deletions(-)
+
+diff --git a/deps/rcheevos/src/rcheevos/condset.c b/deps/rcheevos/src/rcheevos/condset.c
+index 38507ffc..df067a24 100644
+--- a/deps/rcheevos/src/rcheevos/condset.c
++++ b/deps/rcheevos/src/rcheevos/condset.c
+@@ -62,8 +62,10 @@ static int32_t rc_classify_conditions(rc_condset_t* self, const char* memaddr, c
+   do {
+     rc_parse_condition_internal(&condition, &memaddr, &parse);
+ 
+-    if (parse.offset < 0)
++    if (parse.offset < 0) {
++      rc_destroy_parse_state(&parse);
+       return parse.offset;
++    }
+ 
+     ++index;
+ 
+@@ -106,7 +108,9 @@ static int32_t rc_classify_conditions(rc_condset_t* self, const char* memaddr, c
+    * logic in rc_find_next_classification */
+   self->num_other_conditions += chain_length - 1;
+ 
+-  return index;
++  rc_destroy_parse_state(&parse);
++
++  return (int32_t)index;
+ }
+ 
+ static int rc_find_next_classification(const char* memaddr) {
+diff --git a/deps/rcheevos/src/rcheevos/memref.c b/deps/rcheevos/src/rcheevos/memref.c
+index ded6556c..9c8f1606 100644
+--- a/deps/rcheevos/src/rcheevos/memref.c
++++ b/deps/rcheevos/src/rcheevos/memref.c
+@@ -154,8 +154,14 @@ rc_modified_memref_t* rc_alloc_modified_memref(rc_parse_state_t* parse, uint8_t
+   memcpy(&modified_memref->parent, parent, sizeof(modified_memref->parent));
+   memcpy(&modified_memref->modifier, modifier, sizeof(modified_memref->modifier));
+   modified_memref->modifier_type = modifier_type;
++  modified_memref->depth = 0;
+   modified_memref->memref.address = rc_operand_is_memref(modifier) ? modifier->value.memref->address : modifier->value.num;
+ 
++  if (rc_operand_is_memref(parent) && parent->value.memref->value.memref_type == RC_MEMREF_TYPE_MODIFIED_MEMREF) {
++    const rc_modified_memref_t* parent_modified_memref = (rc_modified_memref_t*)parent->value.memref;
++    modified_memref->depth = parent_modified_memref->depth + 1;
++  }
++
+   return modified_memref;
+ }
+ 
+diff --git a/deps/rcheevos/src/rcheevos/operand.c b/deps/rcheevos/src/rcheevos/operand.c
+index 787c9c58..ae18d931 100644
+--- a/deps/rcheevos/src/rcheevos/operand.c
++++ b/deps/rcheevos/src/rcheevos/operand.c
+@@ -334,8 +334,11 @@ int rc_operands_are_equal(const rc_operand_t* left, const rc_operand_t* right) {
+       const rc_modified_memref_t* left_memref = (const rc_modified_memref_t*)left->value.memref;
+       const rc_modified_memref_t* right_memref = (const rc_modified_memref_t*)right->value.memref;
+       return (left_memref->modifier_type == right_memref->modifier_type &&
++              left_memref->depth == right_memref->depth &&
++              rc_operands_are_equal(&left_memref->modifier, &right_memref->modifier) &&
+               rc_operands_are_equal(&left_memref->parent, &right_memref->parent) &&
+-              rc_operands_are_equal(&left_memref->modifier, &right_memref->modifier));
++              1 == 1
++        );
+     }
+ 
+     default:
+diff --git a/deps/rcheevos/src/rcheevos/rc_internal.h b/deps/rcheevos/src/rcheevos/rc_internal.h
+index 06a392ed..f5c3b19b 100644
+--- a/deps/rcheevos/src/rcheevos/rc_internal.h
++++ b/deps/rcheevos/src/rcheevos/rc_internal.h
+@@ -14,10 +14,11 @@ typedef struct rc_scratch_string {
+ rc_scratch_string_t;
+ 
+ typedef struct rc_modified_memref_t {
+-  rc_memref_t memref;              /* for compatibility with rc_operand_t.value.memref */
++  rc_memref_t memref;              /* For compatibility with rc_operand_t.value.memref */
+   rc_operand_t parent;             /* The parent memref this memref is derived from (type will always be a memref type) */
+   rc_operand_t modifier;           /* The modifier to apply to the parent. */
+   uint8_t modifier_type;           /* How to apply the modifier to the parent. (RC_OPERATOR_*) */
++  uint16_t depth;                  /* The number of parents this memref has. */
+ }
+ rc_modified_memref_t;
+ 

@@ -1,0 +1,131 @@
+From: Matthew Cather <mattbob4@gmail.com>
+Subject: [PATCH] cheevos: handle the game data on the task thread
+
+rc_client parses a set inside the callback for its game data response,
+and RetroArch runs that callback on the main thread, from the HTTP
+task's completion: 275 ms for Pokemon Emerald Rogue's 261 achievements
+on the Mini Plus, with nothing drawn meanwhile. The game data response
+is copied into a task of its own whose handler makes the rc_client call
+on the task thread. rc_client's background memory reads are turned off,
+so the activation that reads core memory (35 ms here) is deferred by
+rc_client itself to the next rc_client_do_frame on the main thread, and
+no core memory is read from the worker. The other responses are small
+and stay where they were.
+
+---
+--- a/cheevos/cheevos_client.c
++++ b/cheevos/cheevos_client.c
+@@ -236,8 +236,82 @@
+ {
+    rc_client_server_callback_t callback;
+    void* callback_data;
++   bool deferred;    /* handled on the task thread, not in the task callback */
+ } rc_client_http_task_data_t;
++
++/* The game data response is handled on the task thread: rc_client parses
++ * the whole set inside its callback, during which the main thread draws
++ * nothing. rcheevos_load turns rc_client's background memory reads off, so
++ * the activation that reads core memory waits for rc_client_do_frame. */
++typedef struct rc_client_http_task_deferred_t
++{
++   rc_client_http_task_data_t* callback_data;
++   char* body;
++   size_t body_length;
++   int http_status_code;
++} rc_client_http_task_deferred_t;
++
++static void rcheevos_client_http_deferred_handler(retro_task_t* task)
++{
++   rc_client_http_task_deferred_t* deferred = (rc_client_http_task_deferred_t*)task->state;
++   rc_api_server_response_t server_response;
++
++   memset(&server_response, 0, sizeof(server_response));
++   server_response.body             = deferred->body;
++   server_response.body_length      = deferred->body_length;
++   server_response.http_status_code = deferred->http_status_code;
++   deferred->callback_data->callback(&server_response, deferred->callback_data->callback_data);
++
++   task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
++}
++
++static void rcheevos_client_http_deferred_cleanup(retro_task_t* task)
++{
++   rc_client_http_task_deferred_t* deferred = (rc_client_http_task_deferred_t*)task->state;
++   free(deferred->body);
++   free(deferred->callback_data);
++   free(deferred);
++}
++
++/* false when the task could not be made: the caller handles it inline */
++static bool rcheevos_client_http_defer(rc_client_http_task_data_t* callback_data,
++   const http_transfer_data_t* http_data)
++{
++   rc_client_http_task_deferred_t* deferred = (rc_client_http_task_deferred_t*)calloc(1, sizeof(*deferred));
++   retro_task_t* task;
++
++   if (!deferred)
++      return false;
++
++   deferred->body = (char*)malloc(http_data->len + 1);
++   task           = task_init();
++   if (!deferred->body || !task)
++   {
++      free(deferred->body);
++      free(deferred);
++      free(task);
++      return false;
++   }
++
++   memcpy(deferred->body, http_data->data, http_data->len);
++   deferred->body[http_data->len] = '\0';
++   deferred->body_length      = http_data->len;
++   deferred->http_status_code = http_data->status;
++   deferred->callback_data    = callback_data;
+ 
++   task->state    = deferred;
++   task->handler  = rcheevos_client_http_deferred_handler;
++   task->cleanup  = rcheevos_client_http_deferred_cleanup;
++   task->flags   |= RETRO_TASK_FLG_MUTE;
++   if (task_queue_push(task))
++      return true;
++
++   free(deferred->body);
++   free(deferred);
++   free(task);
++   return false;
++}
++
+ static void rcheevos_client_http_task_callback(retro_task_t* task,
+    void* task_data, void* user_data, const char* error)
+ {
+@@ -258,6 +332,9 @@
+    }
+    else
+    {
++      if (callback_data->deferred && rcheevos_client_http_defer(callback_data, http_data))
++         return;   /* the task owns callback_data now */
++
+       server_response.body = http_data->data;
+       server_response.body_length = http_data->len;
+       server_response.http_status_code = http_data->status;
+@@ -316,6 +393,8 @@
+ 
+    taskdata->callback      = callback;
+    taskdata->callback_data = callback_data;
++   taskdata->deferred      = request->post_data
++      && (strstr(request->post_data, "r=achievementsets") || strstr(request->post_data, "r=patch"));
+ 
+    if (request->post_data)
+    {
+--- a/cheevos/cheevos.c
++++ b/cheevos/cheevos.c
+@@ -1587,6 +1587,9 @@
+       rc_client_enable_logging(rcheevos_locals.client, RC_CLIENT_LOG_LEVEL_VERBOSE, rcheevos_client_log_message);
+       rc_client_set_event_handler(rcheevos_locals.client, rcheevos_client_event_handler);
+       rc_client_set_get_time_millisecs_function(rcheevos_locals.client, rcheevos_client_get_time_millisecs);
++      /* the game data is parsed on the task thread (cheevos_client.c): the
++       * activation that reads core memory must wait for rc_client_do_frame */
++      rc_client_set_allow_background_memory_reads(rcheevos_locals.client, 0);
+ 
+       {
+          const char* host = settings->arrays.cheevos_custom_host;

@@ -32,6 +32,10 @@
     ./patches/0007-input-sdl_chutney-input-and-joypad.patch
     ./patches/0008-gfx-sdl_chutney-video-driver.patch
     ./patches/0009-command-PAUSE-writes-the-runtime-log.patch
+    ./patches/0010-cheevos-hash-the-content-on-a-task-thread.patch
+    ./patches/0011-rcheevos-depth-check-when-matching-modified-memrefs.patch
+    ./patches/0012-rcheevos-index-a-pool-s-memrefs.patch
+    ./patches/0013-cheevos-handle-the-game-data-on-the-task-thread.patch
     ./patches/0014-tinyalsa-keep-the-kernel-s-appl_ptr-on-a-write-stream.patch
   ];
 
