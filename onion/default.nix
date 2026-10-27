@@ -17,7 +17,6 @@
 , pkg-config
 , zlib
 , libmi
-, padsp   # Miyoo's OSS shim (packages/padsp)
 }:
 
 # Onion from the store, in one output: its C applets, its shell side
@@ -31,19 +30,17 @@
 # store generation. Packages that ship prebuilt binaries are left out
 # until those are built here.
 let
-  # name, and whether it makes sound (libpadsp, see below)
   # keymon, batmon and gameSwitcher are packages/osd (one daemon on the overlay
   # plane); chargingState is packages/charging; bootScreen's End screens
   # are packages/draining (its clear and lowBat stay)
   applets = [
     "axp" "batteryMonitorUI" "bootScreen" "clock"
-    "cpuclock" "detectKey" "gameNameList" "infoPanel"
+    "cpuclock" "detectKey" "easter" "gameNameList" "infoPanel"
     "installUI" "jpg2png" "mainUiBatPerc" "packageManager" "pippi"
-    "playActivity" "playActivityUI" "pngScale" "pressMenu2Kill"
+    "playActivity" "playActivityUI" "pngScale" "pressMenu2Kill" "prompt"
     "randomGamePicker" "read_uuid" "renameRom" "sendkeys" "sendUDP" "setState"
-    "themeSwitcher" "tree"
+    "themeSwitcher" "tree" "tweaks"
   ];
-  soundApplets = [ "easter" "prompt" "tweaks" ];
 
   # What Onion's code calls that the store does not carry; it stays "not
   # found".
@@ -82,10 +79,7 @@ stdenv.mkDerivation {
   # Onion's config.mk links every applet against SDL, SDL_image and SDL_ttf
   # (and libstdc++) whether it uses them or not. --as-needed only affects
   # libraries after it, so it has to lead LDFLAGS, not trail them.
-  # Applets that make sound get libpadsp ahead of it (EXTRA_LDFLAGS), as
-  # their first DT_NEEDED: its open() of /dev/dsp must win over libc's, and
-  # nothing references it by symbol. (patchelf --add-needed on these
-  # binaries put .dynsym outside every PT_LOAD: they jumped to 0 before main.)
+  # EXTRA_LDFLAGS comes first: tweaks finds libkbinput in $out/lib through it.
   postPatch = ''
     sed -i 's|^LDFLAGS := $(LDFLAGS) -L../../lib|LDFLAGS := $(EXTRA_LDFLAGS) -Wl,--as-needed $(LDFLAGS) -L../../lib|' src/common/config.mk
     grep -q -- '--as-needed' src/common/config.mk
@@ -166,15 +160,10 @@ stdenv.mkDerivation {
     # chutney's runtime.sh (a fork: its boot work is s6 services) and the
     # networking Tweaks drives, under s6 (onion/services)
     install -m 755 ${./runtime/runtime.sh} $T/runtime.sh
-    # Launchers that need the audio device to themselves stop audioserver
-    # with s6-svc (runtime.sh starts it again): s6-rc -d would take onion,
-    # which depends on it, down too. s6 starts wpa_supplicant and udhcpc
-    # without libpadsp, so no unhooking.
-    S=$T/script/stop_audioserver.sh
-    sed -i -e 's#^    is_process_running "audioserver" && pkill -9 -f "audioserver"$#    s6-svc -d -wD /run/service/audioserver#' \
-      -e '/^# when wifi is restarted, udhcpc and wpa_supplicant/d' -e '/^libpadspblocker() {$/,/^}$/d' -e '/^    libpadspblocker$/d' $S
-    grep -q '^    s6-svc -d -wD /run/service/audioserver$' $S
-    if grep -nE 'libpadspblocker|kill.*(audioserver"|wpa_supplicant|udhcpc)' $S; then echo "stop_audioserver.sh: kills left"; exit 1; fi
+    # There is no audioserver: sound is the kernel's (device/chutney-snd) and
+    # nothing holds the device for a launcher to take, so the script
+    # launchers call to free it does nothing.
+    printf '#!/bin/sh\nexit 0\n' > $T/script/stop_audioserver.sh
     install -m 755 ${./runtime/network-sync.sh} $T/script/network/network-sync.sh
     install -m 755 ${./runtime/network-event.sh} $T/script/network/network-event.sh
     install -m 755 ${./runtime/update_networking.sh} $T/script/network/update_networking.sh
@@ -186,7 +175,7 @@ stdenv.mkDerivation {
     # nix-built wrapper would itself die on that LD_LIBRARY_PATH. The binary
     # keeps its name under libexec, since keymon and the scripts find
     # processes by name.
-    for a in ${toString (applets ++ soundApplets)}; do
+    for a in ${toString applets}; do
       substitute ${./store-wrapper.sh} $out/bin/$a --subst-var-by exe $out/libexec/onion/$a
       chmod 755 $out/bin/$a
     done
@@ -206,17 +195,14 @@ stdenv.mkDerivation {
     make -C src/kbinput PLATFORM=miyoomini LIB=/nix/var/empty
     install -D -t $out/lib src/kbinput/libkbinput.so
     for a in ${toString applets}; do
-      make -C src/$a PLATFORM=miyoomini LIB=/nix/var/empty
-    done
-    for a in ${toString soundApplets}; do
-      make -C src/$a PLATFORM=miyoomini LIB=/nix/var/empty EXTRA_LDFLAGS="-L${padsp}/lib -lpadsp -L$out/lib"
+      make -C src/$a PLATFORM=miyoomini LIB=/nix/var/empty EXTRA_LDFLAGS="-L$out/lib"
     done
     runHook postBuild
   '';
 
   installPhase = ''
     runHook preInstall
-    for a in ${toString (applets ++ soundApplets)}; do
+    for a in ${toString applets}; do
       install -D src/$a/$a $out/libexec/onion/$a
     done
 

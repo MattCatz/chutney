@@ -16,8 +16,9 @@ and down with `s6-rc -u|-d change`.
 | Service | Type | After | Does |
 |---|---|---|---|
 | `mount-appconfigs` | oneshot | | `/appconfigs` (NOR, jffs2) |
-| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display` | `demo.sh`'s insmods from `/config/modules`, `/dev/mi_*`, past what the rootfs's `display` loaded: no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko` |
-| `mount-sdcard` | oneshot | `load-modules` | the FAT on `/mnt/SDCARD` (`nls_utf8` is a module) |
+| `load-nls` | oneshot | `mount-config` | `nls_utf8.ko`, which the FAT's `iocharset=utf8` wants |
+| `mount-sdcard` | oneshot | `load-nls` | the FAT on `/mnt/SDCARD`, before the modules so `boot-log` watches them go in |
+| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display`, `mount-sdcard` | `demo.sh`'s insmods from `/config/modules`, `/dev/mi_*`, past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`), then `chutney_snd`; each one logged to `.tmp_update/logs/chutney/load-modules.log` as it goes in |
 | `stock-tweaks` | oneshot | | printk level, GPIO 12 released |
 | `axp-poweron` | oneshot | `load-modules` | `axp_test poweron` |
 | `wifi-module` | oneshot | `mount-sdcard` | `8188fu.ko` from the card |
@@ -48,7 +49,6 @@ and down with `s6-rc -u|-d change`.
 | `low-battery` | longrun | `osd` | saves and quits RetroArch at `battery/exitAt`, on each write of `/tmp/percBat` | |
 | `achivmentsd` | longrun | `mount-sdcard`, `loopback` | RetroAchievements proxy on `127.0.0.1:8080` (packages/achivmentsd): cache and award queue in `Saves/CurrentProfile/achivmentsd` | |
 | `blue-light` | oneshot | `mount-sdcard`, `clock`, `load-modules` | `blue_light.sh check`: Tweaks' schedule, else the filter left on, through `chutney_drm`'s `colortemp` | |
-| `audioserver` | longrun | `settings`, `lcdvolt` | Miyoo's audio server at MainUI's volume | |
 | `ssh-keys` | oneshot | `mount-sdcard`, `mount-tmp` | root's `authorized_keys` from `.tmp_update/etc/dropbear/` on the card into `/var/lib/dropbear` | |
 | `network-watch` | longrun | `settings` | `network-sync.sh` at boot, then on every `system.json` write (`inotifyd`) | |
 | `onion` | longrun | all of the above but `suspend`, `blue-light`, `blue-light-schedule`, `low-battery`, `achivmentsd`, `boot-log`, `network-watch` | the UI session: chutney's fork of `runtime.sh` | `finish`: SIGTERM to the session's process group (MainUI, a game, an app), SIGKILL after 8 s; s6 itself signals only `runtime.sh` |
@@ -67,11 +67,13 @@ Every setup oneshot exits 0 whatever happens, so a failed step does not keep
 | `achivmentsd-sync` | oneshot | `ntp`, `achivmentsd` | SIGUSR1 to achivmentsd: replays its queued awards | `network-sync.sh`, whenever Wi-Fi is up |
 | `sshd` | longrun | `wifi`, `ssh-keys` | dropbear; root, password chutney, or key only once `ssh-keys` installed one | `network-sync.sh`; down for a game unless Tweaks keeps services alive |
 
-`audioserver` is in `default`. Launchers that need the audio device stop it
-(`stop_audioserver.sh`) and `runtime.sh` starts it again before MainUI or a
-game, with `s6-svc -d`/`-u`: below s6-rc, so `onion`, which depends on it,
-stays up. The dependency is for shutdown: MainUI's exit closes its audio
-through `audioserver` and waits for it.
+There is no `audioserver`: sound is the kernel's. `load-modules` loads
+`chutney_snd` (device/chutney-snd) as ALSA card 0 in place of `mi_ao`,
+`mi_ai` and `mi_alsa`; RetroArch plays through tinyalsa (`ra-config`),
+MainUI and the SDL games through alsa-lib (SDL3's only audio backend, on
+`plughw:0,0` from the session's environment), and keymon sets the volume
+through its mixer control. `stop_audioserver.sh`, which launchers call, is
+a no-op.
 
 ## Callers
 

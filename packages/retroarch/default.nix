@@ -1,7 +1,7 @@
-{ callPackage, callPackages, padsp }:
+{ callPackage, callPackages }:
 
 let
-  retroarch = callPackage ./retroarch.nix { inherit padsp; };
+  retroarch = callPackage ./retroarch.nix { };
 in
 {
   inherit retroarch;

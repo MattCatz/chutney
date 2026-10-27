@@ -1,7 +1,7 @@
 { stdenv, pkg-config, SDL }:
 
 # MainUI on sdl12-compat: opaque screen blits, serialized presents (mainui-shim.c).
-# Loaded ahead of libSDL, as libpadsp is.
+# Loaded ahead of libSDL (miyoo-blobs' patchelf --add-needed).
 stdenv.mkDerivation {
   pname = "mainui-shim";
   version = "0.1";

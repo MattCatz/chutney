@@ -19,15 +19,12 @@ self: super: {
     esac
   '';
 
-  # The unit has chutney_drm (KMS, no GPU) and OSS (libpadsp to audioserver)
-  # and nothing else: no X11, Wayland, PipeWire, PulseAudio, D-Bus, ibus or desktop
-  # dialogs. nixpkgs' SDL 1.2 is
   # nixpkgs' SDL 1.2 is sdl12-compat over sdl2-compat over sdl3, so trim at sdl3.
   sdl3 = (super.sdl3.override {
     waylandSupport = false; x11Support = false; drmSupport = false; openglSupport = false;
     ibusSupport = false; dbusSupport = false; libdecorSupport = false; libudevSupport = false;
     pipewireSupport = false; pulseaudioSupport = false; jackSupport = false; sndioSupport = false;
-    alsaSupport = false;   # audioserver owns the output; OSS via libpadsp reaches it
+    alsaSupport = true;    # the only audio backend; linked, not dlopened (SDL_ALSA_SHARED below)
     testSupport = false;
     zenity = null; libayatana-appindicator = null;
   }).overrideAttrs (o: if !super.stdenv.hostPlatform.isAarch32 then {
@@ -53,25 +50,6 @@ self: super: {
       grep -q CHUTNEY_RenderDriver src/render/SDL_render.c
       sed -i '/^extern SDL_RenderDriver SW_RenderDriver;$/a extern SDL_RenderDriver CHUTNEY_RenderDriver;' src/render/SDL_sysrender.h
       grep -q CHUTNEY_RenderDriver src/render/SDL_sysrender.h
-      # OSS device probe: libpadsp answers open("/dev/dsp") with its pipe to
-      # audioserver, which is not a character device
-      sed -i 's|if ((fstat(audio_fd, \&sb) == 0) \&\& (S_ISCHR(sb.st_mode))) {|if (fstat(audio_fd, \&sb) == 0) {|' src/audio/SDL_audiodev.c
-      grep -q 'if (fstat(audio_fd, &sb) == 0) {' src/audio/SDL_audiodev.c
-      # audioserver reports a fixed 2 x 512-byte buffer whatever SETFRAGMENT
-      # asked for, so a device buffer over 1024 bytes never fits and the
-      # driver waits forever without writing: wait for what it can hold
-      sed -i 's|^        } else if (info.bytes < device->buffer_size) {$|        } else if (info.bytes < SDL_min(device->buffer_size, info.fragstotal * info.fragsize)) {|' src/audio/dsp/SDL_dspaudio.c
-      grep -q 'info.bytes < SDL_min(device->buffer_size, info.fragstotal \* info.fragsize)' src/audio/dsp/SDL_dspaudio.c
-      # libpadsp hooks open/ioctl, not the open64/__ioctl_time64 that SDL's
-      # _FILE_OFFSET_BITS=64 and _TIME_BITS=64 select on 32-bit ARM; the OSS
-      # files pass no off_t or time_t to the rest of SDL. The precompiled
-      # SDL_internal.h would bring the redirects in ahead of the #undefs.
-      for f in src/audio/dsp/SDL_dspaudio.c src/audio/SDL_audiodev.c; do
-        sed -i '1i #undef _FILE_OFFSET_BITS\n#undef _TIME_BITS' $f
-        head -2 $f | grep -q '^#undef _TIME_BITS$'
-      done
-      sed -i '/^set_source_files_properties(src\/dynapi\/SDL_dynapi.c PROPERTIES SKIP_PRECOMPILE_HEADERS 1)$/a set_source_files_properties(src/audio/dsp/SDL_dspaudio.c src/audio/SDL_audiodev.c PROPERTIES SKIP_PRECOMPILE_HEADERS 1)' CMakeLists.txt
-      grep -q '^set_source_files_properties(src/audio/dsp/SDL_dspaudio.c' CMakeLists.txt
     '';
     buildInputs = (o.buildInputs or []) ++ [ self.libmi self.linuxHeaders self.chutneyDrmHeaders ];   # drm/ uapi and chutney_drm.h for the video driver
     nativeBuildInputs = (o.nativeBuildInputs or []) ++ [ self.buildPackages.patchelf ];
@@ -84,7 +62,7 @@ self: super: {
       done
     '';
     # without X11/Wayland SDL's CMake refuses to configure unless told this is a console build
-    cmakeFlags = (o.cmakeFlags or []) ++ [ "-DSDL_UNIX_CONSOLE_BUILD=ON" "-DSDL_CHUTNEY=ON" "-DSDL_VULKAN=OFF" "-DSDL_OSS=ON" ];
+    cmakeFlags = (o.cmakeFlags or []) ++ [ "-DSDL_UNIX_CONSOLE_BUILD=ON" "-DSDL_CHUTNEY=ON" "-DSDL_VULKAN=OFF" "-DSDL_OSS=OFF" "-DSDL_ALSA_SHARED=OFF" ];
     env = (o.env or {}) // { NIX_LDFLAGS = (o.env.NIX_LDFLAGS or "") + " -lmi_sys -lmi_gfx -lmi_common"; };
   });
   libmi = self.callPackage ../libmi {};

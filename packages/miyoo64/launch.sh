@@ -10,7 +10,6 @@ export MK64_DATA="$DIR" HOME="$DIR"
 # chutney_drm scans the panel upright; the game's own 180 degree turn is for
 # Miyoo's SDL
 export MK64_ROTATE=0
-export SDL_AUDIODRIVER=dsp
 # frames at the game's 320x240 (mk64-native-present.patch), scaled to the
 # panel by the 2D engine, nearest neighbour
 export MK64_MIYOO_NATIVE=1 SDL12COMPAT_SCALE_METHOD=nearest

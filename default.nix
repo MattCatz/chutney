@@ -34,22 +34,21 @@ let
   };
 
   libmi = crossPkgs.libmi;   # from packages/sdl, shared with sdl3's video driver
-  padsp = crossPkgs.callPackage ./packages/padsp { inherit libmi; onionSrc = resolvedOnionSrc; };
   mainuiShim = crossPkgs.callPackage ./packages/mainui-shim {};   # MainUI on sdl12-compat
   chutneyDrmHeaders = crossPkgs.chutneyDrmHeaders;   # from packages/sdl, shared with sdl3's video driver
   lvgl = crossPkgs.callPackage ./packages/lvgl { inherit chutneyDrmHeaders; };
-  inherit (crossPkgs.callPackage ./packages/retroarch { inherit padsp; }) retroarch cores;   # Plus
-  retroarchMini = crossPkgs.callPackage ./packages/retroarch/retroarch.nix { inherit padsp; miyoo354 = false; };
+  inherit (crossPkgs.callPackage ./packages/retroarch { }) retroarch cores;   # Plus
+  retroarchMini = crossPkgs.callPackage ./packages/retroarch/retroarch.nix { miyoo354 = false; };
   libgamename = crossPkgs.callPackage ./onion/libgamename.nix { onionSrc = resolvedOnionSrc; };
   miyooBlobs = crossPkgs.callPackage ./onion/miyoo-blobs {
-    inherit libmi padsp libgamename mainuiShim; onionSrc = resolvedOnionSrc;
+    inherit libmi libgamename mainuiShim; onionSrc = resolvedOnionSrc;
   };
   onion = crossPkgs.callPackage ./onion {
-    inherit libmi padsp searchFilterSrc; onionSrc = resolvedOnionSrc; deps = onionDeps;
+    inherit libmi searchFilterSrc; onionSrc = resolvedOnionSrc; deps = onionDeps;
   };
   osd = crossPkgs.callPackage ./packages/osd { inherit lvgl onion libmi; onionSrc = resolvedOnionSrc; deps = onionDeps; };
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
-  miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { inherit padsp; };
+  miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { };
   charging = crossPkgs.callPackage ./packages/charging { inherit lvgl; };
   draining = crossPkgs.callPackage ./packages/draining { inherit lvgl; };
   osdWrapped = nativePkgs.runCommand "osd-wrapped" {} (''
@@ -134,7 +133,7 @@ let
   # Nix from ssh sessions: measuring it on the unit.
   nix = crossPkgs.callPackage ./packages/nix {};
   storeServices = crossPkgs.callPackage ./onion/services {
-    inherit miyooBlobs onion charging achivmentsd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
+    inherit miyooBlobs onion charging achivmentsd chutneySnd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
   };
   # Busybox's halt, poweroff and reboot signal PID 1 as busybox init reads
   # them; the rootfs's s6-svscan does not.
@@ -183,6 +182,9 @@ let
   strace = crossPkgs.pkgsStatic.callPackage ./packages/strace { };   # not in the profile
   mhal = nativePkgs.callPackage ./device/mhal {};
   chutneyDrm = nativePkgs.callPackage ./device/chutney-drm { inherit kernel mhal; };
+  # the line out as ALSA card 0, on mhal's audio calls, in place of mi_ao
+  # and mi_alsa; load-modules (onion/services) loads it
+  chutneySnd = nativePkgs.callPackage ./device/chutney-snd { inherit kernel; };
 
   # The repacked rootfs (s6 init) and a QEMU vexpress-a15 that boots it:
   # nix-build -A qemu.run && result/bin/chutney-qemu
@@ -214,7 +216,7 @@ let
   };
 in
 {
-  inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps libgamename searchFilter cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm mhal nix rootfs qemu storeServices;
+  inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps libgamename searchFilter cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm chutneySnd mhal nix rootfs qemu storeServices;
   inherit lvgl osd charging draining miyoo64 achivmentsd;
   bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
   sdl3 = crossPkgs.sdl3;

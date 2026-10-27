@@ -1,0 +1,18 @@
+config SND_CHUTNEY
+	tristate "Miyoo Mini Plus line out (SigmaStar Bach through mhal)"
+	depends on SND
+	select SND_PCM
+	help
+	  ALSA playback for the Miyoo Mini Plus on the Bach reader DMA, in
+	  place of Miyoo's mi_ao.ko and mi_alsa.ko; mhal.ko does the block's
+	  one-time init and the DAC gain.
+
+config SND_CHUTNEY_PCM_CORE
+	bool "ALSA PCM core built in, for chutney_snd"
+	depends on SND
+	select SND_PCM
+	help
+	  The PCM core has no prompt of its own and takes the value of
+	  whatever selects it: a built-in selector keeps snd-pcm and
+	  snd-timer in the Image, so chutney_snd.ko, loaded from the store
+	  after mhal, needs no other module.

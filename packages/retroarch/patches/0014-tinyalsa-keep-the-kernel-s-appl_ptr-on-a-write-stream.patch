@@ -1,0 +1,28 @@
+From: Matthew Cather <mattbob4@gmail.com>
+Subject: [PATCH] tinyalsa: keep the kernel's appl_ptr on a write stream
+
+pcm_avail_update syncs with flags 0, which makes the kernel take the
+application pointer and avail_min from the caller's copy. tinyalsa only
+advances its copy in mmap mode; on a stream fed by WRITEI the kernel
+advances its own pointer and the copy stays where the last sync read
+it, so every avail query rewinds the kernel's pointer to that stale
+value. The data queued between two queries never accumulates, the
+start threshold is never reached, and the stream never starts. Sync
+with the APPL flag unless the stream is mmap, so the pointer flows the
+other way: kernel to caller.
+---
+ audio/drivers/tinyalsa.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/audio/drivers/tinyalsa.c b/audio/drivers/tinyalsa.c
+--- a/audio/drivers/tinyalsa.c
++++ b/audio/drivers/tinyalsa.c
+@@ -1918,7 +1918,7 @@
+ 
+ static int pcm_avail_update(struct pcm *pcm)
+ {
+-   pcm_sync_ptr(pcm, 0);
++   pcm_sync_ptr(pcm, (pcm->flags & PCM_MMAP) ? 0 : SNDRV_PCM_SYNC_PTR_APPL);
+    return pcm_mmap_avail(pcm);
+ }
+ 

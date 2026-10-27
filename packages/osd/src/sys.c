@@ -9,6 +9,7 @@
 #include <linux/i2c.h>
 #include <math.h>
 #include <signal.h>
+#include <sound/asound.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -443,36 +444,32 @@ bool sys_shm_brightness(int *out)
     return true;
 }
 
-#define MI_AO_SETVOLUME 0x4008690b
-#define MI_AO_GETVOLUME 0xc008690c
-#define MI_AO_SETMUTE 0x4008690d
+/* chutney_snd's volume control: the amplifier's -60..30 dB, as 0..90 */
+#define GAIN_FLOOR -60
+#define GAIN_CEIL 30
 
-/* the output level in the amplifier's -60..30 range; mute with the floor */
 static void volume_raw(int value, bool relative)
 {
-    int fd = open("/dev/mi_ao", O_RDWR);
+    int fd = open("/dev/snd/controlC0", O_RDWR);
     if (fd < 0)
         return;
-    int buf2[2] = {0, 0};
-    uint64_t buf1[2] = {sizeof(buf2), (uintptr_t)buf2};
-    ioctl(fd, MI_AO_GETVOLUME, buf1);
-    int prev = buf2[1];
-    value = relative ? prev + value : value - 60;
-    if (value > 30)
-        value = 30;
-    if (value < -60)
-        value = -60;
+    struct snd_ctl_elem_value v;
+    memset(&v, 0, sizeof v);
+    v.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+    strcpy((char *)v.id.name, "Master Playback Volume");
+    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &v) < 0) {
+        close(fd);
+        return;
+    }
+    int prev = (int)v.value.integer.value[0] + GAIN_FLOOR;
+    value = relative ? prev + value : value + GAIN_FLOOR;
+    if (value > GAIN_CEIL)
+        value = GAIN_CEIL;
+    if (value < GAIN_FLOOR)
+        value = GAIN_FLOOR;
     if (value != prev) {
-        buf2[1] = value;
-        ioctl(fd, MI_AO_SETVOLUME, buf1);
-        if (prev <= -60 && value > -60) {
-            buf2[1] = 0;
-            ioctl(fd, MI_AO_SETMUTE, buf1);
-        }
-        else if (prev > -60 && value <= -60) {
-            buf2[1] = 1;
-            ioctl(fd, MI_AO_SETMUTE, buf1);
-        }
+        v.value.integer.value[0] = value - GAIN_FLOOR;
+        ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &v);
     }
     close(fd);
 }

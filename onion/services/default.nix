@@ -16,6 +16,7 @@
 , lighttpd
 , deps
 , deps    # what they call (onion-deps)
+, chutneySnd   # the line out's ALSA module (device/chutney-snd)
 }:
 
 # The store's half of the boot, as services in the store's s6-rc database
@@ -101,21 +102,36 @@ let
   # insmods of modules /config does not carry are left out. /dev/mi_* get
   # minors in load order, as demo.sh does. The rootfs's display loaded mhal
   # and chutney_drm, which drives the display and the panel in place of
-  # mi_disp, mi_panel, fbdev.ko and /dev/l.
+  # mi_disp, mi_panel, fbdev.ko and /dev/l. Sound is chutney_snd, on mhal
+  # too, in place of mi_ao, mi_ai and mi_alsa: ALSA card 0, which RetroArch
+  # (tinyalsa) and MainUI's SDL (alsa-lib) open directly.
+  # The card is mounted first (load-nls: its vfat wants nls_utf8), so
+  # boot-log is already running and each module is logged to the card as
+  # it goes in: a hang in an insmod leaves that module's name as the last
+  # line of load-modules.log.
+  loadNls = writeScript "load-nls" ''
+    #!${bb}/sh
+    exec ${bb}/insmod /config/modules/4.9.84/nls_utf8.ko
+  '';
   loadModules = writeScript "load-modules" ''
     #!${bb}/sh
     PATH=${bb}
     M=/config/modules/4.9.84
+    L=/mnt/SDCARD/.tmp_update/logs/chutney/load-modules.log
     rc=0
+    mkdir -p ''${L%/*}
+    : > $L
+    log() { read -r up _ < /proc/uptime; echo "$up $*" >> $L; sync; }
     load() {
       m=$1; shift
-      insmod $M/$m.ko "$@" || { echo "load-modules: $m failed" >&2; return 1; }
+      log "$m"
+      insmod $M/$m.ko "$@" || { log "$m failed"; echo "load-modules: $m failed" >&2; return 1; }
     }
-    for m in nls_utf8 msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do load $m; done
+    for m in msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do load $m; done
     load mi_common || rc=1
     major=$(awk '$2 == "mi" { print $1 }' /proc/devices)
     minor=0
-    for m in mi_sys mi_gfx mi_divp mi_vdec mi_ao mi_ipu mi_ai mi_venc mi_alsa; do
+    for m in mi_sys mi_gfx mi_divp mi_vdec mi_ipu mi_venc; do
       if [ $m = mi_sys ]; then
         load $m cmdQBufSize=128 logBufSize=0 || { rc=1; continue; }
       else
@@ -125,6 +141,9 @@ let
       minor=$((minor + 1))
     done
     mknod /dev/mi_poll c $(awk '$2 == "mi_poll" { print $1 }' /proc/devices) 0
+    log chutney_snd
+    insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko || { log "chutney_snd failed"; echo "load-modules: chutney_snd failed" >&2; rc=1; }
+    log "done, rc $rc"
     exit $rc
   '';
 
@@ -237,15 +256,16 @@ let
     display = true;   # the rootfs's display stays up in this database
     extra = {
       mount-appconfigs = { type = "oneshot"; up = "${bb}/mount -t jffs2 mtd:appconfigs /appconfigs"; };
-      load-modules = {
-        type = "oneshot";
-        up = "${loadModules}";
-        dependencies = [ "mount-proc" "mount-config" "mdevd-coldplug" "display" ];
-      };
+      load-nls = { type = "oneshot"; up = "${loadNls}"; dependencies = [ "mount-proc" "mount-config" ]; };
       mount-sdcard = {
         type = "oneshot";
         up = "${bb}/mount -t vfat -o iocharset=utf8,dirsync /dev/mmcblk0p1 /mnt/SDCARD";
-        dependencies = [ "load-modules" ];
+        dependencies = [ "load-nls" ];
+      };
+      load-modules = {
+        type = "oneshot";
+        up = "${loadModules}";
+        dependencies = [ "mount-proc" "mount-config" "mdevd-coldplug" "display" "mount-sdcard" ];
       };
       stock-tweaks = { type = "oneshot"; up = "${stockTweaks}"; dependencies = [ "mount-proc" "mount-sys" ]; };
       axp-poweron = { type = "oneshot"; up = "${miyooBlobs}/bin/axp_test poweron"; dependencies = [ "load-modules" ]; };
@@ -284,16 +304,6 @@ let
         dependencies = [ "mount-sdcard" "clock" "load-modules" ];
       };
 
-      # Daemons runtime.sh started and restarted itself
-      # Launchers that need the audio device stop it (stop_audioserver.sh)
-      # and runtime.sh starts it again, with s6-svc: below s6-rc, so onion,
-      # which depends on it, stays up. At shutdown it goes down after onion:
-      # MainUI's exit closes its audio through it (libpadsp) and waits.
-      audioserver = {
-        type = "longrun";
-        run = "${script "audioserver"}";
-        dependencies = [ "settings" "lcdvolt" "load-modules" ];
-      };
       charging = {
         type = "oneshot";
         up = "${chargingScreen}";
@@ -370,7 +380,9 @@ let
       sshd = { type = "longrun"; boot = false; run = "${script "sshd"}"; dependencies = [ "wifi" "ssh-keys" ]; };
 
       # The UI session: what is left of runtime.sh (runtime-s6.sh), restarted
-      # by s6 when it returns. /bin/sh (the rootfs's ash) runs it, the store's
+      # by s6 when it returns. SDL's audio (MainUI, the SDL games) opens the
+      # card through alsa-lib's plug: its "default" is dmix, which wants an
+      # mmap-able card, and chutney_snd has copy ops only. /bin/sh (the rootfs's ash) runs it, the store's
       # busybox supplies the applets Onion's scripts call. Going down, s6
       # signals runtime.sh alone: finish stops what it started, by its
       # process group (run's pid, recorded since s6 does not pass it), before
@@ -380,6 +392,7 @@ let
         run = ''
           ${el}/cd /
           ${el}/export PATH ${path}:/bin
+          ${el}/export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE plughw:0,0
           /bin/sh -c "echo $$ > /run/onion.pgid && exec /bin/sh ${onion}/share/chutney/runtime.sh"'';
         finish = "${script "onion-finish"}";
         timeout-finish = 15000;
@@ -387,7 +400,7 @@ let
           "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "load-modules"
           "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
           "device-info" "screen-resolution" "launcher-sync" "clear-logs" "swap" "settings" "backlight"
-          "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "audioserver" "charging"
+          "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "charging"
         ];
       };
     };

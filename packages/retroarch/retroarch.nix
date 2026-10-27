@@ -3,13 +3,11 @@
 , retroarch-bare
 , pkg-config
 , sdl3
-, padsp             # Miyoo's OSS shim (packages/padsp)
 , miyoo354 ? true   # Plus; false builds the Mini, which has no Wi-Fi
 }:
 
 # v1.22.2 for its rcheevos 12.1, which reworked achievement evaluation
 # (nixpkgs' 1.21 bundles 11.6).
-# is OSS through libpadsp.
 (retroarch-bare.override {
   withGamemode = false;
   withVulkan = false;
@@ -34,6 +32,7 @@
     ./patches/0007-input-sdl_chutney-input-and-joypad.patch
     ./patches/0008-gfx-sdl_chutney-video-driver.patch
     ./patches/0009-command-PAUSE-writes-the-runtime-log.patch
+    ./patches/0014-tinyalsa-keep-the-kernel-s-appl_ptr-on-a-write-stream.patch
   ];
 
   nativeBuildInputs = [ pkg-config ];
@@ -51,7 +50,7 @@
     "--disable-vulkan_display" "--disable-glsl" "--disable-slang" "--disable-glslang"
     "--disable-spirv_cross" "--disable-shaderpipeline" "--disable-cg" "--disable-vg"
     "--disable-sdl" "--disable-sdl2"
-    "--disable-alsa" "--disable-tinyalsa" "--disable-pulse" "--disable-pipewire" "--disable-jack"
+    "--disable-alsa" "--enable-tinyalsa" "--disable-pulse" "--disable-pipewire" "--disable-jack"
     "--disable-rsound" "--disable-roar" "--disable-audioio"
     "--disable-qt" "--disable-ffmpeg" "--disable-freetype" "--disable-udev" "--disable-libusb"
     "--disable-systemd" "--disable-v4l2" "--disable-videoprocessor" "--disable-cdrom"
@@ -72,11 +71,6 @@
   stripAllList = [ "bin" ];   # the symbol table too; the debug output has it
   # the debug output would add --sbindir and the rest, which configure refuses
   setOutputFlags = false;
-
-  # audio_driver "oss": libpadsp, first in DT_NEEDED, hands /dev/dsp to audioserver
-  postFixup = (o.postFixup or "") + ''
-    patchelf --add-needed ${padsp}/lib/libpadsp.so $out/bin/retroarch
-  '';
 
   meta = o.meta // {
     description = "RetroArch for the Miyoo Mini${lib.optionalString miyoo354 " Plus"}";

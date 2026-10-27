@@ -141,15 +141,11 @@ launch_main_ui() {
     # Ensure we've mounted the correct MainUI binary
     mount_main_ui
 
-    start_audioserver
-
     mute_theme_bgm
 
     # MainUI launch
     cd $miyoodir/app
     PATH="$PATH" \
-        \
-        \
         $mainui_bin 2>&1 > /dev/null
 
     # Merge the last game launched into the recent list
@@ -236,7 +232,6 @@ launch_game() {
     full_resolution_path=""
     launch_script=""
 
-    start_audioserver
     save_settings
 
     if check_is_game "$cmd"; then
@@ -564,7 +559,6 @@ check_switcher() {
 launch_switcher() {
     log "\n:: Launch switcher"
     cd $sysdir
-    start_audioserver
     while [ -f $sysdir/.runGameSwitcher ]; do sleep 0.2; done
     set_prev_state "switcher"
     sync
@@ -644,10 +638,6 @@ set_startup_tab() {
 
     cd $sysdir
     setState "$startup_tab"
-}
-
-start_audioserver() {
-    s6-svc -u -wu /run/service/audioserver
 }
 
 check_networking() {

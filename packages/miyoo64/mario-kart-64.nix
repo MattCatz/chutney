@@ -2,7 +2,6 @@
 , src
 , torch
 , SDL
-, padsp        # Miyoo's OSS shim (packages/padsp)
 , debugInfo ? false   # -g and unstripped, for perf record --call-graph dwarf
 }:
 
@@ -21,8 +20,7 @@ let
   makeFlags = [
     "-f" "Makefile.handheld" "PLAT=miyoo"
     "MIYOO_CROSS=${stdenv.cc.targetPrefix}"
-    # libpadsp first in DT_NEEDED: its open() of /dev/dsp must win over libc's
-    "SDL_LIBS=-L${padsp}/lib -lpadsp -lSDL"
+    "SDL_LIBS=-lSDL"
     "COLOR=0"
   ] ++ lib.optional debugInfo "EXTRA_CFLAGS=-g";
 in
@@ -36,7 +34,7 @@ stdenv.mkDerivation {
 
   depsBuildBuild = [ buildPackages.stdenv.cc ];
   nativeBuildInputs = [ pkg-config python torch ];
-  buildInputs = [ SDL padsp ];
+  buildInputs = [ SDL ];
 
   # the decomp's layout tricks (-no-pie, -Ttext-segment, toplevel order) and
   # bit-exact asset objects want the compiler's flags as the Makefile gives them

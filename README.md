@@ -39,12 +39,11 @@ flowchart LR
   subgraph cross[crossPkgs: armv7l glibc]
     mi["packages/libmi"]
     sdl["packages/sdl<br/>overlay: sdl3 + chutney KMS driver"]
-    padsp["packages/padsp<br/>libpadsp OSS shim"]
     onion["onion<br/>applets, runtime.sh, scripts, res"]
     libgamename["onion/libgamename"]
     retroarch["packages/retroarch"]
     cores["packages/retroarch<br/>libretro cores"]
-    blobs["onion/miyoo-blobs<br/>MainUI, audioserver, wpa, ..."]
+    blobs["onion/miyoo-blobs<br/>MainUI, wpa, ..."]
     tools["storeTools<br/>dropbear, jq, sqlite3, iw, 7z"]
     rootfs["device/rootfs<br/>s6 squashfs"]
     services["onion/services<br/>store s6-rc db"]
@@ -63,16 +62,11 @@ flowchart LR
   all(["all"])
 
   mi --> sdl
-  mi --> padsp
-  onionSrc --> padsp
   onionSrc --> onion
   onionSrc --> blobs
   onionSrc --> libgamename
   sdl --> onion
   sdl --> retroarch
-  padsp --> onion
-  padsp --> retroarch
-  padsp --> blobs
   libgamename --> blobs
   retroarch --> cores
   rootfs --> services
@@ -196,7 +190,6 @@ default.nix            entry point: nixpkgs pin, cross set, profile, seed tarbal
 packages/              cross packages the rest builds on
   sdl/                 overlay: trimmed sdl3 + KMS/MI GFX driver (sdl3-chutney/), libmi
   libmi/               Miyoo's MI libraries and audio plugins, 0628 firmware
-  padsp/               Miyoo's OSS shim
   retroarch/           Onion's RetroArch-patch (Plus and Mini) and the libretro cores
   perf/                static perf, not in the profile
   charging/            the charging screen: the chutney pot cooking, the SVG as a Lottie played by LVGL
@@ -208,13 +201,14 @@ onion/                 Onion in the store
   applets/             the applets' path rewrite (c-paths.sed) and patch
   runtime/             runtime.sh, scripts, launchers, the shell path rewrite (shell-paths.sed)
   libgamename.nix      Onion's libgamename, apart so miyoo-blobs can link it
-  miyoo-blobs/         MainUI, audioserver, wpa, axp_test
+  miyoo-blobs/         MainUI, wpa, axp_test
   services/            the store's s6-rc database: stock boot + Onion supervised
   *.sh                 store-program wrappers
 device/                what boots the unit
   toolchain/           Arm GCC 8.2-2018.08, Miyoo's compiler
   kernel/              vendor 4.9.84, patches, DTS, config fragment
   chutney-drm/         KMS driver for the panel: the display device, /dev/fb0, the boot logo
+  chutney-snd/         ALSA driver for the line out, on mhal's audio calls
   logo/                U-Boot's LOGO partition (panel table, boot and upgrade screens), the kernel's logo
   fwimg/               U-Boot SD upgrade image (miyoo354_fw.img, with the rootfs, miservice and LOGO)
   rootfs/              s6 rootfs squashfs, its s6-rc database, mdev rules, the KMS modules

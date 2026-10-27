@@ -33,15 +33,15 @@ CONFIG_CPU_IDLE=y
 CONFIG_CPU_IDLE_GOV_MENU=y
 # request_firmware exported.
 CONFIG_FW_LOADER=y
-# ALSA core and OSS emulation: mi_alsa imports snd_*.
+# ALSA core for chutney_snd (sound/chutney); SND_CHUTNEY_PCM_CORE below keeps
+# the PCM core built in. No OSS emulation: every player is on the ALSA
+# device (tinyalsa, alsa-lib).
 CONFIG_SOUND=y
 CONFIG_SND=y
-CONFIG_SND_TIMER=y
-CONFIG_SND_PCM=y
 CONFIG_SND_PROC_FS=y
-CONFIG_SND_OSSEMUL=y
-CONFIG_SND_MIXER_OSS=y
-CONFIG_SND_PCM_OSS=y
+# CONFIG_SND_OSSEMUL is not set
+# CONFIG_SND_MIXER_OSS is not set
+# CONFIG_SND_PCM_OSS is not set
 # CONFIG_SND_SEQUENCER is not set
 # USB audio/MIDI, and the rawmidi/hwdep layers only they use: nothing imports them.
 # CONFIG_SND_USB is not set
@@ -125,6 +125,9 @@ CONFIG_VFAT_FS=y
 CONFIG_DRM=m
 # CONFIG_DRM_FBDEV_EMULATION is not set
 CONFIG_DRM_CHUTNEY=m
+# the line out (device/chutney-snd), built the same way
+CONFIG_SND_CHUTNEY=m
+CONFIG_SND_CHUTNEY_PCM_CORE=y
 CONFIG_CMA_SIZE_MBYTES=16
 # The vendor defconfig's CMA_DEBUG logs every allocation, which fills the
 # kernel log within seconds of boot.

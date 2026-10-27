@@ -68,6 +68,11 @@ stdenv.mkDerivation {
     done
     # Kconfig only: the driver is built after the tree, as an external module
     echo 'source "drivers/gpu/drm/chutney/Kconfig"' >> drivers/gpu/drm/Kconfig
+    mkdir -p sound/chutney
+    for f in chutney_snd.c Kconfig Makefile; do
+      cp ${../chutney-snd}/$f sound/chutney/$f
+    done
+    echo 'source "sound/chutney/Kconfig"' >> sound/Kconfig
     patchShebangs scripts ms_pack_modules.sh   # the `modules` target runs the latter
   '';
 
@@ -104,6 +109,7 @@ stdenv.mkDerivation {
     # tree's own, they would turn it external and drop vmlinux's exports from
     # Module.symvers).
     mk -j$NIX_BUILD_CORES M=drivers/gpu/drm/chutney KBUILD_EXTRA_SYMBOLS=${../chutney-drm/blobs.symvers} modules
+    mk -j$NIX_BUILD_CORES M=sound/chutney KBUILD_EXTRA_SYMBOLS=${../chutney-snd/blobs.symvers} modules
     # uImage.xz is flashed into the KERNEL partition (mtd1), 2 MiB (0x200000)
     # including the 64-byte uImage header. Every built-in option counts
     # against that, so drivers the unit can load later are better as modules.
@@ -133,6 +139,9 @@ stdenv.mkDerivation {
       arm-linux-gnueabihf-strip --strip-unneeded $out/modules/4.9.84/$(basename $m).ko
     done
     install -D -m 644 drivers/gpu/drm/chutney/chutney_drm.h $out/include/chutney_drm.h
+    # the line out (device/chutney-snd)
+    install -m 644 sound/chutney/chutney_snd.ko $out/modules/4.9.84/chutney_snd.ko
+    arm-linux-gnueabihf-strip --strip-unneeded $out/modules/4.9.84/chutney_snd.ko
     runHook postInstall
   '';
 

@@ -1,4 +1,4 @@
-{ callPackage, buildPackages, fetchFromGitHub, padsp }:
+{ callPackage, buildPackages, fetchFromGitHub }:
 
 # Each port needs its ROM at build time (a requireFile input); keep those
 # out of cachix.
@@ -14,6 +14,6 @@ let
 in
 {
   inherit torch;
-  mario-kart-64 = callPackage ./mario-kart-64.nix { inherit src torch padsp; };
-  mario-kart-64-dbg = callPackage ./mario-kart-64.nix { inherit src torch padsp; debugInfo = true; };
+  mario-kart-64 = callPackage ./mario-kart-64.nix { inherit src torch; };
+  mario-kart-64-dbg = callPackage ./mario-kart-64.nix { inherit src torch; debugInfo = true; };
 }
