@@ -13,10 +13,19 @@
 C=/mnt/store
 F=/run/seed-fat
 N=$F/nix-seed
+L=$F/.tmp_update/logs/chutney/store-seed.log
+
+log() { read -r up _ < /proc/uptime; echo "$up $*" >> $L; sync; }
+
+finish() {
+  rc=$?
+  [ -w $L ] && log "exit $rc"
+  umount $F
+}
 
 mkdir -p $F
 mount -t vfat -o ro /dev/mmcblk0p1 $F || exit 0
-trap 'umount $F' EXIT
+trap finish EXIT
 for f in outputs.tar.gz outputs.sha256 store-paths profile; do
   [ -f $N/$f ] || exit 0
 done
@@ -25,25 +34,34 @@ have=
 [ -f $C/.seeded ] && read -r have < $C/.seeded
 [ "$want" = "$have" ] && exit 0
 
+mount -o remount,rw $F && mkdir -p ${L%/*}
+log "=== seed $want over ${have:-nothing}"
 rm -rf $C/store $C/profile $C/.seeded $C/tmp
-mkdir -p $C/tmp $C/store || exit 1
+log "old store deleted"
+mkdir -p $C/tmp $C/store || { log "mkdir failed"; exit 1; }
+n=0
 while read -r p; do
   echo "nix/store/${p##*/}"
+  n=$((n + 1))
 done < $N/store-paths > $C/tmp/members
+log "unpacking $n paths"
 if [ -s $C/tmp/members ]; then
-  (cd $C/tmp && tar -xzf $N/outputs.tar.gz -T members) || exit 1
+  (cd $C/tmp && tar -xzf $N/outputs.tar.gz -T members) 2>> $L || { log "tar failed"; exit 1; }
   sync
+  log "unpacked"
   for p in $C/tmp/nix/store/*; do
     [ -e "$p" ] || continue
-    mv "$p" $C/store/${p##*/} || exit 1
+    mv "$p" $C/store/${p##*/} 2>> $L || { log "mv ${p##*/} failed"; exit 1; }
   done
 fi
 
 read -r prof < $N/profile
-[ -d $C/store/${prof##*/} ] || exit 1
-[ "$(readlink $C/profile)" = "$prof" ] || ln -sfn "$prof" $C/profile || exit 1
+[ -d $C/store/${prof##*/} ] || { log "profile ${prof##*/} not in the seed"; exit 1; }
+[ "$(readlink $C/profile)" = "$prof" ] || ln -sfn "$prof" $C/profile 2>> $L || { log "profile link failed"; exit 1; }
+log "profile $prof"
 
 rm -rf $C/tmp
 sync
 printf %s "$want" > $C/.seeded
 sync
+log "seeded"
