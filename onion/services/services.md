@@ -18,7 +18,7 @@ and down with `s6-rc -u|-d change`.
 | `mount-appconfigs` | oneshot | | `/appconfigs` (NOR, jffs2) |
 | `load-nls` | oneshot | `mount-config` | `nls_utf8.ko`, which the FAT's `iocharset=utf8` wants |
 | `mount-sdcard` | oneshot | `load-nls` | the FAT on `/mnt/SDCARD`, before the modules so `boot-log` watches them go in |
-| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display`, `mount-sdcard` | `demo.sh`'s insmods from `/config/modules`, `/dev/mi_*`, past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`), then `chutney_snd`; each one logged to `.tmp_update/logs/chutney/load-modules.log` as it goes in |
+| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display`, `mount-sdcard` | `demo.sh`'s insmods from `/config/modules`, `/dev/mi_*`, past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`) and without the unused video blocks (`mi_divp`, `mi_vdec`, `mi_ipu`, `mi_venc`), then `chutney_snd`; each one logged to `.tmp_update/logs/chutney/load-modules.log` as it goes in |
 | `stock-tweaks` | oneshot | | printk level, GPIO 12 released |
 | `axp-poweron` | oneshot | `load-modules` | `axp_test poweron` |
 | `wifi-module` | oneshot | `mount-sdcard` | `8188fu.ko` from the card |
@@ -94,4 +94,5 @@ a no-op.
 | `hotspot` | `hostapd`, `dnsmasq` built in the store | Tweaks' hotspot: down `wpa_supplicant`/`udhcpc`, `wlan1` up with `dnsmasq.conf`'s address |
 | MainUI's AP mode | | stock access point: signals `wpa_supplicant`/`udhcpc` by PID (`kill(2)`), which no string patch redirects |
 | WPS | `imgpop` built in the store | `wpsclient.sh` starts and kills `udhcpc` itself |
+| Screen recording | `mi_venc` on `/config` and loaded (`mi_divp`, `mi_vdec` and `vdec_fw/` for playback) | the hardware H.264/H.265/JPEG encoder; the video blocks are not on `/config` (stock's are in `../onion-peel/stock/`), and each needs its `/dev/mi_*` node at the minor it registers |
 | Netplay | `hotspot` | the netplay scripts kill and start `wpa_supplicant`/`udhcpc` and run `hostapd` themselves |

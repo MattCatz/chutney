@@ -105,6 +105,13 @@ let
   # mi_disp, mi_panel, fbdev.ko and /dev/l. Sound is chutney_snd, on mhal
   # too, in place of mi_ao, mi_ai and mi_alsa: ALSA card 0, which RetroArch
   # (tinyalsa) and MainUI's SDL (alsa-lib) open directly.
+  # mi_gfx must not load: its first open takes the 2D engine back from chutney_drm.
+  # A profile switch reruns oneshots without a down, so each must tolerate
+  # what is already loaded or mounted.
+  # nothing opens them, and loaded they hold ~1.4 MB (mi_vdec's channel table
+  # alone is 960 KB); mi_ipu's accelerator is not on this chip. Screen
+  # recording will want mi_venc back, and playback mi_vdec, its vdec_fw/
+  # and mi_divp, which it imports.
   # The card is mounted first (load-nls: its vfat wants nls_utf8), so
   # boot-log is already running and each module is logged to the card as
   # it goes in: a hang in an insmod leaves that module's name as the last
@@ -131,7 +138,7 @@ let
     load mi_common || rc=1
     major=$(awk '$2 == "mi" { print $1 }' /proc/devices)
     minor=0
-    for m in mi_sys mi_gfx mi_divp mi_vdec mi_ipu mi_venc; do
+    for m in mi_sys mi_gfx; do
       if [ $m = mi_sys ]; then
         load $m cmdQBufSize=128 logBufSize=0 || { rc=1; continue; }
       else
