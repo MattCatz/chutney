@@ -77,8 +77,9 @@ struct gpio_chip;
 int camdriver_gpio_direction_output(struct gpio_chip *chip, unsigned offset, int value);
 void CamOsMiuPipeFlush(void);
 
-#define GAIN_MIN	-60		/* dB, MI_AO_SetVolume's range */
+#define GAIN_MIN	-60		/* dB, MI_AO_SetVolume's range; the control's floor is mute */
 #define GAIN_MAX	30
+#define GAIN_MUTE	-64		/* below mhal's -63 clamp: the DPGA's mute code, 0x7f */
 
 struct chutney_snd {
 	struct device *dev;
@@ -460,8 +461,10 @@ static const struct snd_pcm_ops chutney_snd_ops = {
 
 static int set_gain(struct chutney_snd *c, int db)
 {
-	if (MHAL_AUDIO_SetGainOut(AO_DEV, db, 0, 0) != 0 ||
-	    MHAL_AUDIO_SetGainOut(AO_DEV, db, 1, 0) != 0)
+	int hw = db <= GAIN_MIN ? GAIN_MUTE : db;
+
+	if (MHAL_AUDIO_SetGainOut(AO_DEV, hw, 0, 0) != 0 ||
+	    MHAL_AUDIO_SetGainOut(AO_DEV, hw, 1, 0) != 0)
 		return -EIO;
 	c->gain_db = db;
 	return 0;
@@ -496,7 +499,7 @@ static int gain_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 	return set_gain(c, db) ?: 1;
 }
 
-static const DECLARE_TLV_DB_SCALE(gain_tlv, GAIN_MIN * 100, 100, 0);
+static const DECLARE_TLV_DB_SCALE(gain_tlv, GAIN_MIN * 100, 100, 1);
 
 static const struct snd_kcontrol_new gain_control = {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
