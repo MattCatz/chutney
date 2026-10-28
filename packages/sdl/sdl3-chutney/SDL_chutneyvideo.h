@@ -12,17 +12,13 @@
   next page (write-combined memory: an app that reads its own pixels back
   pays for it): an update of the whole window flips it and the app moves to
   the page after, which holds the frame from two presents before; an update
-  of part of it is copied by the MI GFX 2D engine into the page last shown
-  instead, so the page the app keeps drawing into stays whole. A window of
-  another size is MMA memory the engine scales and rotates into the next
-  page (SDL_CHUTNEY_ROTATION turns it). The process is the DRM master from its
   first present until video quits, which holds /dev/fb0 clients off the
   screen; an app that presents through its own DRM client (RetroArch) never
   presents here and can take master itself. Input is
   SDL's own evdev code; the driver only tells it which /dev/input devices
   exist since libudev is not built in.
 
-  MI GFX handling follows Steward Fu's SDL2 "mini" driver
+  The engine handling began as Steward Fu's SDL2 "mini" driver's MI GFX
   (https://github.com/steward-fu/sdl2, LGPL-2.1); the SDL3 driver shape
   follows SDL's offscreen driver (zlib).
 */
@@ -33,19 +29,25 @@
 #include "../SDL_sysvideo.h"
 
 #include <drm/drm_mode.h>
-#include "mi_sys.h"
-#include "mi_gfx.h"
+#include <chutney_drm.h>
 
 #define CHUTNEY_DRIVER_NAME "chutney"
 
+/* A cached chutney_drm buffer, for the CPU and the engine; handle 0: none. */
+typedef struct
+{
+    Uint32 handle;
+    void *map;
+    size_t size;
+} CHUTNEY_Buffer;
+
 struct SDL_WindowData
 {
-    SDL_Surface *surface;   /* a window of another size than the mode: its framebuffer over MMA */
-    MI_PHY phy;
-    MI_U32 size;
+    SDL_Surface *surface;   /* a window of another size than the mode: its framebuffer over buf */
+    CHUTNEY_Buffer buf;
     bool direct;            /* the window framebuffer is the back page itself */
     bool fenced;            /* the engine has work on the back page: fence ends it */
-    MI_U16 fence;
+    Uint16 fence;
 };
 
 typedef struct
@@ -53,7 +55,6 @@ typedef struct
     Uint32 handle;
     Uint32 fb_id;
     Uint32 pitch;
-    MI_PHY miu;             /* its address for the engine */
     void *map;              /* its mapping, write-combined */
     size_t map_size;
 } SDL_ChutneyPage;
@@ -76,22 +77,29 @@ struct SDL_VideoData
     Uint32 shown;           /* presents on screen, the page before each one free */
     unsigned queued_page;
     bool queued_fenced;
-    MI_U16 queued_fence;
+    Uint16 queued_fence;
     bool flip_quit;
     bool modeset;           /* the CRTC shows one of the pages */
     bool flip_pending;      /* a flip queued whose event is not yet read */
-    MI_GFX_Rotate_e rotate;
-    bool mi_ok;
+    Uint32 rotate;          /* quarter turns clockwise */
     bool ge_nearest;        /* the GE filter asked of chutney_drm (DRM_IOCTL_CHUTNEY_GE_FILTER) */
 };
 
-/* The engine's address of a window framebuffer the driver handed out
-   (SDL_chutneyrender.c); cached: a cached mapping, flush around engine work. */
-extern bool CHUTNEY_GetFramebufferAddress(SDL_Window *window, const void *pixels, MI_PHY *phy, bool *cached);
+/* The buffer behind a window framebuffer the driver handed out
+   (SDL_chutneyrender.c); cached: a cached mapping, synced around engine work. */
+extern bool CHUTNEY_GetFramebuffer(SDL_Window *window, const void *pixels, Uint32 *handle, bool *cached);
 
 /* The engine fence the window's next present waits for before its page goes
    up (SDL_chutneyrender.c): the last operation on that page. */
-extern void CHUTNEY_SetPresentFence(SDL_Window *window, MI_U16 fence);
+extern void CHUTNEY_SetPresentFence(SDL_Window *window, Uint16 fence);
+
+/* chutney_drm's buffers and engine, on the video driver's card. */
+extern bool CHUTNEY_AllocBuffer(size_t size, CHUTNEY_Buffer *buf);
+extern void CHUTNEY_FreeBuffer(CHUTNEY_Buffer *buf);
+extern void CHUTNEY_SyncBuffer(Uint32 handle, Uint32 flags);   /* CHUTNEY_SYNC_* */
+extern bool CHUTNEY_Blit(struct drm_chutney_ge_blit *blit);    /* the fence in blit->fence */
+extern bool CHUTNEY_Fill(struct drm_chutney_ge_fill *fill);
+extern void CHUTNEY_Wait(Uint16 fence, bool all);
 
 /* The engine's filter for this process's scaled blits, nearest or bilinear;
    in force while the process is the DRM master. */

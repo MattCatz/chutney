@@ -22,18 +22,19 @@
 /*
   The "chutney" renderer: SDL 3.2's software renderer
   (src/render/software/SDL_render_sw.c), altered. Textures of 128x128 and up
-  live in MMA, and the commands the MI GFX 2D engine can do go to it: copies
+  live in cached chutney_drm buffers, and the commands its 2D engine can do
   go to it.
 
   Footguns:
   - Textures are cached mappings and the DRM pages write-combined. An
     invalidate drops lines the CPU dirtied since the last clean: every CPU
     write goes through CHUTNEY_CPU* first.
-    buffers it wrote flushed; before the CPU touches a buffer, CHUTNEY_CPU*
-    engine wrote.
+    buffers it wrote cleaned; before the CPU touches a buffer, CHUTNEY_CPU*
+    engine wrote. An invalidate drops lines the CPU dirtied since the last
+    clean: every CPU write goes through CHUTNEY_CPU* first.
   - A texture the app updates every frame waits for the engine to finish
     the previous frame's copy of it: such an app alternates two textures.
-  - MMA textures are never RLE-encoded: the engine reads the pixels raw.
+  - Engine textures are never RLE-encoded: the engine reads the pixels raw.
 */
 #include "SDL_internal.h"
 
@@ -52,6 +53,10 @@
 #include "../SDL_pixels_c.h"
 #include "SDL_chutneyvideo.h"
 
+#include <errno.h>
+#include <string.h>
+#include <drm/drm_fourcc.h>
+
 #define CHUTNEY_RENDERER_NAME "chutney"
 #define CHUTNEY_ENGINE_MIN_AREA (128 * 128)   /* smaller is cheaper on the CPU than an engine round trip */
 
@@ -66,12 +71,11 @@ typedef struct
 typedef struct
 {
     SDL_Surface *surface;
-    MI_PHY phy;          /* 0: heap memory, CPU only */
-    MI_U32 size;
-    bool dirty;          /* CPU writes not yet flushed for the engine */
+    CHUTNEY_Buffer buf;  /* handle 0: heap memory, CPU only */
+    bool dirty;          /* CPU writes not yet cleaned for the engine */
     bool engine_wrote;   /* the engine drew into it since the CPU last invalidated it */
     Uint64 op;           /* the last engine operation on it, and its fence */
-    MI_U16 fence;
+    Uint16 fence;
 } CHUTNEY_TextureData;
 
 typedef struct
@@ -79,11 +83,11 @@ typedef struct
     SDL_Surface *surface;
     SDL_Surface *window;
     CHUTNEY_TextureData *target;   /* the render target texture, NULL for the window */
-    MI_U16 fence;                  /* the last operation's */
+    Uint16 fence;                  /* the last operation's */
     Uint64 ops;                    /* operations handed to the engine */
     Uint64 done;                   /* operations known finished */
     Uint64 window_op;              /* the last on the window's page, and its fence */
-    MI_U16 window_fence;
+    Uint16 window_fence;
     bool window_engine_wrote;
 } SW_RenderData;
 
@@ -106,14 +110,14 @@ static SDL_Surface *TexSurface(SDL_Texture *texture)
 static void CHUTNEY_Sync(SW_RenderData *data)
 {
     if (data->done != data->ops) {
-        MI_GFX_WaitAllDone(TRUE, data->fence);
+        CHUTNEY_Wait(data->fence, true);
         data->done = data->ops;
     }
 }
 
 /* Operation op finished, and with it every one before (the engine works in
    order). Fences are 16 bits: one from long ago may have come round again. */
-static void CHUTNEY_WaitOp(SW_RenderData *data, Uint64 op, MI_U16 fence)
+static void CHUTNEY_WaitOp(SW_RenderData *data, Uint64 op, Uint16 fence)
 {
     if (op <= data->done) {
         return;
@@ -122,19 +126,19 @@ static void CHUTNEY_WaitOp(SW_RenderData *data, Uint64 op, MI_U16 fence)
         CHUTNEY_Sync(data);
         return;
     }
-    MI_GFX_WaitAllDone(FALSE, fence);
+    CHUTNEY_Wait(fence, false);
     data->done = op;
 }
 
 /* Before the CPU reads or writes a texture. */
 static void CHUTNEY_CPUTexture(SW_RenderData *data, CHUTNEY_TextureData *tex)
 {
-    if (!tex->phy) {
+    if (!tex->buf.handle) {
         return;
     }
     CHUTNEY_WaitOp(data, tex->op, tex->fence);
     if (tex->engine_wrote) {
-        MI_SYS_FlushInvCache(tex->surface->pixels, tex->size);
+        CHUTNEY_SyncBuffer(tex->buf.handle, CHUTNEY_SYNC_INVALIDATE);
         tex->engine_wrote = false;
     }
 }
@@ -148,74 +152,75 @@ static void CHUTNEY_DrainCPU(void)
 #endif
 }
 
-static bool CHUTNEY_MIFormat(SDL_PixelFormat format, MI_GFX_ColorFmt_e *out)
+/* The DRM format the engine takes an SDL one as; 0 for none. */
+static Uint32 CHUTNEY_EngineFormat(SDL_PixelFormat format)
 {
     switch (format) {
     case SDL_PIXELFORMAT_XRGB8888:
+        return DRM_FORMAT_XRGB8888;
     case SDL_PIXELFORMAT_ARGB8888:
-        *out = E_MI_GFX_FMT_ARGB8888;
-        return true;
+        return DRM_FORMAT_ARGB8888;
     case SDL_PIXELFORMAT_XBGR8888:
+        return DRM_FORMAT_XBGR8888;
     case SDL_PIXELFORMAT_ABGR8888:
-        *out = E_MI_GFX_FMT_ABGR8888;
-        return true;
+        return DRM_FORMAT_ABGR8888;
     case SDL_PIXELFORMAT_RGB565:
-        *out = E_MI_GFX_FMT_RGB565;
-        return true;
+        return DRM_FORMAT_RGB565;
     case SDL_PIXELFORMAT_XRGB1555:
+        return DRM_FORMAT_XRGB1555;
     case SDL_PIXELFORMAT_ARGB1555:
-        *out = E_MI_GFX_FMT_ARGB1555;
-        return true;
+        return DRM_FORMAT_ARGB1555;
     case SDL_PIXELFORMAT_XRGB4444:
+        return DRM_FORMAT_XRGB4444;
     case SDL_PIXELFORMAT_ARGB4444:
-        *out = E_MI_GFX_FMT_ARGB4444;
-        return true;
+        return DRM_FORMAT_ARGB4444;
     default:
-        return false;
+        return 0;
     }
 }
 
 /* The target as the engine sees it; false when it cannot reach it. */
-static bool CHUTNEY_TargetSurface(SDL_Renderer *renderer, SDL_Surface *surface, MI_GFX_Surface_t *mi, bool *cached)
+static bool CHUTNEY_TargetSurface(SDL_Renderer *renderer, SDL_Surface *surface, struct drm_chutney_ge_surface *ge, bool *cached)
 {
     SW_RenderData *data = (SW_RenderData *)renderer->internal;
-    MI_PHY phy;
+    Uint32 handle;
 
     if (data->target) {
-        if (!data->target->phy) {
+        if (!data->target->buf.handle) {
             return false;
         }
-        phy = data->target->phy;
+        handle = data->target->buf.handle;
         *cached = true;
-    } else if (!renderer->window || !CHUTNEY_GetFramebufferAddress(renderer->window, surface->pixels, &phy, cached)) {
+    } else if (!renderer->window || !CHUTNEY_GetFramebuffer(renderer->window, surface->pixels, &handle, cached)) {
         return false;
     }
-    SDL_zerop(mi);
-    if (!CHUTNEY_MIFormat(surface->format, &mi->eColorFmt)) {
+    SDL_zerop(ge);
+    ge->format = CHUTNEY_EngineFormat(surface->format);
+    if (!ge->format) {
         return false;
     }
-    mi->phyAddr = phy;
-    mi->u32Width = surface->w;
-    mi->u32Height = surface->h;
-    mi->u32Stride = surface->pitch;
+    ge->handle = handle;
+    ge->width = surface->w;
+    ge->height = surface->h;
+    ge->pitch = surface->pitch;
     return true;
 }
 
 /* Before the engine reads or writes: the CPU's writes in memory, no cache
    line of a cached buffer left to land on top of the engine's output. */
-static void CHUTNEY_PrepareEngine(SW_RenderData *data, SDL_Surface *target, bool target_cached, CHUTNEY_TextureData *src)
+static void CHUTNEY_PrepareEngine(SW_RenderData *data, const struct drm_chutney_ge_surface *target, bool target_cached, CHUTNEY_TextureData *src)
 {
     if (src && src->dirty) {
-        MI_SYS_FlushInvCache(src->surface->pixels, src->size);
+        CHUTNEY_SyncBuffer(src->buf.handle, CHUTNEY_SYNC_CLEAN);
         src->dirty = false;
     }
     if (data->target) {
         if (data->target->dirty) {
-            MI_SYS_FlushInvCache(target->pixels, data->target->size);
+            CHUTNEY_SyncBuffer(target->handle, CHUTNEY_SYNC_CLEAN);
             data->target->dirty = false;
         }
     } else if (target_cached) {
-        MI_SYS_FlushInvCache(target->pixels, (MI_U32)target->pitch * (MI_U32)target->h);
+        CHUTNEY_SyncBuffer(target->handle, CHUTNEY_SYNC_CLEAN);
     }
     CHUTNEY_DrainCPU();
 }
@@ -243,29 +248,31 @@ static void CHUTNEY_Submitted(SW_RenderData *data, CHUTNEY_TextureData *src)
 static bool CHUTNEY_EngineFill(SDL_Renderer *renderer, SDL_Surface *surface, const SDL_Rect *rect, SDL_Color c)
 {
     SW_RenderData *data = (SW_RenderData *)renderer->internal;
-    MI_GFX_Surface_t dst;
-    MI_GFX_Rect_t r;
+    struct drm_chutney_ge_fill f;
     bool cached;
 
     if (rect->w * rect->h < CHUTNEY_ENGINE_MIN_AREA) {
         return false;
     }
-    /* QuickFill takes an ARGB8888 value: only 32-bit targets of that layout */
+    /* the fill takes an ARGB8888 value: only 32-bit targets of that layout */
     if (SDL_PIXELLAYOUT(surface->format) != SDL_PACKEDLAYOUT_8888 ||
         (SDL_PIXELORDER(surface->format) != SDL_PACKEDORDER_ARGB && SDL_PIXELORDER(surface->format) != SDL_PACKEDORDER_XRGB)) {
         return false;
     }
-    if (!CHUTNEY_TargetSurface(renderer, surface, &dst, &cached)) {
+    SDL_zero(f);
+    if (!CHUTNEY_TargetSurface(renderer, surface, &f.dst, &cached)) {
         return false;
     }
-    CHUTNEY_PrepareEngine(data, surface, cached, NULL);
-    r.s32Xpos = rect->x;
-    r.s32Ypos = rect->y;
-    r.u32Width = rect->w;
-    r.u32Height = rect->h;
-    if (MI_GFX_QuickFill(&dst, &r, ((Uint32)c.a << 24) | ((Uint32)c.r << 16) | ((Uint32)c.g << 8) | c.b, &data->fence) != 0) {
+    CHUTNEY_PrepareEngine(data, &f.dst, cached, NULL);
+    f.rect.x = rect->x;
+    f.rect.y = rect->y;
+    f.rect.w = rect->w;
+    f.rect.h = rect->h;
+    f.color = ((Uint32)c.a << 24) | ((Uint32)c.r << 16) | ((Uint32)c.g << 8) | c.b;
+    if (!CHUTNEY_Fill(&f)) {
         return false;
     }
+    data->fence = (Uint16)f.fence;
     CHUTNEY_Submitted(data, NULL);
     return true;
 }
@@ -278,7 +285,7 @@ static bool CHUTNEY_EngineFill(SDL_Renderer *renderer, SDL_Surface *surface, con
    dstrect itself unless a quarter turn swaps its sides. */
 static bool CHUTNEY_EngineBlit(SDL_Renderer *renderer, SDL_Surface *surface, const SDL_RenderCommand *cmd,
                                const SW_DrawStateCache *drawstate, const SDL_Rect *srcrect, const SDL_Rect *dstrect,
-                               const SDL_Rect *onscreen, MI_GFX_Rotate_e rotate, MI_GFX_Mirror_e mirror)
+                               const SDL_Rect *onscreen, Uint32 rotate, Uint32 mirror)
 {
     static int logged;
     SW_RenderData *data = (SW_RenderData *)renderer->internal;
@@ -288,13 +295,10 @@ static bool CHUTNEY_EngineBlit(SDL_Renderer *renderer, SDL_Surface *surface, con
     const SDL_Rect *clip = &surface->clip_rect;
     const Uint8 alpha = drawstate->color.a;
     bool blending = false;
-    MI_GFX_Surface_t s, d;
-    MI_GFX_Rect_t sr, dr;
-    MI_GFX_Opt_t opt;
+    struct drm_chutney_ge_blit b;
     bool cached;
-    MI_S32 rc;
 
-    if (!tex->phy || dstrect->w <= 0 || dstrect->h <= 0 || dstrect->w * dstrect->h < CHUTNEY_ENGINE_MIN_AREA) {
+    if (!tex->buf.handle || dstrect->w <= 0 || dstrect->h <= 0 || dstrect->w * dstrect->h < CHUTNEY_ENGINE_MIN_AREA) {
         return false;
     }
     if ((drawstate->color.r & drawstate->color.g & drawstate->color.b) != 0xFF) {
@@ -320,31 +324,32 @@ static bool CHUTNEY_EngineBlit(SDL_Renderer *renderer, SDL_Surface *surface, con
         srcrect->x + srcrect->w > src->w || srcrect->y + srcrect->h > src->h) {
         return false;
     }
-    if (!CHUTNEY_TargetSurface(renderer, surface, &d, &cached)) {
+    SDL_zero(b);
+    if (!CHUTNEY_TargetSurface(renderer, surface, &b.dst, &cached)) {
         return false;
     }
-    SDL_zero(s);
-    if (!CHUTNEY_MIFormat(src->format, &s.eColorFmt)) {
+    b.src.format = CHUTNEY_EngineFormat(src->format);
+    if (!b.src.format) {
         return false;
     }
-    s.phyAddr = tex->phy;
-    s.u32Width = src->w;
-    s.u32Height = src->h;
-    s.u32Stride = src->pitch;
-    sr.s32Xpos = srcrect->x;
-    sr.s32Ypos = srcrect->y;
-    sr.u32Width = srcrect->w;
-    sr.u32Height = srcrect->h;
+    b.src.handle = tex->buf.handle;
+    b.src.width = src->w;
+    b.src.height = src->h;
+    b.src.pitch = src->pitch;
+    b.src_rect.x = srcrect->x;
+    b.src_rect.y = srcrect->y;
+    b.src_rect.w = srcrect->w;
+    b.src_rect.h = srcrect->h;
     /* The engine places a turned copy by its corner on screen but takes its
        size before turning */
-    dr.s32Xpos = onscreen->x;
-    dr.s32Ypos = onscreen->y;
-    dr.u32Width = dstrect->w;
-    dr.u32Height = dstrect->h;
-    SDL_zero(opt);
-    opt.eSrcDfbBldOp = E_MI_GFX_DFB_BLD_ONE;
-    opt.eRotate = rotate;
-    opt.eMirror = mirror;
+    b.dst_rect.x = onscreen->x;
+    b.dst_rect.y = onscreen->y;
+    b.dst_rect.w = dstrect->w;
+    b.dst_rect.h = dstrect->h;
+    b.src_blend = CHUTNEY_GE_BLD_ONE;
+    b.dst_blend = CHUTNEY_GE_BLD_ZERO;
+    b.rotate = rotate;
+    b.mirror = mirror;
     if (blending) {
         /* the engine premultiplies the source and adds the target times
            (1 - alpha), the alpha modulation as the global source color's
@@ -352,32 +357,31 @@ static bool CHUTNEY_EngineBlit(SDL_Renderer *renderer, SDL_Surface *surface, con
         if (alpha == 0) {
             return true;
         }
-        opt.eDstDfbBldOp = E_MI_GFX_DFB_BLD_INVSRCALPHA;
-        opt.eDFBBlendFlag = E_MI_GFX_DFB_BLEND_SRC_PREMULTIPLY;
+        b.dst_blend = CHUTNEY_GE_BLD_INVSRCALPHA;
+        b.blend_flags = CHUTNEY_GE_BLEND_SRC_PREMULTIPLY;
         if (alpha != 0xFF) {
             const SDL_PixelFormatDetails *f = SDL_GetPixelFormatDetails(src->format);
             if (!f) {
                 return false;
             }
-            opt.u32GlobalSrcConstColor = ((Uint32)(alpha >> (8 - f->Abits)) << f->Ashift) & f->Amask;
-            opt.eDFBBlendFlag = (MI_Gfx_DfbBlendFlags_e)(E_MI_GFX_DFB_BLEND_SRC_PREMULTIPLY |
-                                                         E_MI_GFX_DFB_BLEND_COLORALPHA |
-                                                         E_MI_GFX_DFB_BLEND_ALPHACHANNEL);
+            b.const_color = ((Uint32)(alpha >> (8 - f->Abits)) << f->Ashift) & f->Amask;
+            b.blend_flags = CHUTNEY_GE_BLEND_SRC_PREMULTIPLY | CHUTNEY_GE_BLEND_COLORALPHA |
+                            CHUTNEY_GE_BLEND_ALPHACHANNEL;
         }
     }
 
-    CHUTNEY_PrepareEngine(data, surface, cached, tex);
+    CHUTNEY_PrepareEngine(data, &b.dst, cached, tex);
     if (srcrect->w != dstrect->w || srcrect->h != dstrect->h) {
         CHUTNEY_SetGEFilter(cmd->data.draw.texture_scale_mode == SDL_SCALEMODE_NEAREST);
     }
-    rc = MI_GFX_BitBlit(&s, &sr, &d, &dr, &opt, &data->fence);
-    if (rc != 0) {
+    if (!CHUTNEY_Blit(&b)) {
         if (logged++ < 3) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "chutney: BitBlit %dx%d -> %dx%d rotate %d mirror %d failed (0x%x), on the CPU",
-                        srcrect->w, srcrect->h, dstrect->w, dstrect->h, (int)rotate, (int)mirror, (unsigned)rc);
+            SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "chutney: blit %dx%d -> %dx%d rotate %u mirror %u failed (%s), on the CPU",
+                        srcrect->w, srcrect->h, dstrect->w, dstrect->h, (unsigned)rotate, (unsigned)mirror, strerror(errno));
         }
         return false;
     }
+    data->fence = (Uint16)b.fence;
     CHUTNEY_Submitted(data, tex);
     return true;
 }
@@ -385,8 +389,7 @@ static bool CHUTNEY_EngineBlit(SDL_Renderer *renderer, SDL_Surface *surface, con
 static bool CHUTNEY_EngineCopy(SDL_Renderer *renderer, SDL_Surface *surface, const SDL_RenderCommand *cmd,
                                const SW_DrawStateCache *drawstate, const SDL_Rect *srcrect, const SDL_Rect *dstrect)
 {
-    return CHUTNEY_EngineBlit(renderer, surface, cmd, drawstate, srcrect, dstrect, dstrect,
-                              E_MI_GFX_ROTATE_0, E_MI_GFX_MIRROR_NONE);
+    return CHUTNEY_EngineBlit(renderer, surface, cmd, drawstate, srcrect, dstrect, dstrect, 0, 0);
 }
 
 /* SDL_RenderTextureRotated by whole quarter turns (clockwise, about the
@@ -397,7 +400,7 @@ static bool CHUTNEY_EngineCopyEx(SDL_Renderer *renderer, SDL_Surface *surface, c
 {
     double angle = SDL_fmod(copy->angle, 360.0);
     const SDL_Rect *d = &copy->dstrect;
-    MI_GFX_Rotate_e rotate;
+    Uint32 rotate;   /* quarter turns clockwise */
     float cx, cy, minx, miny, maxx, maxy;
     SDL_Rect onscreen;
     int i;
@@ -408,18 +411,12 @@ static bool CHUTNEY_EngineCopyEx(SDL_Renderer *renderer, SDL_Surface *surface, c
     if (angle < 0.0) {
         angle += 360.0;
     }
-    if (angle == 0.0) {
-        rotate = E_MI_GFX_ROTATE_0;
-    } else if (angle == 90.0) {
-        rotate = E_MI_GFX_ROTATE_90;
-    } else if (angle == 180.0) {
-        rotate = E_MI_GFX_ROTATE_180;
-    } else if (angle == 270.0) {
-        rotate = E_MI_GFX_ROTATE_270;
+    if (angle == 0.0 || angle == 90.0 || angle == 180.0 || angle == 270.0) {
+        rotate = (Uint32)angle / 90;
     } else {
         return false;
     }
-    if (rotate != E_MI_GFX_ROTATE_0 && copy->flip != SDL_FLIP_NONE) {
+    if (rotate != 0 && copy->flip != SDL_FLIP_NONE) {
         return false;
     }
 
@@ -433,9 +430,9 @@ static bool CHUTNEY_EngineCopyEx(SDL_Renderer *renderer, SDL_Surface *surface, c
         const float py = (float)(d->y + ((i & 2) ? d->h : 0)) - cy;
         float x, y;
         switch (rotate) {
-        case E_MI_GFX_ROTATE_90:  x = -py; y = px;  break;
-        case E_MI_GFX_ROTATE_180: x = -px; y = -py; break;
-        case E_MI_GFX_ROTATE_270: x = py;  y = -px; break;
+        case 1:  x = -py; y = px;  break;
+        case 2:  x = -px; y = -py; break;
+        case 3:  x = py;  y = -px; break;
         default:                  x = px;  y = py;  break;
         }
         if (i == 0) {
@@ -452,8 +449,9 @@ static bool CHUTNEY_EngineCopyEx(SDL_Renderer *renderer, SDL_Surface *surface, c
     onscreen.w = (int)SDL_roundf(maxx) - onscreen.x;
     onscreen.h = (int)SDL_roundf(maxy) - onscreen.y;
 
+    /* SDL's flips are chutney_drm's mirror bits */
     return CHUTNEY_EngineBlit(renderer, surface, cmd, drawstate, &copy->srcrect, d, &onscreen, rotate,
-                              (MI_GFX_Mirror_e)(copy->flip & (SDL_FLIP_HORIZONTAL | SDL_FLIP_VERTICAL)));
+                              copy->flip & (SDL_FLIP_HORIZONTAL | SDL_FLIP_VERTICAL));
 }
 
 /* ---- the software renderer, on CHUTNEY_TextureData ---- */
@@ -511,30 +509,19 @@ static bool SW_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_P
 {
     CHUTNEY_TextureData *tex = (CHUTNEY_TextureData *)SDL_calloc(1, sizeof(*tex));
     SDL_Surface *surface = NULL;
-    MI_GFX_ColorFmt_e mifmt;
     Uint8 r, g, b, a;
 
     if (!tex) {
         return false;
     }
-    if (texture->w * texture->h >= CHUTNEY_ENGINE_MIN_AREA && CHUTNEY_MIFormat(texture->format, &mifmt)) {
+    /* the kernel hands the buffer over zeroed and clean */
+    if (texture->w * texture->h >= CHUTNEY_ENGINE_MIN_AREA && CHUTNEY_EngineFormat(texture->format)) {
         const int pitch = (texture->w * SDL_BYTESPERPIXEL(texture->format) + 15) & ~15;
-        const MI_U32 size = ((MI_U32)pitch * (MI_U32)texture->h + 4095) & ~4095U;
-        void *vir = NULL;
-        if (MI_SYS_MMA_Alloc(NULL, size, &tex->phy) == 0) {
-            if (MI_SYS_Mmap(tex->phy, size, &vir, TRUE) == 0) {
-                surface = SDL_CreateSurfaceFrom(texture->w, texture->h, texture->format, vir, pitch);
-                if (!surface) {
-                    MI_SYS_Munmap(vir, size);
-                }
-            }
+        const size_t size = ((size_t)pitch * (size_t)texture->h + 4095) & ~(size_t)4095;
+        if (CHUTNEY_AllocBuffer(size, &tex->buf)) {
+            surface = SDL_CreateSurfaceFrom(texture->w, texture->h, texture->format, tex->buf.map, pitch);
             if (!surface) {
-                MI_SYS_MMA_Free(tex->phy);
-                tex->phy = 0;
-            } else {
-                tex->size = size;
-                SDL_memset(vir, 0, size);
-                tex->dirty = true;
+                CHUTNEY_FreeBuffer(&tex->buf);
             }
         }
     }
@@ -558,7 +545,7 @@ static bool SW_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_P
     /* Only RLE encode textures without an alpha channel since the RLE coder
      * discards the color values of pixels with an alpha value of zero.
      */
-    if (!tex->phy && texture->access == SDL_TEXTUREACCESS_STATIC && !SDL_ISPIXELFORMAT_ALPHA(surface->format)) {
+    if (!tex->buf.handle && texture->access == SDL_TEXTUREACCESS_STATIC && !SDL_ISPIXELFORMAT_ALPHA(surface->format)) {
         SDL_SetSurfaceRLE(surface, 1);
     }
 
@@ -1106,7 +1093,7 @@ static void SW_InvalidateCachedState(SDL_Renderer *renderer)
 static void CHUTNEY_CPUTarget(SDL_Renderer *renderer, SDL_Surface *surface)
 {
     SW_RenderData *data = (SW_RenderData *)renderer->internal;
-    MI_PHY phy;
+    Uint32 handle;
     bool cached;
 
     if (data->target) {
@@ -1115,8 +1102,8 @@ static void CHUTNEY_CPUTarget(SDL_Renderer *renderer, SDL_Surface *surface)
     }
     CHUTNEY_WaitOp(data, data->window_op, data->window_fence);
     if (data->window_engine_wrote) {
-        if (renderer->window && CHUTNEY_GetFramebufferAddress(renderer->window, surface->pixels, &phy, &cached) && cached) {
-            MI_SYS_FlushInvCache(surface->pixels, (MI_U32)surface->pitch * (MI_U32)surface->h);
+        if (renderer->window && CHUTNEY_GetFramebuffer(renderer->window, surface->pixels, &handle, &cached) && cached) {
+            CHUTNEY_SyncBuffer(handle, CHUTNEY_SYNC_INVALIDATE);
         }
         data->window_engine_wrote = false;
     }
@@ -1492,13 +1479,13 @@ static bool SW_RenderPresent(SDL_Renderer *renderer)
 {
     SW_RenderData *data = (SW_RenderData *)renderer->internal;
     SDL_Window *window = renderer->window;
-    MI_PHY phy;
+    Uint32 handle;
     bool cached;
 
     if (!window) {
         return false;
     }
-    if (data->window && CHUTNEY_GetFramebufferAddress(window, data->window->pixels, &phy, &cached) && !cached) {
+    if (data->window && CHUTNEY_GetFramebuffer(window, data->window->pixels, &handle, &cached) && !cached) {
         if (data->window_op > data->done) {
             CHUTNEY_SetPresentFence(window, data->window_fence);
         }
@@ -1518,14 +1505,8 @@ static void SW_DestroyTexture(SDL_Renderer *renderer, SDL_Texture *texture)
         return;
     }
     CHUTNEY_WaitOp((SW_RenderData *)renderer->internal, tex->op, tex->fence);
-    if (tex->phy) {
-        void *vir = tex->surface->pixels;
-        SDL_DestroySurface(tex->surface);   /* SDL_CreateSurfaceFrom: the pixels stay ours */
-        MI_SYS_Munmap(vir, tex->size);
-        MI_SYS_MMA_Free(tex->phy);
-    } else {
-        SDL_DestroySurface(tex->surface);
-    }
+    SDL_DestroySurface(tex->surface);   /* SDL_CreateSurfaceFrom: the pixels stay ours */
+    CHUTNEY_FreeBuffer(&tex->buf);
     SDL_free(tex);
     texture->internal = NULL;
 }

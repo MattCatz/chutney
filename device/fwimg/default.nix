@@ -6,7 +6,7 @@
 , miservice ? null   # device/miyoo-blobs: /config
 , miservice ? null
 , logo ? null
-, baseDate ? "20261027"
+, baseDate ? "20261029"
 }:
 
 # The stock U-Boot flashes this on a cold boot with USB power whenever `build:`

@@ -32,14 +32,12 @@ self: super: {
     cmakeFlags = (o.cmakeFlags or []) ++ [ "-DSDL_UNIX_CONSOLE_BUILD=ON" ];
   } else {
     # Our video driver (sdl3-chutney/): chutney_drm dumb buffers shown by page
-    # flips, MI GFX for the copy/scale/rotate, SDL's evdev for input; and its
-    # renderer, the software one with MI GFX copies and fills. Wired in
     # the way the offscreen driver is; the sed edits mirror what a patch would
     # do and are checked by the build summary printing SDL_CHUTNEY.
     postPatch = (o.postPatch or "") + ''
       mkdir -p src/video/chutney
       cp ${./sdl3-chutney}/SDL_chutneyvideo.c ${./sdl3-chutney}/SDL_chutneyvideo.h ${./sdl3-chutney}/SDL_chutneyrender.c src/video/chutney/
-      sed -i '/^set_option(SDL_OFFSCREEN /a set_option(SDL_CHUTNEY            "Use chutney_drm KMS + MI GFX video driver" OFF)' CMakeLists.txt
+      sed -i '/^set_option(SDL_OFFSCREEN /a set_option(SDL_CHUTNEY            "Use chutney_drm KMS + 2D engine video driver" OFF)' CMakeLists.txt
       sed -i '/^  if(SDL_OFFSCREEN)$/i \  if(SDL_CHUTNEY)\n    set(SDL_VIDEO_DRIVER_CHUTNEY 1)\n    sdl_glob_sources("\''${SDL3_SOURCE_DIR}/src/video/chutney/*.c")\n    set(HAVE_CHUTNEY TRUE)\n    set(HAVE_SDL_VIDEO TRUE)\n  endif()' CMakeLists.txt
       sed -i '/^#cmakedefine SDL_VIDEO_DRIVER_OFFSCREEN 1/a #cmakedefine SDL_VIDEO_DRIVER_CHUTNEY 1' include/build_config/SDL_build_config.h.cmake
       sed -i '/^extern VideoBootStrap OFFSCREEN_bootstrap;/a extern VideoBootStrap CHUTNEY_bootstrap;' src/video/SDL_sysvideo.h
@@ -51,7 +49,7 @@ self: super: {
       sed -i '/^extern SDL_RenderDriver SW_RenderDriver;$/a extern SDL_RenderDriver CHUTNEY_RenderDriver;' src/render/SDL_sysrender.h
       grep -q CHUTNEY_RenderDriver src/render/SDL_sysrender.h
     '';
-    buildInputs = (o.buildInputs or []) ++ [ self.libmi self.linuxHeaders self.chutneyDrmHeaders ];   # drm/ uapi and chutney_drm.h for the video driver
+    buildInputs = (o.buildInputs or []) ++ [ self.linuxHeaders self.chutneyDrmHeaders ];
     nativeBuildInputs = (o.nativeBuildInputs or []) ++ [ self.buildPackages.patchelf ];
     # nixpkgs puts vulkan-headers/loader in the rpath whatever SDL_VULKAN says;
     # that alone keeps 31 MB of headers in the device closure.
@@ -63,7 +61,6 @@ self: super: {
     '';
     # without X11/Wayland SDL's CMake refuses to configure unless told this is a console build
     cmakeFlags = (o.cmakeFlags or []) ++ [ "-DSDL_UNIX_CONSOLE_BUILD=ON" "-DSDL_CHUTNEY=ON" "-DSDL_VULKAN=OFF" "-DSDL_OSS=OFF" "-DSDL_ALSA_SHARED=OFF" ];
-    env = (o.env or {}) // { NIX_LDFLAGS = (o.env.NIX_LDFLAGS or "") + " -lmi_sys -lmi_gfx -lmi_common"; };
   });
   libmi = self.callPackage ../libmi {};
   # chutney_drm's ioctl header for its userspace clients, apart from the

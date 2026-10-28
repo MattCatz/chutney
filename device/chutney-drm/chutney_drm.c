@@ -35,21 +35,26 @@
  * /sys/devices/platform/chutney-drm/timing reports the panel size and
  * .../colortemp takes the blue light's B G R gains (128 = 1.0).
  *
- * The 2D engine (GE, MI GFX) stretches bilinear unless told otherwise, and
- * has one setting for every process. Each client asks for its filter with
- * DRM_IOCTL_CHUTNEY_GE_FILTER; the master's is in force, bilinear while
- * there is none.
+ * queue comes from CMA, its interrupt is ours, and clients blit and fill
+ * between their own buffers (DRM_IOCTL_CHUTNEY_GE_*) in the order mi_gfx
+ * drove mhal. A queued operation holds its buffers until the engine is
+ * done with them. Buffers the CPU reads back are cached
  *
- * Needs only mhal.ko (and DRM), with device/mhal's exports.
+ * Needs only mhal.ko (and DRM), with device/mhal's exports. mi_gfx must not
+ * load beside it: its first MI_GFX_Open re-initialises the engine, moves
+ * the queue and asks for the same interrupt.
  */
 #include <linux/dma-mapping.h>
 #include <linux/fb.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/sizes.h>
 #include <linux/uaccess.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <drm/drmP.h>
 #include <drm/drm_atomic.h>
@@ -135,6 +140,69 @@ extern s32 MHAL_RGN_GopGwinEnable(u32 gop, u32 gwin);
 extern s32 MHAL_RGN_GopGwinDisable(u32 gop, u32 gwin);
 extern int MApi_GFX_SetNearestMode(u8 enable);	/* exported by device/mhal */
 
+/* mhal.ko's GFX API (apiGFX.c), as Miyoo's 0628 build takes it; the
+ * GFX_Result calls return GFX_SUCCESS, and GFX_INIT_FAIL before
+ * MApi_GFX_Init. */
+#define GFX_SUCCESS	1
+#define GFX_VCMD_128K	5		/* GFX_VcmqBufSize */
+#define GFX_CKEY_ARGB_EQ 4		/* GFX_ColorKeyMode, what mi_gfx passes with a key off */
+#define GE_QUEUE_SIZE	0x20000		/* mi_gfx's */
+#define GE_PHYS		0x1F281200
+#define RIU_PHYS	0x1F000000
+struct gfx_config {			/* GFX_Config */
+	u8 miu, dither;
+	u32 vcmdq_size;
+	u64 vcmdq_addr;			/* MIU */
+	u8 is_hk, is_compt;
+} __packed;
+struct gfx_buffer_info {		/* GFX_BufferInfo */
+	u64 addr;			/* MIU */
+	u32 width, height, pitch, fmt;
+};
+struct gfx_block { u16 x, y, width, height; };
+union gfx_dst_block {			/* a GFX_Block, or the unused GFX_Trapezoid */
+	struct gfx_block blk;
+	u8 trapezoid[12];
+};
+struct gfx_draw_rect {			/* GFX_DrawRect */
+	struct gfx_block src;
+	union gfx_dst_block dst;
+};
+struct gfx_rgb { u8 b, g, r, a; };	/* GFX_RgbColor */
+struct gfx_rect_fill {			/* GFX_RectFillInfo */
+	union gfx_dst_block dst;
+	u32 fmt;
+	struct gfx_rgb start, end;
+	u32 flag;
+};
+struct gfx_point { u16 x, y; };
+extern void MApi_GFX_Init(struct gfx_config *cfg);
+extern u32 MApi_GFX_SetVCmdBuffer(u64 addr, u32 size);
+extern u32 MApi_GFX_EnableVCmdQueue(u16 enable);
+extern u32 MApi_GFX_EnableAlphaBlending(u8 enable);
+extern u32 MApi_GFX_EnableDFBBlending(u8 enable);
+extern u32 MApi_GFX_SetDFBBldOP(u32 src, u32 dst);
+extern u32 MApi_GFX_SetDFBBldConstColor(struct gfx_rgb color);
+extern u32 MApi_GFX_SetDFBBldFlags(u16 flags);
+extern u32 MApi_GFX_SetSrcColorKey(u8 enable, u32 mode, u32 fmt, void *start, void *end);
+extern u32 MApi_GFX_SetDstColorKey(u8 enable, u32 mode, u32 fmt, void *start, void *end);
+extern u32 MApi_GFX_SetRotate(u32 quarter_turns);
+extern u32 MApi_GFX_SetMirror(u8 x, u8 y);
+extern u32 MApi_GFX_SetSrcBufferInfo(struct gfx_buffer_info *info, u32 offset);
+extern u32 MApi_GFX_SetDstBufferInfo(struct gfx_buffer_info *info, u32 offset);
+extern u32 MApi_GFX_SetClip(struct gfx_point *v0, struct gfx_point *v1);
+extern u32 MApi_GFX_BeginDraw(void);
+extern u32 MApi_GFX_EndDraw(void);
+extern u32 MApi_GFX_BitBlt(struct gfx_draw_rect *rect, u32 drawflag);
+extern u32 MApi_GFX_RectFill(struct gfx_rect_fill *fill);
+extern u16 MApi_GFX_SetNextTAGID(void);
+extern u8 MApi_GE_TagIsFinish(u16 tag);
+extern u8 MApi_GE_SupportInterrupt(void);
+extern u32 MAPI_GE_GetIrqNum(u32 *irq);
+extern u32 MApi_GE_EnableInterrupt(void);
+extern u32 MApi_GE_DisableInterrupt(void);
+extern u32 MApi_GE_ClearInterrupt(void);
+
 /* The kernel's mmap_reserved= areas (drivers/sstar/mma_heap): the boot logo
  * is "fb". The same table mi_sys's FreeMMAPReservedArea walks. */
 struct mmap_reserved {
@@ -185,7 +253,32 @@ struct chutney {
 	struct fb_info *info;
 	struct drm_gem_cma_object *fbdev_obj;
 	struct chutney_fb *fbdev_fb;
-	bool ge_nearest;		/* the GE's filter as last set, under master_mutex */
+	/* the GE: every mhal GFX call under ge_lock */
+	struct mutex ge_lock;
+	bool ge_nearest;
+	void *ge_queue;
+	dma_addr_t ge_queue_dma;
+	u32 ge_irq;			/* 0: polled */
+	atomic_t ge_irqs;		/* interrupts taken, for waiters */
+	wait_queue_head_t ge_wq;
+	struct list_head ge_ops;	/* queued operations, oldest first */
+	struct delayed_work ge_reap;
+};
+
+/* A GEM object: the CMA helpers' (dumb buffers, /dev/fb0's, imports),
+ * write-combined, or a cached one of DRM_IOCTL_CHUTNEY_GEM_CREATE's. */
+struct chutney_bo {
+	struct drm_gem_cma_object cma;	/* first: the CMA helpers kfree it as theirs */
+	void *cookie;			/* cached: the DMA API's handle; cma.vaddr is NULL */
+};
+#define to_chutney_bo(g) container_of(to_drm_gem_cma_obj(g), struct chutney_bo, cma)
+
+/* An operation handed to the GE, holding its buffers until its tag is done:
+ * a client that dies mid-blit must not free pages the engine still writes. */
+struct ge_op {
+	struct list_head node;
+	u16 tag;
+	struct drm_gem_object *gem[2];
 };
 
 struct chutney_file {
@@ -1084,16 +1177,480 @@ static int chutney_overlay(struct drm_device *drm, void *data, struct drm_file *
 	return ret;
 }
 
-/* ---- the GE's filter: the master's choice ---- */
+/* ---- GEM: CMA, cached or write-combined ---- */
 
-/* mhal refuses (0x104) until mi_gfx has initialised its GFX API, at the
- * first MI_GFX_Open anywhere; a refused change is tried again at the next
- * master change or request. mhal updates its state without mi_gfx's lock:
- * a blit another thread issues at that moment can miss its own settings. */
+static struct drm_gem_object *chutney_gem_create_object(struct drm_device *drm, size_t size)
+{
+	struct chutney_bo *bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+
+	return bo ? &bo->cma.base : NULL;
+}
+
+static void chutney_gem_free(struct drm_gem_object *gem)
+{
+	struct chutney_bo *bo = to_chutney_bo(gem);
+
+	if (!bo->cookie) {
+		drm_gem_cma_free_object(gem);
+		return;
+	}
+	dma_free_attrs(gem->dev->dev, gem->size, bo->cookie, bo->cma.paddr,
+		       DMA_ATTR_NO_KERNEL_MAPPING);
+	drm_gem_object_release(gem);
+	kfree(bo);
+}
+
+/* With no kernel mapping the pages keep the linear map's cacheable
+ * attributes, matching the user's cached mapping (the coherent allocator
+ * would remap them uncached under it). */
+static int chutney_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_chutney_gem_create *args = data;
+	struct chutney_bo *bo;
+	size_t size;
+	int ret;
+
+	if (!args->size || args->size > SZ_64M)
+		return -EINVAL;
+	size = PAGE_ALIGN(args->size);
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (!bo)
+		return -ENOMEM;
+	ret = drm_gem_object_init(drm, &bo->cma.base, size);
+	if (ret) {
+		kfree(bo);
+		return ret;
+	}
+	bo->cookie = dma_alloc_attrs(drm->dev, size, &bo->cma.paddr, GFP_KERNEL | __GFP_NOWARN,
+				     DMA_ATTR_NO_KERNEL_MAPPING);
+	ret = bo->cookie ? drm_gem_create_mmap_offset(&bo->cma.base) : -ENOMEM;
+	if (!ret)
+		ret = drm_gem_handle_create(file, &bo->cma.base, &args->handle);
+	drm_gem_object_unreference_unlocked(&bo->cma.base);	/* the handle's now, or freed */
+	return ret;
+}
+
+static int chutney_gem_sync(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_chutney_gem_sync *args = data;
+	struct drm_gem_object *gem;
+	struct chutney_bo *bo;
+
+	if (args->flags & ~(CHUTNEY_SYNC_CLEAN | CHUTNEY_SYNC_INVALIDATE))
+		return -EINVAL;
+	gem = drm_gem_object_lookup(file, args->handle);
+	if (!gem)
+		return -ENOENT;
+	bo = to_chutney_bo(gem);
+	if (bo->cookie && (args->flags & CHUTNEY_SYNC_CLEAN))
+		dma_sync_single_for_device(drm->dev, bo->cma.paddr, gem->size, DMA_TO_DEVICE);
+	if (bo->cookie && (args->flags & CHUTNEY_SYNC_INVALIDATE))
+		dma_sync_single_for_cpu(drm->dev, bo->cma.paddr, gem->size, DMA_FROM_DEVICE);
+	drm_gem_object_unreference_unlocked(gem);
+	return 0;
+}
+
+/* drm_gem_cma_mmap, but a cached object mapped cached. */
+static int chutney_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	unsigned long size = vma->vm_end - vma->vm_start;
+	struct chutney_bo *bo;
+	int ret;
+
+	ret = drm_gem_mmap(filp, vma);
+	if (ret)
+		return ret;
+	bo = to_chutney_bo(vma->vm_private_data);
+	vma->vm_flags &= ~VM_PFNMAP;
+	vma->vm_pgoff = 0;
+	if (bo->cookie) {
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+		ret = remap_pfn_range(vma, vma->vm_start, bo->cma.paddr >> PAGE_SHIFT, size,
+				      vma->vm_page_prot);
+	} else {
+		ret = dma_mmap_wc(bo->cma.base.dev->dev, vma, bo->cma.vaddr, bo->cma.paddr, size);
+	}
+	if (ret)
+		drm_gem_vm_close(vma);
+	return ret;
+}
+
+/* An importer would map a cached object write-combined over our cached
+ * mapping: mismatched attributes. */
+static struct dma_buf *chutney_prime_export(struct drm_device *drm, struct drm_gem_object *gem,
+					    int flags)
+{
+	if (to_chutney_bo(gem)->cookie)
+		return ERR_PTR(-EINVAL);
+	return drm_gem_prime_export(drm, gem, flags);
+}
+
+/* ---- the GE: mi_gfx's calls into mhal, in its order ---- */
+static irqreturn_t ge_isr(int irq, void *arg)
+{
+	struct chutney *c = arg;
+
+	MApi_GE_ClearInterrupt();
+	atomic_inc(&c->ge_irqs);
+	wake_up_all(&c->ge_wq);
+	return IRQ_HANDLED;
+}
+
+static bool ge_done(struct chutney *c, u16 tag)
+{
+	bool done;
+
+	mutex_lock(&c->ge_lock);
+	done = MApi_GE_TagIsFinish(tag);
+	mutex_unlock(&c->ge_lock);
+	return done;
+}
+
+static int ge_wait(struct chutney *c, u16 tag)
+{
+	const long nap = c->ge_irq ? msecs_to_jiffies(20) : 1;
+	unsigned long end = jiffies + HZ;
+
+	for (;;) {
+		int seen = atomic_read(&c->ge_irqs);
+		long ret;
+
+		if (ge_done(c, tag))
+			return 0;
+		if (time_after(jiffies, end))
+			return -ETIMEDOUT;
+		ret = wait_event_interruptible_timeout(c->ge_wq, atomic_read(&c->ge_irqs) != seen, nap);
+		if (ret < 0)
+			return ret;
+	}
+}
+
+/* Drops the buffers of the operations the engine has finished. It works in
+ * order: the first one not done ends the walk. Reschedules itself while
+ * any are left, so a client that died waiting releases them too. */
+static void ge_reap(struct chutney *c)
+{
+	struct ge_op *op, *n;
+	LIST_HEAD(done);
+
+	mutex_lock(&c->ge_lock);
+	list_for_each_entry_safe(op, n, &c->ge_ops, node) {
+		if (!MApi_GE_TagIsFinish(op->tag))
+			break;
+		list_move_tail(&op->node, &done);
+	}
+	if (!list_empty(&c->ge_ops))
+		schedule_delayed_work(&c->ge_reap, msecs_to_jiffies(20));
+	mutex_unlock(&c->ge_lock);
+	list_for_each_entry_safe(op, n, &done, node) {
+		drm_gem_object_unreference_unlocked(op->gem[0]);
+		drm_gem_object_unreference_unlocked(op->gem[1]);
+		kfree(op);
+	}
+}
+
+static void ge_reap_work(struct work_struct *work)
+{
+	ge_reap(container_of(to_delayed_work(work), struct chutney, ge_reap));
+}
+
+/* The filter is mhal state every operation shares. */
 static void ge_filter(struct chutney *c, bool nearest)
 {
-	if (c->ge_nearest != nearest && MApi_GFX_SetNearestMode(nearest) == 1)
+	mutex_lock(&c->ge_lock);
+	if (c->ge_nearest != nearest && MApi_GFX_SetNearestMode(nearest) == GFX_SUCCESS)
 		c->ge_nearest = nearest;
+	mutex_unlock(&c->ge_lock);
+}
+
+/* 0 for none. An ARGB1555 destination is the engine's 1555 "DST" format,
+ * as mi_gfx gives it. */
+static u32 ge_format(u32 drm_format, bool dst, u32 *cpp)
+{
+	*cpp = 2;
+	switch (drm_format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		*cpp = 4;
+		return 0xf;
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_ABGR8888:
+		*cpp = 4;
+		return 0x1f;
+	case DRM_FORMAT_RGB565:
+		return 0x8;
+	case DRM_FORMAT_XRGB1555:
+	case DRM_FORMAT_ARGB1555:
+		return dst ? 0xc : 0x9;
+	case DRM_FORMAT_XRGB4444:
+	case DRM_FORMAT_ARGB4444:
+		return 0xa;
+	}
+	return 0;
+}
+
+/* A client's buffer as the engine's operand; the reference is the caller's. */
+static int ge_operand(struct drm_file *file, const struct drm_chutney_ge_surface *s, bool dst,
+		      struct drm_gem_object **gem, struct gfx_buffer_info *info)
+{
+	u32 cpp, fmt = ge_format(s->format, dst, &cpp);
+
+	if (!fmt || !s->width || !s->height || s->width > 0xffff || s->height > 0xffff ||
+	    s->pitch < s->width * cpp)
+		return -EINVAL;
+	*gem = drm_gem_object_lookup(file, s->handle);
+	if (!*gem)
+		return -ENOENT;
+	if ((u64)s->pitch * (s->height - 1) + s->width * cpp > (*gem)->size) {
+		drm_gem_object_unreference_unlocked(*gem);
+		*gem = NULL;
+		return -EINVAL;
+	}
+	*info = (struct gfx_buffer_info){
+		.addr = to_drm_gem_cma_obj(*gem)->paddr - MIU_BASE,
+		.width = s->width,
+		.height = s->height,
+		.pitch = s->pitch,
+		.fmt = fmt,
+	};
+	return 0;
+}
+
+static bool ge_rect_in(const struct drm_chutney_ge_rect *r, u32 w, u32 h)
+{
+	return r->x >= 0 && r->y >= 0 && r->w && r->h && (u64)r->x + r->w <= w &&
+	       (u64)r->y + r->h <= h;
+}
+
+/* The operation's tag on the list with its buffers (whose references it
+ * takes), or the buffers dropped when the engine refused it. */
+static int ge_queued(struct chutney *c, struct ge_op *op, bool ok, u16 tag)
+{
+	if (ok) {
+		op->tag = tag;
+		list_add_tail(&op->node, &c->ge_ops);
+	}
+	mutex_unlock(&c->ge_lock);
+	if (!ok) {
+		drm_gem_object_unreference_unlocked(op->gem[0]);
+		drm_gem_object_unreference_unlocked(op->gem[1]);
+		kfree(op);
+		return -EIO;
+	}
+	ge_reap(c);
+	return 0;
+}
+
+/* dst_rect is not checked against dst, since a turned copy's footprint is
+ * not dst_rect's; the clip, the whole of dst, keeps the engine inside dst's
+ * buffer. */
+static int chutney_ge_blit(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct chutney *c = drm->dev_private;
+	struct drm_chutney_ge_blit *a = data;
+	struct drm_chutney_ge_rect sr = a->src_rect;
+	const struct drm_chutney_ge_rect *dr = &a->dst_rect;
+	struct gfx_buffer_info s, d;
+	struct gfx_rgb zero = { 0 };
+	struct gfx_rgb cc = { a->const_color, a->const_color >> 8, a->const_color >> 16,
+			      a->const_color >> 24 };
+	struct gfx_point v0 = { 0, 0 }, v1;
+	struct gfx_draw_rect rect;
+	struct ge_op *op;
+	u16 flags, tag = 0;
+	bool ok;
+	int ret;
+
+	if (a->src_blend > 0xa || a->dst_blend > 0xa || a->blend_flags & ~0xffu || a->rotate > 3 ||
+	    a->mirror & ~(CHUTNEY_GE_MIRROR_X | CHUTNEY_GE_MIRROR_Y) ||
+	    dr->x < 0 || dr->y < 0 || dr->x > 0xffff || dr->y > 0xffff ||
+	    !dr->w || !dr->h || dr->w > 0xffff || dr->h > 0xffff)
+		return -EINVAL;
+	op = kzalloc(sizeof(*op), GFP_KERNEL);
+	if (!op)
+		return -ENOMEM;
+	ret = ge_operand(file, &a->src, false, &op->gem[0], &s);
+	if (!ret)
+		ret = ge_operand(file, &a->dst, true, &op->gem[1], &d);
+	if (!ret && !ge_rect_in(&sr, s.width, s.height))
+		ret = -EINVAL;
+	if (ret) {
+		drm_gem_object_unreference_unlocked(op->gem[0]);
+		drm_gem_object_unreference_unlocked(op->gem[1]);
+		kfree(op);
+		return ret;
+	}
+	/* COLORIZE and SRC_PREMULTCOLOR only with a constant colour */
+	flags = a->blend_flags & ~(CHUTNEY_GE_BLEND_COLORIZE | CHUTNEY_GE_BLEND_SRC_PREMULTCOLOR);
+	if (a->const_color)
+		flags = a->blend_flags;
+	/* a mirrored copy reads its source from the far edge */
+	if (a->mirror & CHUTNEY_GE_MIRROR_X)
+		sr.x += sr.w - 1;
+	if (a->mirror & CHUTNEY_GE_MIRROR_Y)
+		sr.y += sr.h - 1;
+	rect.src = (struct gfx_block){ sr.x, sr.y, sr.w, sr.h };
+	memset(&rect.dst, 0, sizeof(rect.dst));
+	rect.dst.blk = (struct gfx_block){ dr->x, dr->y, dr->w, dr->h };
+	v1 = (struct gfx_point){ d.width - 1, d.height - 1 };
+
+	mutex_lock(&c->ge_lock);
+	MApi_GFX_BeginDraw();
+	MApi_GFX_SetSrcColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
+	MApi_GFX_SetDstColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
+	MApi_GFX_EnableAlphaBlending(1);
+	MApi_GFX_SetDFBBldOP(a->src_blend, a->dst_blend);
+	MApi_GFX_EnableDFBBlending(1);
+	MApi_GFX_SetDFBBldConstColor(cc);
+	MApi_GFX_SetDFBBldFlags(flags);
+	MApi_GFX_SetRotate(a->rotate);
+	MApi_GFX_SetMirror(!!(a->mirror & CHUTNEY_GE_MIRROR_X), !!(a->mirror & CHUTNEY_GE_MIRROR_Y));
+	MApi_GFX_SetSrcBufferInfo(&s, 0);
+	MApi_GFX_SetDstBufferInfo(&d, 0);
+	MApi_GFX_SetClip(&v0, &v1);
+	/* drawflag 1: scale, the only bit mi_gfx sets */
+	ok = MApi_GFX_BitBlt(&rect, sr.w != dr->w || sr.h != dr->h) == GFX_SUCCESS;
+	if (ok)
+		tag = MApi_GFX_SetNextTAGID();
+	MApi_GFX_EndDraw();
+	ret = ge_queued(c, op, ok, tag);
+	a->fence = tag;
+	return ret;
+}
+
+/* mi_gfx's QuickFill: a plain ONE, ZERO fill, colour keys off. The turn and
+ * mirror the last blit left are reset (mi_gfx left them). */
+static int chutney_ge_fill(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct chutney *c = drm->dev_private;
+	struct drm_chutney_ge_fill *a = data;
+	struct gfx_rgb zero = { 0 };
+	struct gfx_rgb color = { a->color, a->color >> 8, a->color >> 16, a->color >> 24 };
+	struct gfx_point v0 = { 0, 0 }, v1;
+	struct gfx_buffer_info d;
+	struct gfx_rect_fill fill;
+	struct ge_op *op;
+	u16 tag = 0;
+	bool ok;
+	int ret;
+
+	op = kzalloc(sizeof(*op), GFP_KERNEL);
+	if (!op)
+		return -ENOMEM;
+	ret = ge_operand(file, &a->dst, true, &op->gem[0], &d);
+	if (!ret && !ge_rect_in(&a->rect, d.width, d.height))
+		ret = -EINVAL;
+	if (ret) {
+		drm_gem_object_unreference_unlocked(op->gem[0]);
+		kfree(op);
+		return ret;
+	}
+	memset(&fill, 0, sizeof(fill));
+	fill.dst.blk = (struct gfx_block){ a->rect.x, a->rect.y, a->rect.w, a->rect.h };
+	fill.fmt = d.fmt;
+	fill.start = fill.end = color;
+	v1 = (struct gfx_point){ d.width - 1, d.height - 1 };
+
+	mutex_lock(&c->ge_lock);
+	MApi_GFX_EnableAlphaBlending(1);
+	MApi_GFX_SetDFBBldOP(CHUTNEY_GE_BLD_ONE, CHUTNEY_GE_BLD_ZERO);
+	MApi_GFX_SetDFBBldFlags(0);
+	MApi_GFX_EnableDFBBlending(1);
+	MApi_GFX_SetSrcColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
+	MApi_GFX_SetDstColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
+	MApi_GFX_BeginDraw();
+	MApi_GFX_SetRotate(0);
+	MApi_GFX_SetMirror(0, 0);
+	MApi_GFX_SetClip(&v0, &v1);
+	MApi_GFX_SetDstBufferInfo(&d, 0);
+	ok = MApi_GFX_RectFill(&fill) == GFX_SUCCESS;
+	if (ok)
+		tag = MApi_GFX_SetNextTAGID();
+	MApi_GFX_EndDraw();
+	ret = ge_queued(c, op, ok, tag);
+	a->fence = tag;
+	return ret;
+}
+
+static int chutney_ge_wait(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct chutney *c = drm->dev_private;
+	struct drm_chutney_ge_wait *a = data;
+	u16 tag = a->fence;
+	int ret;
+
+	if (a->all) {
+		mutex_lock(&c->ge_lock);
+		tag = MApi_GFX_SetNextTAGID();
+		mutex_unlock(&c->ge_lock);
+	}
+	ret = ge_wait(c, tag);
+	ge_reap(c);
+	return ret;
+}
+
+/* mi_gfx's Open, the queue from CMA in place of MMA: the GE answers
+ * GFX_INIT_FAIL until this. */
+static int ge_init(struct chutney *c)
+{
+	struct gfx_config cfg = { .vcmdq_size = GE_QUEUE_SIZE, .is_hk = 1, .is_compt = 1 };
+	u32 irq = 0;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct gfx_config) != 0x10);
+	BUILD_BUG_ON(sizeof(struct gfx_buffer_info) != 0x18);
+	BUILD_BUG_ON(sizeof(struct gfx_draw_rect) != 0x14);
+	BUILD_BUG_ON(sizeof(struct gfx_rect_fill) != 0x1c);
+	c->ge_queue = dma_alloc_coherent(&c->pdev->dev, GE_QUEUE_SIZE, &c->ge_queue_dma, GFP_KERNEL);
+	if (!c->ge_queue)
+		return -ENOMEM;
+	cfg.vcmdq_addr = c->ge_queue_dma - MIU_BASE;
+	MApi_GFX_Init(&cfg);
+	MApi_GFX_EnableVCmdQueue(MApi_GFX_SetVCmdBuffer(cfg.vcmdq_addr, GFX_VCMD_128K) == GFX_SUCCESS);
+	/* mi_gfx's state after Open; every operation sets its own */
+	MApi_GFX_EnableAlphaBlending(0);
+	MApi_GFX_SetDFBBldOP(0xb, CHUTNEY_GE_BLD_DESTALPHA);
+	MApi_GFX_EnableDFBBlending(1);
+	if (MApi_GE_SupportInterrupt()) {
+		MAPI_GE_GetIrqNum(&irq);
+		if (irq) {
+			ret = request_irq(irq, ge_isr, 0, "chutney-ge", c);
+			if (ret)
+				pr_warn("chutney_drm: GE irq %u: %d, polling\n", irq, ret);
+			else
+				c->ge_irq = irq;
+		}
+	}
+	if (c->ge_irq)
+		MApi_GE_EnableInterrupt();
+	return 0;
+}
+
+static void ge_fini(struct chutney *c)
+{
+	struct ge_op *op, *n;
+	u16 tag;
+
+	if (!c->ge_queue)
+		return;
+	mutex_lock(&c->ge_lock);
+	tag = MApi_GFX_SetNextTAGID();
+	mutex_unlock(&c->ge_lock);
+	ge_wait(c, tag);
+	cancel_delayed_work_sync(&c->ge_reap);
+	ge_reap(c);
+	cancel_delayed_work_sync(&c->ge_reap);
+	list_for_each_entry_safe(op, n, &c->ge_ops, node) {	/* an engine that never finished */
+		drm_gem_object_unreference_unlocked(op->gem[0]);
+		drm_gem_object_unreference_unlocked(op->gem[1]);
+		kfree(op);
+	}
+	if (c->ge_irq) {
+		MApi_GE_DisableInterrupt();
+		free_irq(c->ge_irq, c);
+	}
+	dma_free_coherent(&c->pdev->dev, GE_QUEUE_SIZE, c->ge_queue, c->ge_queue_dma);
+	c->ge_queue = NULL;
 }
 
 static int chutney_open(struct drm_device *drm, struct drm_file *file)
@@ -1138,6 +1695,11 @@ static const struct drm_ioctl_desc chutney_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(CHUTNEY_GEM_MIU, chutney_gem_miu, DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(CHUTNEY_OVERLAY, chutney_overlay, DRM_AUTH | DRM_UNLOCKED),
 	DRM_IOCTL_DEF_DRV(CHUTNEY_GE_FILTER, chutney_ge_filter, DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(CHUTNEY_GEM_CREATE, chutney_gem_create, DRM_AUTH | DRM_RENDER_ALLOW | DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(CHUTNEY_GEM_SYNC, chutney_gem_sync, DRM_AUTH | DRM_RENDER_ALLOW | DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(CHUTNEY_GE_BLIT, chutney_ge_blit, DRM_AUTH | DRM_RENDER_ALLOW | DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(CHUTNEY_GE_FILL, chutney_ge_fill, DRM_AUTH | DRM_RENDER_ALLOW | DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(CHUTNEY_GE_WAIT, chutney_ge_wait, DRM_AUTH | DRM_RENDER_ALLOW | DRM_UNLOCKED),
 };
 
 static const struct file_operations chutney_fops = {
@@ -1148,7 +1710,7 @@ static const struct file_operations chutney_fops = {
 	.poll = drm_poll,
 	.read = drm_read,
 	.llseek = no_llseek,
-	.mmap = drm_gem_cma_mmap,
+	.mmap = chutney_mmap,
 };
 
 static struct drm_driver chutney_driver = {
@@ -1161,11 +1723,12 @@ static struct drm_driver chutney_driver = {
 	.fops = &chutney_fops,
 	.ioctls = chutney_ioctls,
 	.num_ioctls = ARRAY_SIZE(chutney_ioctls),
-	.gem_free_object_unlocked = drm_gem_cma_free_object,
+	.gem_create_object = chutney_gem_create_object,
+	.gem_free_object_unlocked = chutney_gem_free,
 	.gem_vm_ops = &drm_gem_cma_vm_ops,
 	.prime_handle_to_fd = drm_gem_prime_handle_to_fd,
 	.prime_fd_to_handle = drm_gem_prime_fd_to_handle,
-	.gem_prime_export = drm_gem_prime_export,
+	.gem_prime_export = chutney_prime_export,
 	.gem_prime_import = drm_gem_prime_import,
 	.gem_prime_get_sg_table = drm_gem_cma_prime_get_sg_table,
 	.gem_prime_import_sg_table = drm_gem_cma_prime_import_sg_table,
@@ -1417,6 +1980,10 @@ static int __init chutney_init(void)
 	c->alpha = (struct mi_fb_global_alpha){ 0, 1, 0xff, 0xff, 0xff, 0 };
 	mutex_init(&c->hw_lock);
 	INIT_WORK(&c->logo_work, logo_work);
+	mutex_init(&c->ge_lock);
+	init_waitqueue_head(&c->ge_wq);
+	INIT_LIST_HEAD(&c->ge_ops);
+	INIT_DELAYED_WORK(&c->ge_reap, ge_reap_work);
 
 	/* CMA comes through the DMA API of a device of our own */
 	pdev = platform_device_register_simple("chutney-drm", -1, NULL, 0);
@@ -1477,9 +2044,12 @@ static int __init chutney_init(void)
 		goto display;
 	}
 	MHAL_RGN_GopInit();
-	ret = drm_dev_register(drm, 0);
+	ret = ge_init(c);
 	if (ret)
 		goto display;
+	ret = drm_dev_register(drm, 0);
+	if (ret)
+		goto ge;
 	ret = fbdev_init(c);
 	if (ret)
 		goto unregister;
@@ -1489,13 +2059,15 @@ static int __init chutney_init(void)
 	if (ret)
 		goto unregister;
 	the = c;
-	DRM_INFO("%s %ux%u, vsync irq %u%s\n", k101_param.name, c->timing_w, c->timing_h, c->irq,
-		 c->panel_up ? ", panel on from U-Boot" : "");
+	DRM_INFO("%s %ux%u, vsync irq %u, GE irq %u%s\n", k101_param.name, c->timing_w, c->timing_h,
+		 c->irq, c->ge_irq, c->panel_up ? ", panel on from U-Boot" : "");
 	return 0;
 
 unregister:
 	fbdev_fini(c);
 	drm_dev_unregister(drm);
+ge:
+	ge_fini(c);
 display:
 	display_fini(c);
 	cancel_work_sync(&c->logo_work);
@@ -1518,6 +2090,7 @@ static void __exit chutney_exit(void)
 	drm_modeset_lock_all(c->drm);
 	drm_atomic_helper_disable_all(c->drm, c->drm->mode_config.acquire_ctx);
 	drm_modeset_unlock_all(c->drm);
+	ge_fini(c);
 	display_fini(c);
 	cancel_work_sync(&c->logo_work);
 	drm_mode_config_cleanup(c->drm);

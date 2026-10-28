@@ -13,7 +13,6 @@
 #include <unistd.h>
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
-#include <chutney_drm.h>
 
 #include "../SDL_sysvideo.h"
 #include "../SDL_pixels_c.h"
@@ -76,6 +75,8 @@ static void CHUTNEY_PublishInputDevices(void)
     }
 }
 
+static int CHUTNEY_fd = -1;   /* the card, for the renderer's buffers and engine work too */
+
 static int CHUTNEY_Ioctl(int fd, unsigned long req, void *arg)
 {
     int ret;
@@ -135,7 +136,6 @@ static bool CHUTNEY_AllocPage(SDL_VideoData *dd, SDL_ChutneyPage *p)
 {
     struct drm_mode_create_dumb cd;
     struct drm_mode_fb_cmd2 fb;
-    struct drm_chutney_gem_miu miu;
     struct drm_mode_map_dumb md;
 
     SDL_zero(cd);
@@ -159,13 +159,6 @@ static bool CHUTNEY_AllocPage(SDL_VideoData *dd, SDL_ChutneyPage *p)
         return SDL_SetError("chutney: ADDFB2: %s", strerror(errno));
     }
     p->fb_id = fb.fb_id;
-
-    SDL_zero(miu);
-    miu.handle = cd.handle;
-    if (CHUTNEY_Ioctl(dd->fd, DRM_IOCTL_CHUTNEY_GEM_MIU, &miu) < 0) {
-        return SDL_SetError("chutney: GEM_MIU: %s", strerror(errno));
-    }
-    p->miu = (MI_PHY)miu.miu_addr;
 
     SDL_zero(md);
     md.handle = cd.handle;
@@ -204,6 +197,7 @@ static bool CHUTNEY_OpenCard(SDL_VideoData *dd)
     if (dd->fd < 0) {
         return SDL_SetError("chutney: cannot open %s", CHUTNEY_CARD);
     }
+    CHUTNEY_fd = dd->fd;
     /* Master only from the first present: an app that sets a video mode but
      * presents through its own DRM client (RetroArch) must be able to take
      * it. The first opener gets it at open, so give it up here. */
@@ -235,6 +229,7 @@ static void CHUTNEY_CloseCard(SDL_VideoData *dd)
         }
         close(dd->fd);   /* the driver puts /dev/fb0 back on screen at last close */
         dd->fd = -1;
+        CHUTNEY_fd = -1;
     }
 }
 
@@ -268,54 +263,112 @@ static void CHUTNEY_WaitFlip(SDL_VideoData *dd)
     }
 }
 
-/* ---- MI GFX ---- */
-static bool CHUTNEY_InitMI(SDL_VideoData *dd)
+bool CHUTNEY_AllocBuffer(size_t size, CHUTNEY_Buffer *buf)
 {
-    if (MI_SYS_Init() != 0) {
-        return SDL_SetError("chutney: MI_SYS_Init failed");
+    struct drm_chutney_gem_create cr;
+    struct drm_mode_map_dumb md;
+    void *map = MAP_FAILED;
+
+    SDL_zero(cr);
+    cr.size = size;
+    if (CHUTNEY_fd < 0 || CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_CHUTNEY_GEM_CREATE, &cr) < 0) {
+        return SDL_SetError("chutney: GEM_CREATE(%zu): %s", size, strerror(errno));
     }
-    if (MI_GFX_Open() != 0) {
-        MI_SYS_Exit();
-        return SDL_SetError("chutney: MI_GFX_Open failed");
+    SDL_zero(md);
+    md.handle = cr.handle;
+    if (CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_MODE_MAP_DUMB, &md) == 0) {
+        map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, CHUTNEY_fd, md.offset);
     }
-    dd->mi_ok = true;
+    if (map == MAP_FAILED) {
+        struct drm_gem_close gc = { cr.handle, 0 };
+        SDL_SetError("chutney: mmap of a buffer: %s", strerror(errno));
+        (void)CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        return false;
+    }
+    buf->handle = cr.handle;
+    buf->map = map;
+    buf->size = size;
     return true;
+}
+
+/* The kernel keeps the pages until the engine's work on them is done. */
+void CHUTNEY_FreeBuffer(CHUTNEY_Buffer *buf)
+{
+    if (buf->handle) {
+        struct drm_gem_close gc = { buf->handle, 0 };
+        munmap(buf->map, buf->size);
+        if (CHUTNEY_fd >= 0) {
+            (void)CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        }
+        SDL_zerop(buf);
+    }
+}
+
+void CHUTNEY_SyncBuffer(Uint32 handle, Uint32 flags)
+{
+    struct drm_chutney_gem_sync sync = { handle, flags };
+    (void)CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_CHUTNEY_GEM_SYNC, &sync);
+}
+
+bool CHUTNEY_Blit(struct drm_chutney_ge_blit *blit)
+{
+    return CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_CHUTNEY_GE_BLIT, blit) == 0;
+}
+
+bool CHUTNEY_Fill(struct drm_chutney_ge_fill *fill)
+{
+    return CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_CHUTNEY_GE_FILL, fill) == 0;
+}
+
+void CHUTNEY_Wait(Uint16 fence, bool all)
+{
+    struct drm_chutney_ge_wait wait = { fence, all };
+    static int logged;
+
+    if (CHUTNEY_Ioctl(CHUTNEY_fd, DRM_IOCTL_CHUTNEY_GE_WAIT, &wait) < 0 && logged < 3) {
+        logged++;
+        SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "chutney: GE_WAIT %u%s: %s", fence, all ? " (all)" : "", strerror(errno));
+    }
 }
 
 static void CHUTNEY_FreeWindowSurface(SDL_WindowData *wd)
 {
     if (wd->surface) {
-        void *vir = wd->surface->pixels;
         SDL_DestroySurface(wd->surface);   /* SDL_CreateSurfaceFrom: pixels stay ours */
         wd->surface = NULL;
-        MI_SYS_Munmap(vir, wd->size);
-        MI_SYS_MMA_Free(wd->phy);
+        CHUTNEY_FreeBuffer(&wd->buf);
     }
 }
 
 /* Cached mapping: the app reads back what it draws (blending, dirty-rect
- * updates), which is slow on uncached memory. Present flushes it. */
+ * updates), which is slow on uncached memory. Present cleans it. */
 static bool CHUTNEY_AllocWindowSurface(SDL_WindowData *wd, int w, int h)
 {
     int pitch = w * 4;
-    MI_U32 size = ((MI_U32)pitch * (MI_U32)h + 4095) & ~4095U;
-    void *vir;
+    size_t size = ((size_t)pitch * (size_t)h + 4095) & ~(size_t)4095;
 
-    if (MI_SYS_MMA_Alloc(NULL, size, &wd->phy) != 0) {
-        return SDL_SetError("chutney: MI_SYS_MMA_Alloc(%u) failed", size);
-    }
-    if (MI_SYS_Mmap(wd->phy, size, &vir, TRUE) != 0) {
-        MI_SYS_MMA_Free(wd->phy);
-        return SDL_SetError("chutney: MI_SYS_Mmap failed");
-    }
-    wd->surface = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_XRGB8888, vir, pitch);
-    if (!wd->surface) {
-        MI_SYS_Munmap(vir, size);
-        MI_SYS_MMA_Free(wd->phy);
+    if (!CHUTNEY_AllocBuffer(size, &wd->buf)) {
         return false;
     }
-    wd->size = size;
+    wd->surface = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_XRGB8888, wd->buf.map, pitch);
+    if (!wd->surface) {
+        CHUTNEY_FreeBuffer(&wd->buf);
+        return false;
+    }
     return true;
+}
+
+static struct drm_chutney_ge_surface CHUTNEY_PageSurface(SDL_VideoData *dd, const SDL_ChutneyPage *p)
+{
+    struct drm_chutney_ge_surface s;
+
+    SDL_zero(s);
+    s.handle = p->handle;
+    s.format = DRM_FORMAT_XRGB8888;
+    s.width = dd->mode.hdisplay;
+    s.height = dd->mode.vdisplay;
+    s.pitch = p->pitch;
+    return s;
 }
 
 /* The CPU's writes to a write-combined page, in memory before the display
@@ -399,7 +452,7 @@ static int SDLCALL CHUTNEY_FlipThread(void *arg)
     for (;;) {
         unsigned page;
         bool fenced;
-        MI_U16 fence;
+        Uint16 fence;
 
         SDL_LockMutex(dd->flip_lock);
         while (!dd->flip_quit && dd->taken == dd->queued) {
@@ -428,7 +481,7 @@ static int SDLCALL CHUTNEY_FlipThread(void *arg)
         SDL_UnlockMutex(dd->flip_lock);
 
         if (fenced) {
-            MI_GFX_WaitAllDone(FALSE, fence);
+            CHUTNEY_Wait(fence, false);
         }
         (void)CHUTNEY_Show(dd, &dd->page[page]);
         if (!dd->flip_pending) {
@@ -477,7 +530,7 @@ static void CHUTNEY_StopFlipper(SDL_VideoData *dd)
 /* The back page to the flip thread, up once the engine is done with it;
    back moves on, and this returns once the page it moved to is free (the
    present before this one is on screen). */
-static void CHUTNEY_Queue(SDL_VideoData *dd, bool fenced, MI_U16 fence)
+static void CHUTNEY_Queue(SDL_VideoData *dd, bool fenced, Uint16 fence)
 {
     SDL_LockMutex(dd->flip_lock);
     while (dd->taken != dd->queued) {
@@ -496,15 +549,12 @@ static void CHUTNEY_Queue(SDL_VideoData *dd, bool fenced, MI_U16 fence)
 }
 
 /* A window of another size than the mode: the engine scales (and turns) its
- * MMA surface into the back page, which then goes up. */
+ * buffer into the back page, which then goes up. */
 static void CHUTNEY_Present(SDL_VideoData *dd, SDL_WindowData *wd)
 {
     SDL_Surface *s = wd->surface;
     SDL_ChutneyPage *p = &dd->page[dd->back];
-    MI_GFX_Surface_t src, dst;
-    MI_GFX_Rect_t srt, drt;
-    MI_GFX_Opt_t opt;
-    MI_U16 fence = 0;
+    struct drm_chutney_ge_blit b;
     static int logged;
 
     if (logged < 3) {
@@ -513,29 +563,26 @@ static void CHUTNEY_Present(SDL_VideoData *dd, SDL_WindowData *wd)
                     s->w, s->h, s->pitch, dd->mode.hdisplay, dd->mode.vdisplay, p->fb_id, (int)dd->rotate);
     }
 
-    MI_SYS_FlushInvCache(s->pixels, (MI_U32)s->pitch * (MI_U32)s->h);
+    CHUTNEY_SyncBuffer(wd->buf.handle, CHUTNEY_SYNC_CLEAN);
 
-    SDL_zero(src); SDL_zero(dst); SDL_zero(opt);
-    src.phyAddr = wd->phy;
-    src.eColorFmt = E_MI_GFX_FMT_ARGB8888;
-    src.u32Width = s->w;
-    src.u32Height = s->h;
-    src.u32Stride = s->pitch;
-    srt.s32Xpos = 0; srt.s32Ypos = 0; srt.u32Width = s->w; srt.u32Height = s->h;
-
-    dst.phyAddr = p->miu;
-    dst.eColorFmt = E_MI_GFX_FMT_ARGB8888;
-    dst.u32Width = dd->mode.hdisplay;
-    dst.u32Height = dd->mode.vdisplay;
-    dst.u32Stride = p->pitch;
-    drt.s32Xpos = 0; drt.s32Ypos = 0; drt.u32Width = dst.u32Width; drt.u32Height = dst.u32Height;
-
-    opt.eSrcDfbBldOp = E_MI_GFX_DFB_BLD_ONE;
-    opt.eRotate = dd->rotate;
+    SDL_zero(b);
+    b.src.handle = wd->buf.handle;
+    b.src.format = DRM_FORMAT_XRGB8888;
+    b.src.width = s->w;
+    b.src.height = s->h;
+    b.src.pitch = s->pitch;
+    b.src_rect.w = s->w;
+    b.src_rect.h = s->h;
+    b.dst = CHUTNEY_PageSurface(dd, p);
+    b.dst_rect.w = dd->mode.hdisplay;
+    b.dst_rect.h = dd->mode.vdisplay;
+    b.src_blend = CHUTNEY_GE_BLD_ONE;
+    b.dst_blend = CHUTNEY_GE_BLD_ZERO;
+    b.rotate = dd->rotate;
 
     /* The app draws into the blit source as soon as we return */
-    if (MI_GFX_BitBlit(&src, &srt, &dst, &drt, &opt, &fence) == 0) {
-        MI_GFX_WaitAllDone(TRUE, fence);
+    if (CHUTNEY_Blit(&b)) {
+        CHUTNEY_Wait((Uint16)b.fence, false);
     }
     CHUTNEY_Queue(dd, false, 0);
 }
@@ -543,33 +590,32 @@ static void CHUTNEY_Present(SDL_VideoData *dd, SDL_WindowData *wd)
 /* The engine copies rects of page from into page to, both the mode's size. */
 static void CHUTNEY_CopyRects(SDL_VideoData *dd, SDL_ChutneyPage *from, SDL_ChutneyPage *to, const SDL_Rect *rects, int numrects)
 {
-    MI_GFX_Surface_t src, dst;
-    MI_GFX_Opt_t opt;
-    MI_U16 fence = 0;
+    struct drm_chutney_ge_blit b;
+    bool queued = false;
+    Uint16 fence = 0;
     int i;
 
-    SDL_zero(src); SDL_zero(dst); SDL_zero(opt);
-    src.phyAddr = from->miu;
-    src.eColorFmt = E_MI_GFX_FMT_ARGB8888;
-    src.u32Width = dd->mode.hdisplay;
-    src.u32Height = dd->mode.vdisplay;
-    src.u32Stride = from->pitch;
-    dst = src;
-    dst.phyAddr = to->miu;
-    dst.u32Stride = to->pitch;
-    opt.eSrcDfbBldOp = E_MI_GFX_DFB_BLD_ONE;
-    opt.eRotate = E_MI_GFX_ROTATE_0;
+    SDL_zero(b);
+    b.src = CHUTNEY_PageSurface(dd, from);
+    b.dst = CHUTNEY_PageSurface(dd, to);
+    b.src_blend = CHUTNEY_GE_BLD_ONE;
+    b.dst_blend = CHUTNEY_GE_BLD_ZERO;
     for (i = 0; i < numrects; i++) {
         SDL_Rect r, all = { 0, 0, (int)dd->mode.hdisplay, (int)dd->mode.vdisplay };
-        MI_GFX_Rect_t rt;
         if (!SDL_GetRectIntersection(&rects[i], &all, &r)) {
             continue;
         }
-        rt.s32Xpos = r.x; rt.s32Ypos = r.y; rt.u32Width = r.w; rt.u32Height = r.h;
-        (void)MI_GFX_BitBlit(&src, &rt, &dst, &rt, &opt, &fence);
+        b.src_rect.x = b.dst_rect.x = r.x;
+        b.src_rect.y = b.dst_rect.y = r.y;
+        b.src_rect.w = b.dst_rect.w = r.w;
+        b.src_rect.h = b.dst_rect.h = r.h;
+        if (CHUTNEY_Blit(&b)) {
+            queued = true;
+            fence = (Uint16)b.fence;
+        }
     }
-    if (fence) {
-        MI_GFX_WaitAllDone(TRUE, fence);
+    if (queued) {
+        CHUTNEY_Wait(fence, false);
     }
 }
 
@@ -616,17 +662,16 @@ static bool CHUTNEY_VideoInit(SDL_VideoDevice *_this)
     SDL_DisplayMode mode;
     const char *rot = SDL_GetHint(CHUTNEY_HINT_ROTATION);
 
-    if (!CHUTNEY_OpenCard(dd) || !CHUTNEY_InitMI(dd)) {
+    if (!CHUTNEY_OpenCard(dd)) {
         return false;
     }
     if (!CHUTNEY_StartFlipper(dd)) {
         return SDL_SetError("chutney: no flip thread: %s", SDL_GetError());
     }
-    dd->rotate = E_MI_GFX_ROTATE_0;
+    dd->rotate = 0;
     if (rot) {
         int deg = SDL_atoi(rot);
-        dd->rotate = deg == 90 ? E_MI_GFX_ROTATE_90 : deg == 180 ? E_MI_GFX_ROTATE_180 :
-                     deg == 270 ? E_MI_GFX_ROTATE_270 : E_MI_GFX_ROTATE_0;
+        dd->rotate = (deg == 90 || deg == 180 || deg == 270) ? (Uint32)deg / 90 : 0;
     }
 
     /* SDL backs window surfaces with the first non-software renderer it
@@ -656,11 +701,6 @@ static void CHUTNEY_VideoQuit(SDL_VideoDevice *_this)
     SDL_EVDEV_Quit();
 #endif
     CHUTNEY_StopFlipper(dd);   /* it waits on the engine */
-    if (dd->mi_ok) {
-        MI_GFX_Close();
-        MI_SYS_Exit();
-        dd->mi_ok = false;
-    }
     CHUTNEY_CloseCard(dd);
 }
 
@@ -749,7 +789,7 @@ static bool CHUTNEY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *
     return true;
 }
 
-bool CHUTNEY_GetFramebufferAddress(SDL_Window *window, const void *pixels, MI_PHY *phy, bool *cached)
+bool CHUTNEY_GetFramebuffer(SDL_Window *window, const void *pixels, Uint32 *handle, bool *cached)
 {
     SDL_VideoDevice *_this = SDL_GetVideoDevice();
     SDL_VideoData *dd;
@@ -763,20 +803,20 @@ bool CHUTNEY_GetFramebufferAddress(SDL_Window *window, const void *pixels, MI_PH
     if (wd->direct) {
         for (i = 0; i < SDL_arraysize(dd->page); i++) {
             if (dd->page[i].map == pixels) {
-                *phy = dd->page[i].miu;
+                *handle = dd->page[i].handle;
                 *cached = false;
                 return true;
             }
         }
     } else if (wd->surface && wd->surface->pixels == pixels) {
-        *phy = wd->phy;
+        *handle = wd->buf.handle;
         *cached = true;
         return true;
     }
     return false;
 }
 
-void CHUTNEY_SetPresentFence(SDL_Window *window, MI_U16 fence)
+void CHUTNEY_SetPresentFence(SDL_Window *window, Uint16 fence)
 {
     SDL_WindowData *wd = window->internal;
 
@@ -852,7 +892,7 @@ static SDL_VideoDevice *CHUTNEY_CreateDevice(void)
 }
 
 VideoBootStrap CHUTNEY_bootstrap = {
-    CHUTNEY_DRIVER_NAME, "chutney_drm KMS + SigmaStar MI GFX",
+    CHUTNEY_DRIVER_NAME, "chutney_drm KMS + 2D engine",
     CHUTNEY_CreateDevice,
     NULL,
     false

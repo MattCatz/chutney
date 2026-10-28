@@ -135,18 +135,14 @@ let
       insmod $M/$m.ko "$@" || { log "$m failed"; echo "load-modules: $m failed" >&2; return 1; }
     }
     for m in msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do load $m; done
+    # no mi_gfx: chutney_drm drives the 2D engine, and mi_gfx's first open
+    # would take it back
     load mi_common || rc=1
-    major=$(awk '$2 == "mi" { print $1 }' /proc/devices)
-    minor=0
-    for m in mi_sys mi_gfx; do
-      if [ $m = mi_sys ]; then
-        load $m cmdQBufSize=128 logBufSize=0 || { rc=1; continue; }
-      else
-        load $m || continue
-      fi
-      mknod /dev/$m c $major $minor
-      minor=$((minor + 1))
-    done
+    if load mi_sys cmdQBufSize=128 logBufSize=0; then
+      mknod /dev/mi_sys c $(awk '$2 == "mi" { print $1 }' /proc/devices) 0
+    else
+      rc=1
+    fi
     mknod /dev/mi_poll c $(awk '$2 == "mi_poll" { print $1 }' /proc/devices) 0
     log chutney_snd
     insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko || { log "chutney_snd failed"; echo "load-modules: chutney_snd failed" >&2; rc=1; }
