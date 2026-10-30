@@ -1,0 +1,333 @@
+--- a/video.cc	2026-10-29 18:19:56
++++ b/video.cc	2026-10-29 18:57:08
+@@ -120,7 +120,8 @@
+   FULLCOLOR,  // Regular rendering, output a 16 bit color
+   INDXCOLOR,  // Rendering to indexed color, so we can later apply dark/bright
+   STCKCOLOR,  // Stacks two indexed pixels (+flags) to apply blending
+-  PIXCOPY     // Special mode used for sprites, to allow for obj-window drawing
++  PIXCOPY,    // Special mode used for sprites, to allow for obj-window drawing
++  OBJBUF      // Sprites into objbuf, with the hardware's OBJ-to-OBJ priority rule
+ } rendtype;
+ 
+ s32 affine_reference_x[2];
+@@ -960,7 +961,34 @@
+ static u8 obj_priority_list[5][160][128];
+ static u8 obj_priority_count[5][160];
+ static u8 obj_alpha_count[160];
++// Rows where a lower-index object has a worse priority than a later one it
++// overlaps. Only these can differ from drawing objects per priority, so only
++// these take objbuf.
++static u8 obj_promote[160];
++// Screen span [lo, hi) of each row's objects, per priority. An objbuf pixel
++// at priority p lies inside a priority-p object, so these bound its scans.
++static u8 obj_span[160][4][2];
++
++// The line's objects merged as the hardware does it, in OBJBUF format:
++// INDXCOLOR pixel and flags in bits 0-11, priority in bits 12-13.
++static u32 objbuf[240];
++static bool objbuf_ready;
+ 
++// Hardware OBJ line buffer rule, objects visited in OAM order: a pixel is
++// taken over only by an object of strictly better priority, and if that
++// object is transparent there it keeps its colour but takes the object's
++// priority and ST flag. Golden Sun hides sprites behind BGs this way, so
++// transparent pixels must reach this function.
++static inline void objbuf_px(u32 *dst, u32 pval, u32 px_attr) {
++  u32 cur = *dst;
++  if (!(cur & 0x100)) {
++    if (pval)
++      *dst = pval | px_attr;
++  }
++  else if ((px_attr & 0x3000) < (cur & 0x3000))
++    *dst = pval ? (pval | px_attr) : ((cur & ~0x3800) | (px_attr & 0x3800));
++}
++
+ typedef struct {
+   s32 obj_x, obj_y;
+   s32 obj_w, obj_h;
+@@ -986,7 +1014,9 @@
+       u32 sel = hflip ? (7-i) : i;
+       u8 pval = tile_ptr[sel];
+       // Alhpa mode stacks previous value
+-      if (pval) {
++      if (rdtype == OBJBUF)
++        objbuf_px((u32*)dest_ptr, pval, px_attr);
++      else if (pval) {
+         if (rdtype == FULLCOLOR)
+           *dest_ptr = pal[pval];
+         else if (rdtype == INDXCOLOR)
+@@ -1010,7 +1040,9 @@
+       u32 seln = hflip ? ((i & 1) ^ 1) : (i & 1);
+       u8 pval = (tile_ptr[selb] >> (seln * 4)) & 0xF;
+       const u16 *subpal = &pal[palette];
+-      if (pval) {
++      if (rdtype == OBJBUF)
++        objbuf_px((u32*)dest_ptr, pval, px_attr);
++      else if (pval) {
+         if (rdtype == FULLCOLOR)
+           *dest_ptr = subpal[pval];
+         else if (rdtype == INDXCOLOR)
+@@ -1042,7 +1074,9 @@
+       if (tilepix) {
+         for (u32 i = 0; i < 4; i++, dest_ptr++) {
+           u8 pval = hflip ? (tilepix >> (24 - i*8)) : (tilepix >> (i*8));
+-          if (pval) {
++          if (rdtype == OBJBUF)
++            objbuf_px((u32*)dest_ptr, pval, px_attr);
++          else if (pval) {
+             if (rdtype == FULLCOLOR)
+               *dest_ptr = pal[pval];
+             else if (rdtype == INDXCOLOR)
+@@ -1057,6 +1091,9 @@
+               *dest_ptr = dest_ptr[240];
+           }
+         }
++      } else if (rdtype == OBJBUF) {
++        for (u32 i = 0; i < 4; i++, dest_ptr++)
++          objbuf_px((u32*)dest_ptr, 0, px_attr);
+       } else
+         dest_ptr += 4;
+     }
+@@ -1066,7 +1103,9 @@
+       for (u32 i = 0; i < 8; i++, dest_ptr++) {
+         u8 pval = (hflip ? (tilepix >> ((7-i)*4)) : (tilepix >> (i*4))) & 0xF;
+         const u16 *subpal = &pal[palette];
+-        if (pval) {
++        if (rdtype == OBJBUF)
++          objbuf_px((u32*)dest_ptr, pval, px_attr);
++        else if (pval) {
+           if (rdtype == FULLCOLOR)
+             *dest_ptr = subpal[pval];
+           else if (rdtype == INDXCOLOR)
+@@ -1081,6 +1120,9 @@
+             *dest_ptr = dest_ptr[240];
+         }
+       }
++    } else if (rdtype == OBJBUF) {
++      for (u32 i = 0; i < 8; i++, dest_ptr++)
++        objbuf_px((u32*)dest_ptr, 0, px_attr);
+     }
+   }
+ }
+@@ -1183,7 +1225,9 @@
+ 
+     // Write the pixel value as required
+     const u16 *subpal = &pal[palette];
+-    if (pval) {
++    if (rdtype == OBJBUF)
++      objbuf_px((u32*)dst_ptr, pval, px_attr);
++    else if (pval) {
+       if (rdtype == FULLCOLOR)
+         *dst_ptr = is8bpp ? pal[pval] : subpal[pval];
+       else if (rdtype == INDXCOLOR)
+@@ -1303,7 +1347,9 @@
+     }
+ 
+     // Render the pixel value
+-    if (pixval) {
++    if (rdtype == OBJBUF)
++      objbuf_px((u32*)dst_ptr, pixval, px_attr);
++    else if (pixval) {
+       if (rdtype == FULLCOLOR)
+         *dst_ptr = palptr[pixval | palette];
+       else if (rdtype == INDXCOLOR)
+@@ -1414,22 +1460,11 @@
+   }
+ }
+ 
+-// Renders objects on a scanline for a given priority.
+-// This function assumes that order_obj has been called to prepare the objects.
++// xcomb is added to the combine flags (OBJBUF passes the priority there).
+ template <typename stype, rendtype rdtype>
+-void render_scanline_objs(
+-  u32 priority, u32 start, u32 end, void *raw_ptr, const u16* palptr
++static void render_obj_entry(
++  u32 objoff, u32 xcomb, u32 start, u32 end, stype *scanline, const u16* palptr
+ ) {
+-  stype *scanline = (stype*)raw_ptr;
+-  s32 vcount = read_ioreg(REG_VCOUNT);
+-  s32 objn;
+-  u32 objcnt = obj_priority_count[priority][vcount];
+-  u8 *objlist = obj_priority_list[priority][vcount];
+-
+-  // Render all the visible objects for this priority (back to front)
+-  for (objn = objcnt-1; objn >= 0; objn--) {
+-    // Objects in the list are pre-filtered and sorted in the appropriate order
+-    u32 objoff = objlist[objn];
+     const t_oam *oamentry = &((t_oam*)oam_ram)[objoff];
+ 
+     u16 obj_attr0 = eswap16(oamentry->attr0);
+@@ -1453,7 +1488,7 @@
+ 
+     // The object could be out of the window, check and skip.
+     if (obji.obj_x >= (signed)end || obji.obj_x + obj_maxw <= (signed)start)
+-      continue;
++      return;
+ 
+     // ST-OBJs force 1st target bit (forced blending)
+     bool forcebld = is_trans && rdtype != FULLCOLOR;
+@@ -1478,7 +1513,7 @@
+     // Calculate combine masks. These store 2 bits of info: 1st and 2nd target.
+     // If set, the current pixel belongs to a layer that is 1st or 2nd target.
+     // For ST-objs, we set an extra bit, for later blending.
+-    u32 pxcomb = (forcebld ? 0x800 : 0) | color_flags(4);
++    u32 pxcomb = (forcebld ? 0x800 : 0) | color_flags(4) | xcomb;
+ 
+     bool emosaic = (obj_attr0 & 0x1000) != 0;
+     bool is_8bpp = (obj_attr0 & 0x2000) != 0;
+@@ -1500,11 +1535,112 @@
+       else
+         render_sprite<stype, rdtype, false, false>(
+           &obji, is_affine, start, end, scanline, pxcomb, palptr);
++    }
++}
++
++// Fills objbuf from the whole line's objects in OAM order (see objbuf_px).
++// The per-priority lists are each in OAM order, so they are merged.
++static void build_objbuf(u32 vcount) {
++  u32 pos[4] = { 0, 0, 0, 0 };
++  u32 lo = 240, hi = 0;
++
++  for (u32 p = 0; p < 4; p++) {
++    if (obj_span[vcount][p][0] < obj_span[vcount][p][1]) {
++      lo = MIN(lo, obj_span[vcount][p][0]);
++      hi = MAX(hi, obj_span[vcount][p][1]);
++    }
++  }
++  if (lo < hi)
++    memset(&objbuf[lo], 0, (hi - lo) * sizeof(u32));
++  for (;;) {
++    u32 prio = 4, objoff = 128;
++    for (u32 p = 0; p < 4; p++) {
++      if (pos[p] < obj_priority_count[p][vcount] &&
++          obj_priority_list[p][vcount][pos[p]] < objoff) {
++        prio = p;
++        objoff = obj_priority_list[p][vcount][pos[p]];
++      }
+     }
++    if (prio == 4)
++      break;
++    pos[prio]++;
++    render_obj_entry<u32, OBJBUF>(objoff, prio << 12, 0, 240, objbuf,
++                                  &palette_ram_converted[0x100]);
+   }
++  objbuf_ready = true;
+ }
+ 
++template <typename stype, rendtype rdtype>
++static void composite_objbuf(u32 priority, u32 start, u32 end, stype *scanline) {
++  const u16 *pal = &palette_ram_converted[0x100];
++  u32 vcount = read_ioreg(REG_VCOUNT);
+ 
++  if (!objbuf_ready)
++    build_objbuf(vcount);
++
++  start = MAX(start, (u32)obj_span[vcount][priority][0]);
++  end   = MIN(end,   (u32)obj_span[vcount][priority][1]);
++
++  for (u32 i = start; i < end; i++) {
++    u32 px = objbuf[i];
++    if (!(px & 0x100) || ((px >> 12) & 3) != priority)
++      continue;
++
++    u32 attr = px & 0xFFF;
++    if (rdtype == FULLCOLOR)
++      scanline[i] = pal[attr & 0xFF];
++    else if (rdtype == INDXCOLOR)
++      scanline[i] = attr;
++    else if (rdtype == STCKCOLOR) {
++      if (scanline[i] & 0x100)
++        scanline[i] = attr | (scanline[i] & 0xFFFF0000);
++      else
++        scanline[i] = attr | (scanline[i] << 16);
++    }
++  }
++}
++
++// Renders objects on a scanline for a given priority.
++// This function assumes that order_obj has been called to prepare the objects.
++template <typename stype, rendtype rdtype>
++void render_scanline_objs(
++  u32 priority, u32 start, u32 end, void *raw_ptr, const u16* palptr
++) {
++  stype *scanline = (stype*)raw_ptr;
++  s32 vcount = read_ioreg(REG_VCOUNT);
++  s32 objn;
++  u32 objcnt = obj_priority_count[priority][vcount];
++  u8 *objlist = obj_priority_list[priority][vcount];
++
++  if (rdtype != PIXCOPY && priority < 4 && obj_promote[vcount]) {
++    composite_objbuf<stype, rdtype>(priority, start, end, scanline);
++    return;
++  }
++
++  // Render all the visible objects for this priority (back to front)
++  for (objn = objcnt-1; objn >= 0; objn--)
++    render_obj_entry<stype, rdtype>(objlist[objn], 0, start, end, scanline, palptr);
++}
++
++
++// Records an object's span on a row, and flags the row if the object overlaps
++// a worse-priority (so lower-index) object already there.
++static inline void note_obj_span(u32 row, u32 prio, u32 startx, u32 endx) {
++  u8 (*span)[2] = obj_span[row];
++
++  for (u32 p = prio + 1; p < 4; p++)
++    if (span[p][0] < endx && span[p][1] > startx)
++      obj_promote[row] = 1;
++
++  if (span[prio][0] >= span[prio][1]) {   // First object at this priority
++    span[prio][0] = startx;
++    span[prio][1] = endx;
++  } else {
++    span[prio][0] = MIN(span[prio][0], startx);
++    span[prio][1] = MAX(span[prio][1], endx);
++  }
++}
++
+ // Goes through the object list in the OAM (from #127 to #0) and adds objects
+ // into a sorted list by priority for the current row.
+ // Invisible objects are discarded. ST-objects are flagged. Cycle counting is
+@@ -1524,6 +1660,8 @@
+   memset(obj_priority_count, 0, sizeof(obj_priority_count));
+   memset(obj_alpha_count, 0, sizeof(obj_alpha_count));
+   memset(rend_cycles, 0, sizeof(rend_cycles));
++  memset(obj_promote, 0, sizeof(obj_promote));
++  memset(obj_span, 0, sizeof(obj_span));
+ 
+   for(obj_num = 0; obj_num < 128; obj_num++)
+   {
+@@ -1572,6 +1710,8 @@
+       {
+         u32 obj_priority = (obj_attr2 >> 10) & 0x03;
+         bool is_affine = obj_attr0 & 0x100;
++        u32 startx = MAX(obj_x, 0);
++        u32 endx   = MIN(obj_x + obj_width, 240);
+         // Clip Y coord and height to the 0..159 interval
+         u32 starty = MAX(obj_y, 0);
+         u32 endy   = MIN(obj_y + obj_height, 160);
+@@ -1590,6 +1730,7 @@
+               rend_cycles[row] += cyccnt;
+               // Mark the row as having semi-transparent objects
+               obj_alpha_count[row] = 1;
++              note_obj_span(row, obj_priority, startx, endx);
+             }
+           }
+           break;
+@@ -1605,6 +1746,8 @@
+               obj_priority_list[obj_priority][row][cur_cnt] = obj_num;
+               obj_priority_count[obj_priority][row] = cur_cnt + 1;
+               rend_cycles[row] += cyccnt;
++              if (obj_priority < 4)   // Not OBJ-window
++                note_obj_span(row, obj_priority, startx, endx);
+             }
+           }
+           break;
+@@ -2302,6 +2445,7 @@
+   }
+ 
+   order_layers((dispcnt >> 8) & active_layers[video_mode], vcount);
++  objbuf_ready = false;
+ 
+   // If the screen is in in forced blank draw pure white.
+   if(dispcnt & 0x80)

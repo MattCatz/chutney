@@ -61,6 +61,7 @@ in
     patches = [
       ./gpsp-mmap.patch
       ./gpsp-smc-invalidate.patch  # a write into RAM code kills only the blocks it hits
+      ./gpsp-obj-priority.patch    # the hardware's OBJ-to-OBJ priority (Golden Sun's carpet)
     ];
   };
   gw                  = core "gw" {};
