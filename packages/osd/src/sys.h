@@ -49,6 +49,7 @@ void sys_set_brightness(int level);   /* 0-10 */
 void sys_rumble(int ms);              /* scaled by cfg.vibration; 0 does nothing */
 void sys_cpu_clock(int delta_mhz, char *out, size_t size);   /* the cpuclock applet; out: the result or an error */
 int sys_battery(bool *charging);      /* percent, from axp_test */
+bool sys_battery_power(int *mv, int *ma);   /* battery voltage and discharge current, from the AXP */
 void sys_device_init(void);           /* the AXP's 10 s hard power-off */
 
 enum sys_state { STATE_UNKNOWN, STATE_MAINUI, STATE_GAME, STATE_APP, STATE_DRASTIC, STATE_ADVMENU };

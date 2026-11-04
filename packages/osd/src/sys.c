@@ -550,6 +550,26 @@ int sys_battery(bool *charging)
     return percent;
 }
 
+/* AXP registers 0x78-0x7d in one read: battery voltage, charge current,
+ * discharge current, 12 bits each (the high byte, then the low nibble),
+ * 1.1 mV and 1 mA a step. On USB the system runs off VBUS, which the AXP223
+ * does not measure: the discharge current reads 0 there. */
+bool sys_battery_power(int *mv, int *ma)
+{
+    static int fd = -1;
+    if (fd < 0 && (fd = open("/dev/i2c-1", O_RDWR)) < 0)
+        return false;
+    unsigned char reg = 0x78, b[6];
+    struct i2c_msg rd[2] = {{.addr = 0x34, .flags = 0, .len = 1, .buf = &reg},
+                            {.addr = 0x34, .flags = I2C_M_RD, .len = sizeof(b), .buf = b}};
+    struct i2c_rdwr_ioctl_data rdd = {.msgs = rd, .nmsgs = 2};
+    if (ioctl(fd, I2C_RDWR, &rdd) < 0)
+        return false;
+    *mv = ((b[0] << 4) | (b[1] & 0xf)) * 11 / 10;
+    *ma = (b[4] << 4) | (b[5] & 0xf);
+    return true;
+}
+
 /* AXP register 0x36: power key off time to its longest, 10 s */
 void sys_device_init(void)
 {

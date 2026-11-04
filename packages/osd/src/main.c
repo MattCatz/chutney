@@ -184,6 +184,7 @@ int main(void)
         screen_tick();
         screen_present();
     }
+    battery_close();
     input_close();
     return 0;
 }
