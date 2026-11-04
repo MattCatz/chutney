@@ -3,7 +3,7 @@
 #   <result-dir>  output of `nix-build -A all` (a symlinkJoin of kernel image,
 #                 store tarball and device files)
 #   <card>        a local mount of the card's FAT partition, or user@host for
-#                 the running unit (files go over ssh; dropbear has no scp)
+#                 the running unit (files go over scp)
 #   --carve       also drop nix-seed/carve: on its next boot the unit carves
 #                 the store partition off the end of the card (one reboot)
 #   --no-fw       leave miyoo354_fw.img (kernel, and the rootfs when built
@@ -49,16 +49,21 @@ fi
 [ ${#files[@]} -gt 0 ] || { echo "nothing to copy" >&2; exit 1; }
 
 if [[ $card == *@* ]]; then
-  ssh=(ssh -o LogLevel=ERROR)
-  [ -n "${SSHPASS:-}" ] && ssh=(sshpass -e "${ssh[@]}")
+  dirs= modes=
+  for f in "${files[@]}"; do IFS=: read -r src dst mode <<<"$f"
+    dirs+=" /mnt/SDCARD/$(dirname "$dst")"
+    modes+="chmod $mode /mnt/SDCARD/$dst && "
+  done
+  ssh -o LogLevel=ERROR "$card" "mkdir -p$dirs"
   for f in "${files[@]}"; do IFS=: read -r src dst mode <<<"$f"
     echo "  -> $dst"
-    "${ssh[@]}" "$card" "mkdir -p /mnt/SDCARD/$(dirname "$dst") && cat > /mnt/SDCARD/$dst && chmod $mode /mnt/SDCARD/$dst" < "$res/$src"
+    scp -q -o LogLevel=ERROR "$res/$src" "$card:/mnt/SDCARD/$dst"
   done
-  [ $carve = 1 ] && "${ssh[@]}" "$card" "touch /mnt/SDCARD/nix-seed/carve"
-  [ $store = 1 ] && "${ssh[@]}" "$card" "cd /mnt/SDCARD/.tmp_update && cp bootstrap-runtime.sh runtime.sh"
+  post=$modes
+  [ $carve = 1 ] && post+="touch /mnt/SDCARD/nix-seed/carve && "
+  [ $store = 1 ] && post+="cp /mnt/SDCARD/.tmp_update/bootstrap-runtime.sh /mnt/SDCARD/.tmp_update/runtime.sh && "
   sums=; [ $fw = 1 ] && sums+=" /mnt/SDCARD/miyoo354_fw.img"; [ $store = 1 ] && sums+=" /mnt/SDCARD/nix-seed/outputs.tar.gz"
-  "${ssh[@]}" "$card" "sync; md5sum$sums"
+  ssh -o LogLevel=ERROR "$card" "${post}sync && md5sum$sums"
 else
   [ -d "$card/.tmp_update" ] || { echo "$card does not look like an Onion card" >&2; exit 1; }
   for f in "${files[@]}"; do IFS=: read -r src dst mode <<<"$f"

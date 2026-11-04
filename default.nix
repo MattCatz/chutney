@@ -87,8 +87,22 @@ let
 
   # Programs Onion's scripts call that nixpkgs builds, and jsonval (onion/jsonval.sh)
   # over jq in place of the firmware's. dropbear keeps its host keys where
-  # Onion's did, on the card: the rootfs is read-only.
-  dropbear = crossPkgs.dropbear.overrideAttrs (o: {
+  # dropbear keeps its host keys on the card: the rootfs is read-only.
+  # OpenSSH's scp speaks SFTP unless given -O, so dropbear gets OpenSSH's
+  # sftp-server alongside its own scp. Only sftp-server is kept: the rest of
+  # OpenSSH's closure is ~50 MiB, and the binary's built-in PATH names
+  # OpenSSH's bin, so that reference is struck out.
+  openssh = crossPkgs.openssh.override {
+    withFIDO = false; withSecurityKey = false; withPAM = false; withLdns = false;
+  };
+  sftpServer = nativePkgs.runCommand "sftp-server" { nativeBuildInputs = [ nativePkgs.removeReferencesTo ]; } ''
+    install -Dm755 ${openssh}/libexec/sftp-server $out/libexec/sftp-server
+    remove-references-to -t ${openssh} $out/libexec/sftp-server
+  '';
+  dropbear = (crossPkgs.dropbear.override {
+    enableSCP = true;
+    sftpPath = "${sftpServer}/libexec/sftp-server";
+  }).overrideAttrs (o: {
     postPatch = (o.postPatch or "") + ''
       for k in dss rsa ecdsa ed25519; do
         K=$(echo $k | tr a-z A-Z)
@@ -98,6 +112,7 @@ let
   });
   tools = with crossPkgs; [
     [ dropbear "dropbear" ]
+    [ dropbear "scp" ]
     [ (lib.getBin jq) "jq" ]
     [ (lib.getBin sqlite) "sqlite3" ]
     [ iw "iw" ]
