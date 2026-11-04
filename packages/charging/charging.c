@@ -5,10 +5,6 @@
  * lv_lottie in the middle of the screen.
  *
  * The power button: a press turns the screen off and on again; held, it
- * boots (exit 0, with a short rumble). Unplugged, the screen goes off and
- * `shutdown` runs (the charging service's, which flags it to power off).
- * Nothing pressed for 15 s does the same on the Plus; the Mini has no
- * power-off, so it only turns the screen off. The CPU governor is
  * powersave meanwhile, as in the suspend service. */
 #include <lvgl/lvgl.h>
 
@@ -203,7 +199,7 @@ static void snapshot(lv_timer_t *timer)
 int main(void)
 {
     char buf[32], governor[32] = "";
-    bool off = false, screen_on = true, pressed = false;
+    bool off = false, screen_on = true, pressed = false, unplugged = false;
     uint32_t pressed_at = 0;
 
     signal(SIGINT, on_signal);
@@ -266,8 +262,8 @@ int main(void)
         if (now - charge_checked >= CHARGE_MS) {
             charge_checked = now;
             if (!charging()) {
-                off = true;
-                break;
+                unplugged = true;
+                break;   /* boot */
             }
         }
         if (screen_on && now - last_key >= TIMEOUT_MS) {
@@ -288,7 +284,8 @@ int main(void)
     } else {
         if (!screen_on)
             screen_set(true);
-        rumble();
+        if (!unplugged)
+            rumble();
     }
     if (governor[0])
         file_write(GOVERNOR, governor);

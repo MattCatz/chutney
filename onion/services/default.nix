@@ -206,11 +206,6 @@ let
   # waits on the lock this boot transaction holds until the service returns:
   # the shutdown on its PATH only flags it, and the service powers off and
   # fails, which ends the transaction.
-  # reads the power button itself (held: boot). On unplug or display timeout it runs
-  # `shutdown`, whose teardown (s6-rc -bD) waits on the lock this boot
-  # transaction holds until the service returns: the shutdown on its PATH
-  # only flags it, and the service powers off and fails, which ends the
-  # transaction.
   chargingBin = runCommand "charging-bin" { } ''
     mkdir -p $out/bin
     printf '#!${bb}/sh\n${bb}/touch /run/charging-off\n' > $out/bin/shutdown
