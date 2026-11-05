@@ -46,7 +46,7 @@ let
   onion = crossPkgs.callPackage ./onion {
     inherit libmi searchFilterSrc; onionSrc = resolvedOnionSrc; deps = onionDeps;
   };
-  osd = crossPkgs.callPackage ./packages/osd { inherit lvgl onion libmi; onionSrc = resolvedOnionSrc; deps = onionDeps; };
+  osd = crossPkgs.callPackage ./packages/osd { inherit lvgl onion; deps = onionDeps; };
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
   miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { };
   charging = crossPkgs.callPackage ./packages/charging { inherit lvgl; };
@@ -163,8 +163,6 @@ let
   };
 
   # Closure of everything above, as the hook on the unit unpacks it.
-  # profile path for the /nix/profile symlink and the closure's path list,
-  # which is everything the unit's store keeps.
   tarball = crossPkgs.stdenv.mkDerivation {
     name = "chutney-seed";
     nativeBuildInputs = [
@@ -182,6 +180,7 @@ let
       sha256sum $out/outputs.tar.gz | cut -d' ' -f1 | tr -d '\n' > $out/outputs.sha256
       echo -n ${profile} > $out/profile
       cp $closure/store-paths $out/store-paths
+      cp $closure/registration $out/registration
     '';
   };
 
@@ -203,7 +202,7 @@ let
 
   # The repacked rootfs (s6 init) and a QEMU vexpress-a15 that boots it:
   # nix-build -A qemu.run && result/bin/chutney-qemu
-  rootfs = crossPkgs.callPackage ./device/rootfs { kms = chutneyDrm; inherit logo; };
+  rootfs = crossPkgs.pkgsMusl.callPackage ./device/rootfs { kms = chutneyDrm; inherit logo; };
 
   # The SSD202D machine (QEMU.md): the unit's own kernel on modelled hardware.
   # nix-build -A qemu.ssd202d.run && result/bin/chutney-ssd202d
@@ -213,7 +212,7 @@ let
   };
   qemu = rec {
     inherit ssd202d;
-    rootfs = crossPkgs.callPackage ./device/rootfs { console = "ttyAMA0"; };
+    rootfs = crossPkgs.pkgsMusl.callPackage ./device/rootfs { console = "ttyAMA0"; };
     profile = crossPkgs.callPackage ./qemu/store.nix { console = "ttyAMA0"; };
     kernel = nativePkgs.callPackage ./qemu/kernel.nix {};
     card = nativePkgs.callPackage ./qemu/card.nix { inherit profile; };

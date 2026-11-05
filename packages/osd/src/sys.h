@@ -39,9 +39,6 @@ extern sys_settings cfg;
 
 void sys_settings_load(void);
 void sys_settings_save(void);   /* volume, brightness and mute, and the settings_changed flag */
-void sys_shm_init(void);
-void sys_shm_write(void);       /* the settings MainUI shows */
-bool sys_shm_brightness(int *out);   /* MainUI's own change, if any */
 
 void sys_set_volume(int volume);      /* 0-20 on Onion's curve, 0 when muted */
 void sys_volume_boost(int delta);     /* raw steps */

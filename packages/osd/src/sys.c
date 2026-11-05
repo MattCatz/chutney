@@ -20,7 +20,6 @@
 #include <unistd.h>
 
 #include <cjson/cJSON.h>
-#include <shmvar/shmvar.h>
 #include <sqlite3.h>
 
 #include "osd.h"
@@ -380,8 +379,9 @@ void sys_settings_load(void)
     cJSON_Delete(sys);
 }
 
-/* vol and brightness into system.json, mute as its flag; MainUI and the
- * apps reload on settings_changed */
+/* vol and brightness into system.json, mute as its flag, and
+ * settings_changed for the file's other readers. MainUI does not watch the
+ * flag: it reads the file only as it starts */
 void sys_settings_save(void)
 {
     cJSON *sys = json_load(SYSTEM_JSON);
@@ -405,43 +405,6 @@ void sys_settings_save(void)
         cJSON_Delete(sys);
     }
     config_flag_set(".muteVolume", cfg.mute);
-}
-
-static KeyShmInfo shm;
-static bool shm_ready;
-
-void sys_shm_init(void)
-{
-    shm_ready = InitKeyShm(&shm) == 0;
-    sys_shm_write();
-}
-
-void sys_shm_write(void)
-{
-    if (!shm_ready)
-        return;
-    SetKeyShm(&shm, MONITOR_BRIGHTNESS, cfg.brightness);
-    SetKeyShm(&shm, MONITOR_VOLUME, cfg.volume);
-    SetKeyShm(&shm, MONITOR_BGM_VOLUME, cfg.bgm_volume);
-    SetKeyShm(&shm, MONITOR_HIBERNATE_DELAY, cfg.sleep_timer);
-    SetKeyShm(&shm, MONITOR_LUMINATION, cfg.lumination);
-    SetKeyShm(&shm, MONITOR_HUE, cfg.hue);
-    SetKeyShm(&shm, MONITOR_SATURATION, cfg.saturation);
-    SetKeyShm(&shm, MONITOR_CONTRAST, cfg.contrast);
-    SetKeyShm(&shm, MONITOR_KEYMAP, 0);
-    SetKeyShm(&shm, MONITOR_VOLUME_CHANGED, 0);
-    SetKeyShm(&shm, MONITOR_AUDIOFIX, cfg.audiofix);
-}
-
-bool sys_shm_brightness(int *out)
-{
-    if (!shm_ready)
-        return false;
-    int b = GetKeyShm(&shm, MONITOR_BRIGHTNESS);
-    if (b == cfg.brightness || b < 0 || b > 10)
-        return false;
-    *out = b;
-    return true;
 }
 
 /* chutney_snd's volume control: the amplifier's -60..30 dB, as 0..90 */

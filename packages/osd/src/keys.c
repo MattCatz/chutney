@@ -35,7 +35,6 @@ static const int konami[] = {GS_BTN_UP, GS_BTN_UP, GS_BTN_DOWN, GS_BTN_DOWN, GS_
 
 static void settings_changed(void)
 {
-    sys_shm_write();
     st.settings_dirty = true;
     st.settings_at = now_ms();
 }

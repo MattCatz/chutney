@@ -18,10 +18,9 @@
 # The rootfs's /nix/store is the lower store of the card's Nix: a card program
 # built from the same pkgsMusl uses the rootfs's copy of a path, musl's libc.so
 # above all, so every path is kept whole.
-# programs live in a /nix/store of their own (shared glibc), reached through
-# /bin. Everything else comes from the SD store once mount-store is up, except the
-# display: its KMS modules (kms, device/chutney-drm) and mhal.ko sit in
-# /lib/modules and load before the store (services.nix, display).
+# comes from the SD store once mount-store is up, except the display: its KMS
+# modules (kms, device/chutney-drm) and mhal.ko sit in /lib/modules and load
+# before the store (services.nix, display).
 let
   db = callPackage ./services.nix { inherit console; display = kms != null; };
 
@@ -91,20 +90,19 @@ let
 in
 runCommand "chutney-rootfs"
 {
-  nativeBuildInputs = [ buildPackages.squashfsTools buildPackages.openssl maker stdenv.cc.bintools ];
+  nativeBuildInputs = [ buildPackages.squashfsTools buildPackages.openssl maker stdenv.cc.bintools
+    buildPackages.nix buildPackages.sqlite ];
   passthru = { inherit rootPaths db; };
 } ''
   R=$PWD/root
-  mkdir -p $R/nix/store $R/bin $R/sbin $R/etc/s6-rc $R/etc/s6-linux-init $R/proc $R/sys $R/dev $R/run \
+  mkdir -p $R/nix/store $R/nix/.rootfs $R/bin $R/sbin $R/etc/s6-rc $R/etc/s6-linux-init $R/proc $R/sys $R/dev $R/run \
     $R/tmp $R/var $R/root $R/mnt/SDCARD $R/mnt/store $R/config $R/customer $R/appconfigs
 
-  # Runtime parts only: programs and shared libraries, no archives, headers
-  # or glibc's locales and tools.
   while read -r p; do
     d=$R$p; mkdir -p $d
     if [ "$p" = ${db} ]; then cp -a $p/. $d/; continue; fi
-    [ -d $p/bin ] && [ "''${p#*-glibc-}" = "$p" ] && cp -a $p/bin $d/
-    [ -d $p/libexec ] && [ "''${p#*-glibc-}" = "$p" ] && cp -a $p/libexec $d/
+    [ -d $p/bin ] && cp -a $p/bin $d/
+    [ -d $p/libexec ] && cp -a $p/libexec $d/
     if [ -d $p/lib ]; then
       mkdir -p $d/lib
       find $p/lib -maxdepth 1 -name '*.so*' -exec cp -a {} $d/lib/ \;
@@ -124,7 +122,7 @@ runCommand "chutney-rootfs"
   ln -s /etc/s6-linux-init/current/bin/init $R/sbin/init
   ln -s /etc/s6-linux-init/current/bin/init $R/linuxrc   # the unit's bootargs say init=/linuxrc
   ln -s ${db} $R/etc/s6-rc/compiled
-  ln -s /mnt/store/profile $R/nix/profile   # the card's, set by store-seed
+  ln -s /mnt/store/profile $R/nix/profile   # the card's Nix profile (store-seed)
   cp ${./mdev.conf} $R/etc/mdev.conf
   ${lib.optionalString (kms != null) ''
     mkdir -p $R/lib/modules/4.9.84
@@ -140,50 +138,28 @@ runCommand "chutney-rootfs"
   ln -s /appconfigs/resolv.conf $R/etc/resolv.conf
   ln -s /appconfigs/nsswitch.conf $R/etc/nsswitch.conf
 
-  # Keep only what boot can reach, starting from the files outside the store
-  # and the database: absolute store paths to programs, names of /bin
-  # programs in non-ELF files, ELF interpreters and NEEDED libraries. A
-  # program run only through dlopen() or a name built at run time is missed;
-  # nothing on the rootfs does either today.
-  declare -A keep
-  queue=()
-  add() { [ -n "''${keep[$1]:-}" ] || { keep[$1]=1; queue+=("$1"); }; }
-  while read -r f; do add "$f"; done < <(find $R -path $R/nix -prune -o -type f -print; find $R${db} -type f)
-  while [ ''${#queue[@]} -gt 0 ]; do
-    f=''${queue[0]}; queue=("''${queue[@]:1}")
-    if [ -L "$f" ]; then
-      t=$(readlink "$f")
-      case $t in /*) add "$R$t" ;; *) add "$(dirname "$f")/$t" ;; esac
-      continue
-    fi
-    for p in $(grep -aoE '/nix/store/[a-z0-9]{32}-[^/[:space:]"]+/(bin|libexec)/[A-Za-z0-9_.+-]+' "$f" | sort -u); do
-      if [ -e "$R$p" ] || [ -L "$R$p" ]; then add "$R$p"; fi
-    done
-    if isELF "$f"; then
-      interp=$(${stdenv.cc.targetPrefix}readelf -l "$f" | sed -n 's/.*interpreter: \(.*\)]/\1/p')
-      [ -z "$interp" ] || add "$R$interp"
-      dyn=$(${stdenv.cc.targetPrefix}readelf -d "$f")
-      rpath=$(echo "$dyn" | sed -n 's/.*R.*PATH.*\[\(.*\)\]/\1/p' | tr : ' ')
-      for so in $(echo "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
-        hit=
-        for d in $rpath $R/nix/store/*-glibc-*/lib; do
-          case $d in $R/*) ;; *) d=$R$d ;; esac
-          if [ -e "$d/$so" ] || [ -L "$d/$so" ]; then hit=$d/$so; break; fi
-        done
-        [ -n "$hit" ] || { echo "rootfs: $f needs $so, not found" >&2; exit 1; }
-        add "$hit"
-      done
-    else
-      for w in $(tr -c 'A-Za-z0-9_.+-' '\n' < "$f" | sort -u); do
-        if [ -L "$R/bin/$w" ]; then add "$R/bin/$w"; fi
-      done
-    fi
-  done
-  find $R/nix/store -mindepth 2 \( -type f -o -type l \) -not -path "$R${db}/*" | while read -r f; do
-    [ -n "''${keep[$f]:-}" ] || rm "$f"
-  done
-  find $R/nix/store -mindepth 1 -depth -type d -empty -delete
-  for l in $R/bin/*; do [ -n "''${keep[$l]:-}" ] || rm "$l"; done
+  # NAR hash and size are taken after the strip, so a check of a path's
+  # contents agrees. --register-validity would read and chown each path by its
+  # /nix/store name, the sandbox's own store. The unit opens the database
+  # read-only: no WAL, no lock files. Nix 2.28 creates its state directories
+  # and the store's .links as it opens any store, and only skips the ones that
+  # exist: those made here stay.
+  export HOME=$TMPDIR NIX_CONF_DIR=$TMPDIR NIX_STATE_DIR=$TMPDIR/nix-state NIX_LOG_DIR=$TMPDIR/nix-log
+  printf 'build-users-group =\nsandbox = false\n' > $NIX_CONF_DIR/nix.conf
+  while read -r p; do
+    read -r _; read -r _; read -r _; read -r n
+    echo $p
+    echo "sha256:$(nix-hash --type sha256 --base32 $R$p < /dev/null)"
+    nix-store --dump $R$p < /dev/null | wc -c
+    echo
+    echo $n
+    for ((j = 0; j < n; j++)); do read -r r; echo $r; done
+  done < ${closure}/registration > registration
+  V=$R/nix/var/rootfs
+  nix-store --store "local?real=$R/nix/store&state=$V" --load-db < registration
+  sqlite3 $V/db/db.sqlite 'pragma journal_mode = delete' > /dev/null
+  rm -f $V/db/big-lock $V/db/reserved
+  ln -sfn /nix/var/rootfs/profiles $V/gcroots/profiles   # it points into the build directory
 
   mkdir -p $out
   mksquashfs $R $out/rootfs.squashfs -comp zstd -Xcompression-level 19 -b 131072 -all-root -noappend -quiet \

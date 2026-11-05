@@ -125,7 +125,6 @@ int main(void)
 
     sys_device_init();
     sys_settings_load();
-    sys_shm_init();
     sys_set_volume(cfg.mute ? 0 : cfg.volume);
     sys_set_brightness(cfg.brightness);
     sys_lang_load();
@@ -170,12 +169,6 @@ int main(void)
         if (now_ms() - flags_at >= FLAGS_MS) {
             flags_at = now_ms();
             check_flags();
-            /* MainUI changes the brightness itself; follow it */
-            int b;
-            if (!switcher_active() && sys_shm_brightness(&b)) {
-                cfg.brightness = b;
-                sys_set_brightness(b);
-            }
         }
         keys_tick();
         power_tick();

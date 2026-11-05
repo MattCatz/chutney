@@ -45,6 +45,7 @@ if [ $store = 1 ]; then
   )
   [ -f "$res/profile" ] && files+=("profile:nix-seed/profile:644")
   [ -f "$res/store-paths" ] && files+=("store-paths:nix-seed/store-paths:644")
+  [ -f "$res/registration" ] && files+=("registration:nix-seed/registration:644")
 fi
 [ ${#files[@]} -gt 0 ] || { echo "nothing to copy" >&2; exit 1; }
 

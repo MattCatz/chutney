@@ -45,8 +45,11 @@ flowchart LR
     cores["packages/retroarch<br/>libretro cores"]
     blobs["onion/miyoo-blobs<br/>MainUI, wpa, ..."]
     tools["storeTools<br/>dropbear, jq, sqlite3, iw, 7z"]
-    rootfs["device/rootfs<br/>s6 squashfs"]
     services["onion/services<br/>store s6-rc db"]
+  end
+
+  subgraph musl[crossPkgs.pkgsMusl: musl]
+    rootfs["device/rootfs<br/>s6 squashfs, lower store"]
   end
 
   subgraph static[crossPkgs.pkgsStatic: musl]
@@ -173,7 +176,8 @@ flowchart TB
   mdevd -- "mmcblk0p2 appears<br/>(device/rootfs/mdev.conf)" --> mcard["mount-card:<br/>f2fs on /mnt/store"]
   mcard --> seed["store-seed:<br/>new seed from the FAT, if any"]
   seed --> mstore["mount-store: overlay on /nix/store<br/>(card upper, rootfs lower)"]
-  mstore --> switch["switch to /nix/profile/etc/s6-rc/compiled"]
+  mstore --> register["store-register:<br/>a new seed into the card's Nix database"]
+  register --> switch["switch to /nix/profile/etc/s6-rc/compiled"]
   switch --> sdb["store s6-rc db<br/>onion/services"]
   sdb --> stockish["mount-config, mount-appconfigs,<br/>load-modules, mount-sdcard, stock-tweaks,<br/>axp-poweron, wifi-module, loopback"]
   stockish --> onion["onion (longrun):<br/>runtime.sh, restarted when it exits"]

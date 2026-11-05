@@ -12,6 +12,7 @@
 let
   seed = runCommand "chutney-store-seed" { } ''
     install -D -m 755 ${./store-seed.sh} $out/bin/store-seed
+    install -D -m 755 ${./store-register.sh} $out/bin/store-register
   '';
 
   services = {
@@ -44,11 +45,8 @@ let
 
     # The rootfs's store is bound to /nix/.rootfs so Nix can reach it under the
     # overlay. Nothing may write to /mnt/store/store directly while the
-    # whose lower layer is the rootfs's own store. Whatever the seed, what
-    # the rootfs runs stays visible; every write lands on the card. Nothing
-    # may write to /mnt/store/store directly while the overlay is up
-    # (overlayfs leaves that undefined), and deleting a rootfs path through
-    # /nix/store would leave a whiteout hiding it for good.
+    # overlay is up (overlayfs leaves that undefined), and deleting a rootfs
+    # path through /nix/store would leave a whiteout hiding it for good.
     mount-card = { type = "oneshot"; up = "mount -t f2fs -o noatime /dev/mmcblk0p2 /mnt/store"; };
     # NOR: Miyoo's proprietary modules (/config/modules) and its libraries.
     mount-config = { type = "oneshot"; up = "mount -t squashfs -o ro /dev/mtdblock5 /config"; };
@@ -61,8 +59,15 @@ let
       type = "oneshot";
       up = ''
         if { mkdir -p /mnt/store/store /mnt/store/.work }
-        mount -t overlay -o lowerdir=/nix/store,upperdir=/mnt/store/store,workdir=/mnt/store/.work overlay /nix/store'';
+        if { mount -o bind /nix/store /nix/.rootfs }
+        mount -t overlay -o lowerdir=/nix/.rootfs,upperdir=/mnt/store/store,workdir=/mnt/store/.work overlay /nix/store'';
       dependencies = [ "store-seed" ];
+    };
+    # A new seed's paths into the card's Nix database (store-register.sh).
+    store-register = {
+      type = "oneshot";
+      up = "${seed}/bin/store-register";
+      dependencies = [ "mount-store" ];
     };
 
     # s6-supervise starts it as a session leader, so opening the tty makes it
@@ -96,7 +101,7 @@ let
         ++ lib.optional display "display"
         ++ lib.optionals (extra != { }) ([ "store" ] ++ lib.attrNames (lib.filterAttrs (_: s: s.boot or true) extra));
     };
-    store = { type = "bundle"; contents = [ "mount-store" ]; };
+    store = { type = "bundle"; contents = [ "mount-store" "store-register" ]; };
   } // lib.mapAttrs (_: s: removeAttrs s [ "boot" ]) extra;
 
   write = name: s:
