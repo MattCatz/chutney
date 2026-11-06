@@ -8,6 +8,10 @@ card's store (`mount-card`, `store-seed`, `mount-store`). Once the store is up, 
 which holds those services too, and brings up its `default` bundle.
 
 Services in `default` start at boot. The others are started on demand.
+A profile switch (`chutney-switch`) restarts each of this database's own
+services whose definition changed, and what depends on it, so a oneshot
+without a down runs a second time in a boot: the mounts, the insmods and
+the charging screen each leave what is already done.
 Nothing kills a service's process from outside: callers bring services up
 and down with `s6-rc -u|-d change`.
 
@@ -18,7 +22,8 @@ and down with `s6-rc -u|-d change`.
 | `mount-appconfigs` | oneshot | | `/appconfigs` (NOR, jffs2) |
 | `load-nls` | oneshot | `mount-config` | `nls_utf8.ko`, which the FAT's `iocharset=utf8` wants |
 | `mount-sdcard` | oneshot | `load-nls` | the FAT on `/mnt/SDCARD`, before the modules so `boot-log` watches them go in |
-| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display`, `mount-sdcard` | `demo.sh`'s insmods from `/config/modules`, `/dev/mi_*`, past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`) and without the unused video blocks (`mi_divp`, `mi_vdec`, `mi_ipu`, `mi_venc`), then `chutney_snd`; each one logged to `.tmp_update/logs/chutney/load-modules.log` as it goes in |
+| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display`, `mount-sdcard` | `demo.sh`'s insmods from `/config/modules`, `/dev/mi_*`, past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`) and without the unused video blocks (`mi_divp`, `mi_vdec`, `mi_ipu`, `mi_venc`); each one logged to `.tmp_update/logs/chutney/load-modules.log` as it goes in |
+| `sound` | oneshot | `load-modules` | `chutney_snd` (device/chutney-snd), logged with them | `rmmod`, once what plays through it is down |
 | `stock-tweaks` | oneshot | | printk level, GPIO 12 released |
 | `axp-poweron` | oneshot | `load-modules` | `axp_test poweron` |
 | `wifi-module` | oneshot | `mount-sdcard` | `8188fu.ko` from the card |
@@ -43,7 +48,7 @@ and down with `s6-rc -u|-d change`.
 | `boot-flags` | oneshot | `mount-sdcard` | no hotspot or VNC carried over; file browser first run | |
 | `ra-config` | oneshot | `mount-sdcard`, `mount-tmp` | the store's core and `.info` paths, network commands and `achivmentsd` as `cheevos_custom_host` in the card's `retroarch.cfg` | |
 | `charging` | oneshot | `device-info`, `settings`, `load-modules`, `lcdvolt`, `backlight` | the charging screen (packages/charging) when on charge; `/tmp/no_charging_ui`. Unplugged, it boots; its `shutdown` (display timeout) only flags: the service powers off and fails, since s6-rc's teardown waits on the boot transaction | |
-| `osd` | longrun | `device-info`, `screen-resolution`, `settings`, `clear-logs`, `charging` | keymon, batmon and the game switcher as one daemon on the overlay plane (osd.md), after the charging screen (which reads the power button itself) | |
+| `osd` | longrun | `device-info`, `screen-resolution`, `settings`, `clear-logs`, `charging`, `sound` | keymon, batmon and the game switcher as one daemon on the overlay plane (osd.md), after the charging screen (which reads the power button itself) | |
 | `suspend` | longrun, not at boot | `osd` | sleep: every process but osd and s6 stopped, screen off, power save, power off after the sleep timer; down resumes | osd, on the power button or idle |
 | `blue-light-schedule` | longrun | `blue-light`, `settings` | `blue_light.sh check` every 15 s while Tweaks' schedule is on | |
 | `low-battery` | longrun | `osd` | saves and quits RetroArch at `battery/exitAt`, on each write of `/tmp/percBat` | |
@@ -67,7 +72,7 @@ Every setup oneshot exits 0 whatever happens, so a failed step does not keep
 | `achivmentsd-sync` | oneshot | `ntp`, `achivmentsd` | SIGUSR1 to achivmentsd: replays its queued awards | `network-sync.sh`, whenever Wi-Fi is up |
 | `sshd` | longrun | `wifi`, `ssh-keys` | dropbear; root, password chutney, or key only once `ssh-keys` installed one | `network-sync.sh`; down for a game unless Tweaks keeps services alive |
 
-There is no `audioserver`: sound is the kernel's. `load-modules` loads
+There is no `audioserver`: sound is the kernel's. `sound` loads
 `chutney_snd` (device/chutney-snd) as ALSA card 0 in place of `mi_ao`,
 `mi_ai` and `mi_alsa`; RetroArch plays through tinyalsa (`ra-config`),
 MainUI and the SDL games through alsa-lib (SDL3's only audio backend, on

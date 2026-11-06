@@ -118,6 +118,7 @@ let
   # line of load-modules.log.
   loadNls = writeScript "load-nls" ''
     #!${bb}/sh
+    ${bb}/grep -q '^nls_utf8 ' /proc/modules && exit 0
     exec ${bb}/insmod /config/modules/4.9.84/nls_utf8.ko
   '';
   loadModules = writeScript "load-modules" ''
@@ -127,10 +128,11 @@ let
     L=/mnt/SDCARD/.tmp_update/logs/chutney/load-modules.log
     rc=0
     mkdir -p ''${L%/*}
-    : > $L
+    grep -q '^mi_sys ' /proc/modules || : > $L   # a rerun keeps the boot's log
     log() { read -r up _ < /proc/uptime; echo "$up $*" >> $L; sync; }
     load() {
       m=$1; shift
+      grep -q "^$(echo $m | tr - _) " /proc/modules && return 0
       log "$m"
       insmod $M/$m.ko "$@" || { log "$m failed"; echo "load-modules: $m failed" >&2; return 1; }
     }
@@ -139,15 +141,25 @@ let
     # would take it back
     load mi_common || rc=1
     if load mi_sys cmdQBufSize=128 logBufSize=0; then
-      mknod /dev/mi_sys c $(awk '$2 == "mi" { print $1 }' /proc/devices) 0
+      [ -e /dev/mi_sys ] || mknod /dev/mi_sys c $(awk '$2 == "mi" { print $1 }' /proc/devices) 0
     else
       rc=1
     fi
-    mknod /dev/mi_poll c $(awk '$2 == "mi_poll" { print $1 }' /proc/devices) 0
-    log chutney_snd
-    insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko || { log "chutney_snd failed"; echo "load-modules: chutney_snd failed" >&2; rc=1; }
+    [ -e /dev/mi_poll ] || mknod /dev/mi_poll c $(awk '$2 == "mi_poll" { print $1 }' /proc/devices) 0
     log "done, rc $rc"
     exit $rc
+  '';
+
+  # chutney_snd, apart from load-modules so that a new build of it is
+  # unloaded and loaded again: down waits for nothing holding the card, so
+  # what plays through it (onion, osd's mixer) depends on sound.
+  loadSound = writeScript "load-sound" ''
+    #!${bb}/sh
+    L=/mnt/SDCARD/.tmp_update/logs/chutney/load-modules.log
+    read -r up _ < /proc/uptime; echo "$up chutney_snd" >> $L
+    ${bb}/insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko && exit 0
+    echo "$up chutney_snd failed" >> $L
+    exit 1
   '';
 
   stockTweaks = writeScript "stock-tweaks" ''
@@ -214,6 +226,7 @@ let
   chargingScreen = writeScript "charging" ''
     #!${bb}/sh
     PATH=${path}:${bb}:/bin
+    [ -e /tmp/no_charging_ui ] && exit 0
     model=$(cat /tmp/deviceModel)
     if [ "$model" = 283 ]; then
       is_charging=$(cat /sys/devices/gpiochip0/gpio/gpio59/value)
@@ -249,21 +262,28 @@ let
     PATH=${path}:${bb}:/bin
   '' + builtins.readFile (./scripts + "/${name}.sh"));
   oneshot = name: dependencies: { type = "oneshot"; up = "${script name}"; inherit dependencies; };
+  mountOnce = dir: args: "${el}/if -t -n { ${bb}/mountpoint -q ${dir} } ${bb}/mount ${args} ${dir}";
 
   db = callPackage ../../device/rootfs/services.nix {
     display = true;   # the rootfs's display stays up in this database
     extra = {
-      mount-appconfigs = { type = "oneshot"; up = "${bb}/mount -t jffs2 mtd:appconfigs /appconfigs"; };
+      mount-appconfigs = { type = "oneshot"; up = mountOnce "/appconfigs" "-t jffs2 mtd:appconfigs"; };
       load-nls = { type = "oneshot"; up = "${loadNls}"; dependencies = [ "mount-proc" "mount-config" ]; };
       mount-sdcard = {
         type = "oneshot";
-        up = "${bb}/mount -t vfat -o iocharset=utf8,dirsync /dev/mmcblk0p1 /mnt/SDCARD";
+        up = mountOnce "/mnt/SDCARD" "-t vfat -o iocharset=utf8,dirsync /dev/mmcblk0p1";
         dependencies = [ "load-nls" ];
       };
       load-modules = {
         type = "oneshot";
         up = "${loadModules}";
         dependencies = [ "mount-proc" "mount-config" "mdevd-coldplug" "display" "mount-sdcard" ];
+      };
+      sound = {
+        type = "oneshot";
+        up = "${loadSound}";
+        down = "${bb}/rmmod chutney_snd";
+        dependencies = [ "load-modules" ];
       };
       stock-tweaks = { type = "oneshot"; up = "${stockTweaks}"; dependencies = [ "mount-proc" "mount-sys" ]; };
       axp-poweron = { type = "oneshot"; up = "${miyooBlobs}/bin/axp_test poweron"; dependencies = [ "load-modules" ]; };
@@ -314,7 +334,7 @@ let
           ${el}/export PATH ${path}:${bb}
           ${el}/cd /mnt/SDCARD/.tmp_update
           ${osd}/bin/osd'';
-        dependencies = [ "device-info" "screen-resolution" "settings" "clear-logs" "charging" ];
+        dependencies = [ "device-info" "screen-resolution" "settings" "clear-logs" "charging" "sound" ];
       };
       # Sleep, as osd asks for it on the power button or the idle timer.
       # Down (the power button again) resumes.
@@ -395,7 +415,7 @@ let
         finish = "${script "onion-finish"}";
         timeout-finish = 15000;
         dependencies = [
-          "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "load-modules"
+          "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "load-modules" "sound"
           "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
           "device-info" "screen-resolution" "launcher-sync" "clear-logs" "swap" "settings" "backlight"
           "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "charging"
@@ -403,6 +423,8 @@ let
       };
     };
   };
+
+  switch = script "chutney-switch";
 in
 runCommand "chutney-store-services" { } ''
   # Paths into onion and onion-deps written into the services themselves
@@ -412,6 +434,7 @@ runCommand "chutney-store-services" { } ''
   for p in $paths; do
     [ -e "$p" ] || { echo "$p does not exist" >&2; exit 1; }
   done
-  mkdir -p $out/etc/s6-rc
+  mkdir -p $out/etc/s6-rc $out/bin
   ln -s ${db} $out/etc/s6-rc/compiled
+  ln -s ${switch} $out/bin/chutney-switch
 ''

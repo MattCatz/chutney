@@ -122,7 +122,15 @@ let
     + entries "dependencies.d" (s.dependencies or [ ])
     + entries "contents.d" (s.contents or [ ]);
 in
-runCommand "chutney-s6-rc-db" { nativeBuildInputs = [ buildPackages.s6-rc ]; } ''
+runCommand "chutney-s6-rc-db" { nativeBuildInputs = [ buildPackages.s6-rc ]; } (''
   ${lib.concatStrings (lib.mapAttrsToList write services)}
   s6-rc-compile $out src
-''
+'' + lib.optionalString (extra != { }) ''
+  # hashes: each of extra's services and a hash of its source directory, which
+  # chutney-switch (onion/services) compares across databases to pick what
+  # s6-rc-update restarts. The rootfs's own are left out: only a new rootfs
+  # changes them.
+  for n in ${toString (lib.attrNames extra)}; do
+    echo "$n $(cd src/$n && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-32)" >> $out/hashes
+  done
+'')
