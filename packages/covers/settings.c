@@ -35,8 +35,8 @@
 #define ROW_W       460
 
 enum {
-    S_SHUTDOWN, S_BRIGHTNESS, S_WIFI, S_DISPLAY, S_TWEAKS, S_LANGUAGE, S_SLEEP,
-    S_ABOUT, S_LUMINATION, S_HUE, S_SATURATION, S_CONTRAST, S_COUNT,
+    S_SHUTDOWN, S_BRIGHTNESS, S_WIFI, S_RETROARCH, S_TWEAKS, S_ABOUT,
+    S_DISPLAY, S_LANGUAGE, S_SLEEP, S_LUMINATION, S_HUE, S_SATURATION, S_CONTRAST, S_COUNT,
 };
 
 typedef struct {
@@ -49,6 +49,7 @@ static const setting_t defs[S_COUNT] = {
     [S_SHUTDOWN] = { "Shutdown" },
     [S_BRIGHTNESS] = { "Brightness", "brightness", 10, 7 },
     [S_WIFI] = { "Wi-Fi", "wifi", 1, 0 },
+    [S_RETROARCH] = { "RetroArch" },
     [S_DISPLAY] = { "Display" },
     [S_TWEAKS] = { "Tweaks" },
     [S_LANGUAGE] = { "Language" },
@@ -67,10 +68,11 @@ enum { PAGE_MAIN, PAGE_DISPLAY, PAGE_ABOUT, PAGE_WIFI, PAGE_TWEAKS, PAGE_TWEAK }
 static lv_obj_t *panel;
 static int page = -1;         /* -1: closed */
 static int sel;
-static int kinds[S_COUNT], nkinds;
+static int kinds[32], nkinds;   /* a kind from S_COUNT on is Tweaks section kind - S_COUNT */
 static int val[S_COUNT];
 static bool confirm;          /* Shutdown has had its first A */
 static int tsec;              /* PAGE_TWEAK's section */
+static const char *run;       /* what settings_key hands covers to launch */
 
 typedef struct { char *file, *name; } lang_t;
 
@@ -293,13 +295,19 @@ static void wifi_page(void);
 
 static bool adjustable(int kind)
 {
+    if (kind >= S_COUNT) return false;
     return (defs[kind].key && kind != S_WIFI) || kind == S_LANGUAGE;
 }
 
 static void value_text(int kind, char *s, size_t size)
 {
+    if (kind >= S_COUNT) {
+        snprintf(s, size, LV_SYMBOL_RIGHT);
+        return;
+    }
     switch (kind) {
     case S_SHUTDOWN: snprintf(s, size, "%s", confirm ? "Press A again" : ""); return;
+    case S_RETROARCH: *s = 0; return;
     case S_WIFI: {
         char ip[32] = "Off";
         if (val[kind]) wlan_address(ip, sizeof ip);
@@ -329,10 +337,7 @@ static void refresh(void)
         lv_obj_t *r = lv_obj_get_child(panel, i);
         char v[96], s[128];
         bool arrows;
-        if (page == PAGE_TWEAKS) {
-            snprintf(v, sizeof v, LV_SYMBOL_RIGHT);
-            arrows = false;
-        } else if (page == PAGE_TWEAK) {
+        if (page == PAGE_TWEAK) {
             tweaks_text(tsec, i, tweaks_get(tsec, i), v, sizeof v);
             arrows = true;
         } else {
@@ -361,14 +366,18 @@ static void show_page(int p)
         int n = about_lines(lines);
         for (int i = 0; i < n; i++)
             lv_label_set_text(lv_obj_get_child(row_create(lines[i][0]), 1), lines[i][1]);
-    } else if (p == PAGE_TWEAKS) {
-        for (nkinds = 0; nkinds < tweaks_sections(); nkinds++) row_create(tweaks_section(nkinds));
     } else if (p == PAGE_TWEAK) {
         for (nkinds = 0; nkinds < tweaks_rows(tsec); nkinds++) row_create(tweaks_label(tsec, nkinds));
     } else {
-        for (int k = p == PAGE_MAIN ? S_SHUTDOWN : S_LUMINATION; k <= (p == PAGE_MAIN ? S_ABOUT : S_CONTRAST); k++) {
+        int lo = p == PAGE_MAIN ? S_SHUTDOWN : p == PAGE_TWEAKS ? S_DISPLAY : S_LUMINATION;
+        int hi = p == PAGE_MAIN ? S_ABOUT : p == PAGE_TWEAKS ? S_SLEEP : S_CONTRAST;
+        for (int k = lo; k <= hi; k++) {
             kinds[nkinds++] = k;
             row_create(defs[k].label);
+        }
+        for (int t = 0; p == PAGE_TWEAKS && t < tweaks_sections(); t++) {
+            kinds[nkinds++] = S_COUNT + t;
+            row_create(tweaks_section(t));
         }
     }
     lv_obj_center(panel);
@@ -644,14 +653,15 @@ static void wifi_key(uint32_t k, bool fresh)
 
 static void adjust(int d)
 {
-    if (page == PAGE_TWEAKS) return;
     if (page == PAGE_TWEAK) {
         int n = tweaks_choices(tsec, sel), t = tweaks_get(tsec, sel) + d;
         if (n == 2) t = !tweaks_get(tsec, sel);
         if (t >= 0 && t < n) tweaks_set(tsec, sel, t);
         return;
     }
-    int kind = kinds[sel], v = val[kind];
+    int kind = kinds[sel], v;
+    if (kind >= S_COUNT) return;
+    v = val[kind];
     if (kind == S_LANGUAGE) {
         if (!nlangs) return;
         lang = lang < 0 ? 0 : (lang + d + nlangs) % nlangs;
@@ -683,16 +693,16 @@ static void power_off(void)
 
 static void choose(void)
 {
-    if (page == PAGE_TWEAKS) {
-        tsec = sel;
-        show_page(PAGE_TWEAK);
-        return;
-    }
     if (page == PAGE_TWEAK) {
         if (tweaks_choices(tsec, sel) == 2) adjust(1);
         return;
     }
     int kind = kinds[sel];
+    if (kind >= S_COUNT) {
+        tsec = kind - S_COUNT;
+        show_page(PAGE_TWEAK);
+        return;
+    }
     switch (kind) {
     case S_SHUTDOWN:
         if (confirm) power_off();
@@ -702,6 +712,7 @@ static void choose(void)
     case S_ABOUT: show_page(PAGE_ABOUT); return;
     case S_TWEAKS: show_page(PAGE_TWEAKS); return;
     case S_WIFI: show_page(PAGE_WIFI); return;
+    case S_RETROARCH: run = RETROARCH_APP; return;
     default: break;
     }
 }
@@ -746,7 +757,7 @@ bool settings_shown(void)
     return page >= 0;
 }
 
-void settings_key(uint32_t k, bool fresh)
+static void key(uint32_t k, bool fresh)
 {
     int was = sel;
     if (!lv_obj_is_hidden(kbox)) {
@@ -774,18 +785,14 @@ void settings_key(uint32_t k, bool fresh)
         if (!fresh) return;
         if (page == PAGE_MAIN) {
             close_panel();
-        } else if (page == PAGE_TWEAK) {
-            show_page(PAGE_TWEAKS);
-            sel = tsec;
-            refresh();
-        } else {
-            int from = page == PAGE_DISPLAY ? S_DISPLAY : page == PAGE_WIFI ? S_WIFI
-                     : page == PAGE_TWEAKS ? S_TWEAKS : S_ABOUT;
-            show_page(PAGE_MAIN);
-            for (int i = 0; i < nkinds; i++)
-                if (kinds[i] == from) sel = i;
-            refresh();
+            return;
         }
+        int from = page == PAGE_TWEAK ? S_COUNT + tsec : page == PAGE_DISPLAY ? S_DISPLAY
+                 : page == PAGE_WIFI ? S_WIFI : page == PAGE_TWEAKS ? S_TWEAKS : S_ABOUT;
+        show_page(page == PAGE_TWEAK || page == PAGE_DISPLAY ? PAGE_TWEAKS : PAGE_MAIN);
+        for (int i = 0; i < nkinds; i++)
+            if (kinds[i] == from) sel = i;
+        refresh();
         return;
     case 'e':
         if (fresh) close_panel();
@@ -795,4 +802,12 @@ void settings_key(uint32_t k, bool fresh)
     }
     if (sel != was) confirm = false;
     if (page >= 0) refresh();
+}
+
+const char *settings_key(uint32_t k, bool fresh)
+{
+    run = NULL;
+    key(k, fresh);
+    if (run) close_panel();
+    return run;
 }

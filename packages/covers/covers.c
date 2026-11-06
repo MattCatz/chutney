@@ -1319,6 +1319,19 @@ static void launch(void)
     quit = 1;
 }
 
+static void launch_app(const char *script)
+{
+    FILE *f = fopen(CMD_TO_RUN, "w");
+    if (!f) {
+        fprintf(stderr, "covers: %s: %s\n", CMD_TO_RUN, strerror(errno));
+        return;
+    }
+    fprintf(f, "\"%s\"\n", script);
+    fclose(f);
+    fprintf(stderr, "covers: launch %s\n", script);
+    quit = 1;
+}
+
 static void on_key(lv_event_t *e)
 {
     static unsigned seen;
@@ -1327,7 +1340,8 @@ static void on_key(lv_event_t *e)
     seen = presses;
 
     if (settings_shown()) {
-        settings_key(k, fresh);
+        const char *app = settings_key(k, fresh);
+        if (app) launch_app(app);
         return;
     }
     if (menu_sel >= 0) {
