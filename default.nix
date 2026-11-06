@@ -50,6 +50,7 @@ let
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
   miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { };
   charging = crossPkgs.callPackage ./packages/charging { inherit lvgl; };
+  covers = crossPkgs.callPackage ./packages/covers { inherit lvgl onion; deps = onionDeps; };
   draining = crossPkgs.callPackage ./packages/draining { inherit lvgl; };
   osdWrapped = nativePkgs.runCommand "osd-wrapped" {} (''
     mkdir -p $out/bin
@@ -148,7 +149,7 @@ let
   # Nix from ssh sessions: measuring it on the unit.
   nix = crossPkgs.callPackage ./packages/nix {};
   storeServices = crossPkgs.callPackage ./onion/services {
-    inherit miyooBlobs onion charging achivmentsd chutneySnd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
+    inherit miyooBlobs onion charging achivmentsd chutneySnd covers; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
   };
   # Busybox's halt, poweroff and reboot signal PID 1 as busybox init reads
   # them; the rootfs's s6-svscan does not.
@@ -231,7 +232,7 @@ let
 in
 {
   inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps libgamename searchFilter cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm chutneySnd mhal nix rootfs qemu storeServices;
-  inherit lvgl osd charging draining miyoo64 achivmentsd;
+  inherit lvgl osd charging draining miyoo64 achivmentsd covers;
   bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
   sdl3 = crossPkgs.sdl3;
   fbtest = crossPkgs.callPackage ./tests/fbtest.nix {};

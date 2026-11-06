@@ -409,7 +409,7 @@ let
         type = "longrun";
         run = ''
           ${el}/cd /
-          ${el}/export PATH ${path}:/bin
+          ${el}/export PATH ${covers}/bin:${path}:/bin
           ${el}/export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE plughw:0,0
           /bin/sh -c "echo $$ > /run/onion.pgid && exec /bin/sh ${onion}/share/chutney/runtime.sh"'';
         finish = "${script "onion-finish"}";

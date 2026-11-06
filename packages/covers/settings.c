@@ -1,0 +1,798 @@
+/* The settings panel. A change goes into system.json atomically
+ * (network-watch brings Wi-Fi in line on the rename) and touches
+ * Display, Tweaks, Language, Sleep timer, About device.
+ * /tmp/settings_changed, on which osd rereads the file. The backlight is set
+ * here too: osd's reread does not apply the brightness. A running MainUI
+ * sees a change only when it next starts. Nothing on this tree applies
+ * Display's four values; they are kept for MainUI.
+ * applies Display's four values. httpd outlives covers if covers dies with
+ * File Server open. */
+#include "settings.h"
+#include "tweaks.h"
+#include "wifi.h"
+
+#include <cjson/cJSON.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <limits.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#define SDCARD      "/mnt/SDCARD"
+#define SYSTEM_JSON SDCARD "/system.json"
+#define PWM_DUTY    "/sys/devices/soc0/soc/1f003400.pwm/pwm/pwmchip0/pwm0/duty_cycle"
+#define MAX_LANG    64
+#define ROW_W       460
+
+enum {
+    S_SHUTDOWN, S_BRIGHTNESS, S_WIFI, S_DISPLAY, S_TWEAKS, S_LANGUAGE, S_SLEEP,
+    S_ABOUT, S_LUMINATION, S_HUE, S_SATURATION, S_CONTRAST, S_COUNT,
+};
+
+typedef struct {
+    const char *label;
+    const char *key;   /* its system.json number, NULL for an action or a page */
+    int hi, def;       /* the range is 0 to hi; def is stock's for a missing value */
+} setting_t;
+
+static const setting_t defs[S_COUNT] = {
+    [S_SHUTDOWN] = { "Shutdown" },
+    [S_BRIGHTNESS] = { "Brightness", "brightness", 10, 7 },
+    [S_WIFI] = { "Wi-Fi", "wifi", 1, 0 },
+    [S_DISPLAY] = { "Display" },
+    [S_TWEAKS] = { "Tweaks" },
+    [S_LANGUAGE] = { "Language" },
+    [S_SLEEP] = { "Sleep timer", "hibernate", 30, 0 },
+    [S_ABOUT] = { "About device" },
+    [S_LUMINATION] = { "Lumination", "lumination", 20, 7 },
+    [S_HUE] = { "Hue", "hue", 20, 10 },
+    [S_SATURATION] = { "Saturation", "saturation", 20, 10 },
+    [S_CONTRAST] = { "Contrast", "contrast", 20, 10 },
+};
+
+static const int sleep_steps[] = { 0, 5, 15, 30 };
+
+enum { PAGE_MAIN, PAGE_DISPLAY, PAGE_ABOUT, PAGE_WIFI, PAGE_TWEAKS, PAGE_TWEAK };
+
+static lv_obj_t *panel;
+static int page = -1;         /* -1: closed */
+static int sel;
+static int kinds[S_COUNT], nkinds;
+static int val[S_COUNT];
+static bool confirm;          /* Shutdown has had its first A */
+static int tsec;              /* PAGE_TWEAK's section */
+
+typedef struct { char *file, *name; } lang_t;
+
+static lang_t langs[MAX_LANG];
+static int nlangs = -1, lang;  /* -1: not yet listed */
+
+/* ---- system.json ---- */
+
+static char *slurp(const char *path, size_t max)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *s = malloc(max + 1);
+    size_t n = s ? fread(s, 1, max, f) : 0;
+    fclose(f);
+    if (s) s[n] = 0;
+    return s;
+}
+
+/* An empty object when the file is missing; NULL when it is there but not
+ * an object, which a write must then leave alone */
+static cJSON *sys_read(void)
+{
+    char *text = slurp(SYSTEM_JSON, 1 << 20);
+    if (!text) return errno == ENOENT ? cJSON_CreateObject() : NULL;
+    cJSON *root = cJSON_Parse(text);
+    free(text);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    return root;
+}
+
+static void sys_write(const char *key, cJSON *v)
+{
+    cJSON *root = sys_read();
+    if (!root) {
+        fprintf(stderr, "covers: %s is damaged; %s not saved\n", SYSTEM_JSON, key);
+        cJSON_Delete(v);
+        return;
+    }
+    while (cJSON_GetObjectItemCaseSensitive(root, key)) cJSON_DeleteItemFromObjectCaseSensitive(root, key);
+    cJSON_AddItemToObject(root, key, v);
+    char *text = cJSON_Print(root);
+    cJSON_Delete(root);
+
+    FILE *f = fopen(SYSTEM_JSON ".new", "w");
+    if (!f) {
+        fprintf(stderr, "covers: %s: %s\n", SYSTEM_JSON ".new", strerror(errno));
+        free(text);
+        return;
+    }
+    fputs(text, f);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    free(text);
+    if (rename(SYSTEM_JSON ".new", SYSTEM_JSON)) {
+        fprintf(stderr, "covers: %s: %s\n", SYSTEM_JSON, strerror(errno));
+        return;
+    }
+    int fd = open("/tmp/settings_changed", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static void backlight(int level)
+{
+    FILE *f = fopen(PWM_DUTY, "w");
+    if (!f) return;
+    fprintf(f, "%d", (int)lround(3.0 * exp(0.350656 * level)));   /* Onion's curve, as osd's */
+    fclose(f);
+}
+
+static void set_value(int kind, int v)
+{
+    val[kind] = v;
+    if (kind == S_BRIGHTNESS) backlight(v);
+    sys_write(defs[kind].key, cJSON_CreateNumber(v));
+}
+
+/* ---- languages: the "lang" name at the top of each .lang file ---- */
+
+static int by_lang_name(const void *a, const void *b)
+{
+    return strcasecmp(((const lang_t *)a)->name, ((const lang_t *)b)->name);
+}
+
+static void list_langs(void)
+{
+    /* MainUI's order: an earlier folder wins a file name */
+    const char *dirs[] = { SDCARD "/miyoo/app/lang_backup", SDCARD "/miyoo/app/lang", LANG_DIR };
+    nlangs = 0;
+    for (size_t d = 0; d < sizeof dirs / sizeof *dirs; d++) {
+        DIR *dir = opendir(dirs[d]);
+        struct dirent *e;
+        if (!dir) continue;
+        while ((e = readdir(dir)) && nlangs < MAX_LANG) {
+            size_t n = strlen(e->d_name);
+            bool dup = false;
+            if (n <= 5 || strcmp(e->d_name + n - 5, ".lang")) continue;
+            for (int i = 0; i < nlangs; i++) dup |= !strcmp(langs[i].file, e->d_name);
+            if (dup) continue;
+
+            char path[PATH_MAX], *text, *p, *q;
+            snprintf(path, sizeof path, "%s/%s", dirs[d], e->d_name);
+            if (!(text = slurp(path, 512))) continue;
+            if ((p = strstr(text, "\"lang\"")) && (p = strchr(p + 6, '"')) && (q = strchr(p + 1, '"'))) {
+                *q = 0;
+                langs[nlangs].file = strdup(e->d_name);
+                langs[nlangs++].name = strdup(p + 1);
+            }
+            free(text);
+        }
+        closedir(dir);
+    }
+    qsort(langs, nlangs, sizeof *langs, by_lang_name);
+}
+
+/* ---- the values, read on each opening: osd and MainUI change them too ---- */
+
+static void load(void)
+{
+    cJSON *root = sys_read();
+    for (int k = 0; k < S_COUNT; k++) {
+        const cJSON *v;
+        if (!defs[k].key) continue;
+        v = cJSON_GetObjectItemCaseSensitive(root, defs[k].key);
+        val[k] = cJSON_IsNumber(v) && v->valueint >= 0 && v->valueint <= defs[k].hi ? v->valueint : defs[k].def;
+    }
+    if (nlangs < 0) list_langs();
+    const cJSON *l = cJSON_GetObjectItemCaseSensitive(root, "language");
+    const char *file = cJSON_IsString(l) ? l->valuestring : "en.lang";
+    lang = -1;
+    for (int i = 0; i < nlangs; i++)
+        if (!strcmp(langs[i].file, file)) lang = i;
+    cJSON_Delete(root);
+}
+
+/* ---- About device ---- */
+
+static void read_line(const char *path, char *out, size_t size)
+{
+    char *s = slurp(path, size - 1);
+    snprintf(out, size, "%s", s && *s ? s : "Unknown");
+    out[strcspn(out, "\r\n")] = 0;
+    free(s);
+}
+
+static void wlan_address(char *out, size_t size)
+{
+    struct ifaddrs *ifa, *i;
+    snprintf(out, size, "Not connected");
+    if (getifaddrs(&ifa)) return;
+    for (i = ifa; i; i = i->ifa_next)
+        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, "wlan0"))
+            inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, out, size);
+    freeifaddrs(ifa);
+}
+
+static int about_lines(char lines[][2][64])
+{
+    char model[16], s[64];
+    struct statvfs fs;
+    int n = 0;
+
+    read_line("/tmp/deviceModel", model, sizeof model);
+    snprintf(lines[n][0], 64, "Model");
+    snprintf(lines[n++][1], 64, "%s", !strcmp(model, "354") ? "Miyoo Mini Plus" : !strcmp(model, "283") ? "Miyoo Mini"
+                                     : !strcmp(model, "285") ? "Miyoo Mini Flip" : model);
+    snprintf(lines[n][0], 64, "Serial");
+    read_line("/tmp/deviceSN", lines[n++][1], 64);
+    snprintf(lines[n][0], 64, "Chutney");
+    read_line(SDCARD "/.tmp_update/onionVersion/version.txt", lines[n++][1], 64);
+    snprintf(lines[n][0], 64, "Storage");
+    if (!statvfs(SDCARD, &fs))
+        snprintf(lines[n][1], 64, "%.1f GB free of %.1f GB", (double)fs.f_bavail * fs.f_frsize / 1e9,
+                 (double)fs.f_blocks * fs.f_frsize / 1e9);
+    else
+        snprintf(lines[n][1], 64, "Unknown");
+    n++;
+    snprintf(lines[n][0], 64, "Battery");
+    read_line("/tmp/percBat", s, sizeof s);
+    snprintf(lines[n++][1], 64, "%s%s", s, strcmp(s, "Unknown") ? "%" : "");
+    snprintf(lines[n][0], 64, "Wi-Fi");
+    wlan_address(lines[n++][1], 64);
+    return n;
+}
+
+/* ---- drawing ---- */
+
+static void row_style(lv_obj_t *r, bool on)
+{
+    lv_obj_set_style_bg_color(r, on ? lv_palette_main(LV_PALETTE_BLUE) : lv_color_hex(0x202028), 0);
+}
+
+static lv_obj_t *row_create(const char *name)
+{
+    lv_obj_t *r = lv_obj_create(panel), *l;
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, ROW_W, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(r, lv_color_hex(0x202028), 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(r, 12, 0);
+    lv_obj_set_style_pad_ver(r, 6, 0);
+    lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scrollable(r, false);
+    for (int i = 0; i < 2; i++) {
+        l = lv_label_create(r);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(l, i ? lv_color_hex(0xb0b0b8) : lv_color_white(), 0);
+        lv_label_set_text(l, i ? "" : name);
+    }
+    return r;
+}
+
+static void wifi_texts(void);
+static void wifi_page(void);
+
+static bool adjustable(int kind)
+{
+    return (defs[kind].key && kind != S_WIFI) || kind == S_LANGUAGE;
+}
+
+static void value_text(int kind, char *s, size_t size)
+{
+    switch (kind) {
+    case S_SHUTDOWN: snprintf(s, size, "%s", confirm ? "Press A again" : ""); return;
+    case S_WIFI: {
+        char ip[32] = "Off";
+        if (val[kind]) wlan_address(ip, sizeof ip);
+        snprintf(s, size, "%s  " LV_SYMBOL_RIGHT, ip);
+        return;
+    }
+    case S_SLEEP:
+        if (val[kind]) snprintf(s, size, "%d min", val[kind]);
+        else snprintf(s, size, "Off");
+        return;
+    case S_LANGUAGE: snprintf(s, size, "%s", lang >= 0 ? langs[lang].name : "Unknown"); return;
+    case S_DISPLAY:
+    case S_TWEAKS:
+    case S_ABOUT: snprintf(s, size, LV_SYMBOL_RIGHT); return;
+    default: snprintf(s, size, "%d", val[kind]); return;
+    }
+}
+
+static void refresh(void)
+{
+    if (page == PAGE_ABOUT) return;
+    if (page == PAGE_WIFI) {
+        wifi_texts();
+        return;
+    }
+    for (int i = 0; i < nkinds; i++) {
+        lv_obj_t *r = lv_obj_get_child(panel, i);
+        char v[96], s[128];
+        bool arrows;
+        if (page == PAGE_TWEAKS) {
+            snprintf(v, sizeof v, LV_SYMBOL_RIGHT);
+            arrows = false;
+        } else if (page == PAGE_TWEAK) {
+            tweaks_text(tsec, i, tweaks_get(tsec, i), v, sizeof v);
+            arrows = true;
+        } else {
+            value_text(kinds[i], v, sizeof v);
+            arrows = adjustable(kinds[i]);
+        }
+        if (i == sel && arrows) snprintf(s, sizeof s, LV_SYMBOL_LEFT " %s " LV_SYMBOL_RIGHT, v);
+        else snprintf(s, sizeof s, "%s", v);
+        lv_label_set_text(lv_obj_get_child(r, 1), s);
+        row_style(r, i == sel);
+    }
+}
+
+static void show_page(int p)
+{
+    page = p;
+    sel = 0;
+    confirm = false;
+    nkinds = 0;
+    lv_obj_clean(panel);
+    lv_obj_scroll_to_y(panel, 0, LV_ANIM_OFF);
+    if (p == PAGE_WIFI) {
+        wifi_page();
+    } else if (p == PAGE_ABOUT) {
+        char lines[8][2][64];
+        int n = about_lines(lines);
+        for (int i = 0; i < n; i++)
+            lv_label_set_text(lv_obj_get_child(row_create(lines[i][0]), 1), lines[i][1]);
+    } else if (p == PAGE_TWEAKS) {
+        for (nkinds = 0; nkinds < tweaks_sections(); nkinds++) row_create(tweaks_section(nkinds));
+    } else if (p == PAGE_TWEAK) {
+        for (nkinds = 0; nkinds < tweaks_rows(tsec); nkinds++) row_create(tweaks_label(tsec, nkinds));
+    } else {
+        for (int k = p == PAGE_MAIN ? S_SHUTDOWN : S_LUMINATION; k <= (p == PAGE_MAIN ? S_ABOUT : S_CONTRAST); k++) {
+            kinds[nkinds++] = k;
+            row_create(defs[k].label);
+        }
+    }
+    lv_obj_center(panel);
+    refresh();
+}
+
+/* ---- the Wi-Fi page: row 0 the switch, row 1 the status, then the networks ---- */
+
+#define NET_ROW 2
+
+static wifi_net_t nets[WIFI_MAX];
+static int nnets;
+static wifi_status_t wst;
+static char tried[136];       /* the network last joined from here, escaped */
+static bool renewed;          /* udhcpc was asked for this association's lease */
+static char note[96];         /* shown as the status a while */
+static uint32_t note_until;
+static unsigned ticks;
+static lv_obj_t *kbox, *kb, *ta, *ktitle;
+static wifi_net_t joining;
+
+static void say(const char *msg)
+{
+    snprintf(note, sizeof note, "%s", msg);
+    note_until = lv_tick_get() + 3000;
+}
+
+static const char *net_name(const char *essid)
+{
+    for (int i = 0; i < nnets; i++)
+        if (!strcmp(nets[i].essid, essid)) return nets[i].ssid;
+    return essid;
+}
+
+static void status_text(char *s, size_t size)
+{
+    const char *st = wst.state;
+    if (lv_tick_get() < note_until) snprintf(s, size, "%s", note);
+    else if (!val[S_WIFI]) snprintf(s, size, "Off");
+    else if (!*st) snprintf(s, size, "Starting...");
+    else if (*tried && strcmp(st, "COMPLETED") && wifi_refused(tried))
+        snprintf(s, size, "%s: wrong password?", net_name(tried));
+    else if (!strcmp(st, "COMPLETED")) snprintf(s, size, "Connected to %s", net_name(wst.essid));
+    else if (!strcmp(st, "SCANNING")) snprintf(s, size, "Scanning...");
+    else if (strstr(st, "ASSOC") || strstr(st, "AUTH") || strstr(st, "HANDSHAKE"))
+        snprintf(s, size, "Connecting to %s...", net_name(*tried ? tried : wst.essid));
+    else snprintf(s, size, "Not connected");
+}
+
+static void wifi_texts(void)
+{
+    char s[160], ip[32];
+    lv_obj_t *r = lv_obj_get_child(panel, 0);
+    snprintf(s, sizeof s, sel == 0 ? LV_SYMBOL_LEFT " %s " LV_SYMBOL_RIGHT : "%s", val[S_WIFI] ? "On" : "Off");
+    lv_label_set_text(lv_obj_get_child(r, 1), s);
+    row_style(r, sel == 0);
+
+    r = lv_obj_get_child(panel, 1);
+    status_text(s, sizeof s);
+    lv_label_set_text(lv_obj_get_child(r, 0), s);
+    wlan_address(ip, sizeof ip);
+    lv_label_set_text(lv_obj_get_child(r, 1), strcmp(wst.state, "COMPLETED") || !strcmp(ip, "Not connected") ? "" : ip);
+
+    for (int i = 0; i < nnets; i++) {
+        const wifi_net_t *n = &nets[i];
+        int pct = 2 * (n->signal + 100);
+        pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+        r = lv_obj_get_child(panel, NET_ROW + i);
+        snprintf(s, sizeof s, "%s%s%d%%",
+                 !strcmp(wst.state, "COMPLETED") && !strcmp(wst.essid, n->essid) ? LV_SYMBOL_OK " " : "",
+                 n->saved ? "Saved  " : !n->supported ? "Unsupported  " : !n->secured ? "Open  " : "", pct);
+        lv_label_set_text(lv_obj_get_child(r, 1), s);
+        row_style(r, sel == NET_ROW + i);
+    }
+    lv_obj_scroll_to_view(lv_obj_get_child(panel, sel), LV_ANIM_OFF);
+}
+
+static lv_obj_t *wifi_row(const char *name, int name_w)
+{
+    lv_obj_t *r = row_create(name), *l = lv_obj_get_child(r, 0);
+    lv_obj_set_width(l, name_w);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    return r;
+}
+
+/* The network rows anew, the selection kept on its network */
+static void wifi_rows(const wifi_net_t *now, int n)
+{
+    char keep[136] = "";
+    if (sel >= NET_ROW) snprintf(keep, sizeof keep, "%s", nets[sel - NET_ROW].essid);
+    while ((int)lv_obj_get_child_count(panel) > NET_ROW) lv_obj_delete(lv_obj_get_child(panel, NET_ROW));
+    memcpy(nets, now, n * sizeof *now);
+    nnets = n;
+    if (sel >= NET_ROW) sel = nnets ? NET_ROW : 0;
+    for (int i = 0; i < nnets; i++) {
+        wifi_row(nets[i].ssid, 230);
+        if (*keep && !strcmp(nets[i].essid, keep)) sel = NET_ROW + i;
+    }
+}
+
+static void wifi_poll(void)
+{
+    wifi_net_t now[WIFI_MAX];
+    char ip[32];
+    int n = 0;
+    memset(&wst, 0, sizeof wst);
+    if (val[S_WIFI]) wifi_status(&wst);
+    if (*wst.state) {
+        if (ticks++ % 10 == 0) wifi_scan();
+        n = wifi_networks(now, WIFI_MAX);
+    }
+    wlan_address(ip, sizeof ip);
+    if (strcmp(wst.state, "COMPLETED")) renewed = false;
+    else if (!renewed && !strcmp(ip, "Not connected")) {
+        wifi_renew();
+        renewed = true;
+    }
+    if (n != nnets || memcmp(now, nets, n * sizeof *now)) wifi_rows(now, n);
+    wifi_texts();
+}
+
+static void wifi_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (page == PAGE_WIFI && lv_obj_is_hidden(kbox)) wifi_poll();
+}
+
+static void wifi_page(void)
+{
+    nnets = 0;
+    ticks = 0;
+    row_create(defs[S_WIFI].label);
+    lv_obj_t *r = wifi_row("", 250);
+    lv_obj_set_style_text_color(lv_obj_get_child(r, 0), lv_color_hex(0xb0b0b8), 0);
+    wifi_poll();
+}
+
+static void wifi_toggle(void)
+{
+    set_value(S_WIFI, !val[S_WIFI]);
+    *tried = 0;
+    wifi_poll();
+}
+
+static void kb_close(void)
+{
+    lv_obj_set_hidden(kbox, true);
+    lv_obj_set_hidden(panel, false);
+}
+
+static void kb_open(const wifi_net_t *n)
+{
+    joining = *n;
+    lv_label_set_text_fmt(ktitle, "Password for %s", n->ssid);
+    lv_textarea_set_text(ta, "");
+    lv_keyboard_set_textarea(kb, ta);   /* its close key drops the text area */
+    lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+    lv_buttonmatrix_set_selected_button(kb, 0);
+    lv_obj_set_hidden(panel, true);
+    lv_obj_move_to_index(kbox, -1);
+    lv_obj_set_hidden(kbox, false);
+}
+
+static void join(const wifi_net_t *n, const char *password)
+{
+    if (!wifi_connect(n, password)) {
+        say("Could not join the network");
+        return;
+    }
+    snprintf(tried, sizeof tried, "%s", n->essid);
+    renewed = false;
+}
+
+static void kb_done(void)
+{
+    const char *pw = lv_textarea_get_text(ta);
+    size_t len = strlen(pw);
+    if (len < 8 || len > 64 || (len == 64 && strspn(pw, "0123456789abcdefABCDEF") != 64)) {
+        lv_label_set_text(ktitle, "A password is 8 to 63 characters");
+        return;
+    }
+    kb_close();
+    join(&joining, pw);
+    wifi_poll();
+}
+
+static void kb_event(lv_event_t *e)
+{
+    if (lv_event_get_code(e) == LV_EVENT_READY) kb_done();
+    else kb_close();
+}
+
+static void kb_create(lv_obj_t *scr)
+{
+    int32_t w = lv_display_get_horizontal_resolution(lv_display_get_default()),
+            h = lv_display_get_vertical_resolution(lv_display_get_default());
+    kbox = lv_obj_create(scr);
+    lv_obj_remove_style_all(kbox);
+    lv_obj_set_size(kbox, w, h);
+    lv_obj_set_style_bg_color(kbox, lv_color_hex(0x0c0c10), 0);
+    lv_obj_set_style_bg_opa(kbox, LV_OPA_COVER, 0);
+    lv_obj_set_scrollable(kbox, false);
+    lv_obj_set_hidden(kbox, true);
+
+    ktitle = lv_label_create(kbox);
+    lv_obj_set_style_text_font(ktitle, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(ktitle, lv_color_white(), 0);
+    lv_obj_align(ktitle, LV_ALIGN_TOP_MID, 0, 16);
+
+    ta = lv_textarea_create(kbox);
+    lv_textarea_set_one_line(ta, true);
+    lv_obj_set_style_text_font(ta, &lv_font_montserrat_20, 0);
+    lv_obj_set_width(ta, w - 40);
+    lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 52);
+
+    kb = lv_keyboard_create(kbox);
+    lv_obj_set_size(kb, w, h * 6 / 10);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_text_font(kb, &lv_font_montserrat_20, 0);
+    /* the selected key shows only on a focused matrix; nothing else takes focus here */
+    lv_obj_add_state(kb, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
+    lv_obj_add_event_cb(kb, kb_event, LV_EVENT_READY, NULL);
+    lv_obj_add_event_cb(kb, kb_event, LV_EVENT_CANCEL, NULL);
+}
+
+static void kb_key(uint32_t k, bool fresh)
+{
+    switch (k) {
+    case LV_KEY_UP:
+    case LV_KEY_DOWN:
+    case LV_KEY_LEFT:
+    case LV_KEY_RIGHT: lv_obj_send_event(kb, LV_EVENT_KEY, &k); break;
+    case 'a': lv_obj_send_event(kb, LV_EVENT_VALUE_CHANGED, NULL); break;   /* the selected key, as a tap */
+    case 'y': lv_textarea_delete_char(ta); break;
+    case 's': if (fresh) kb_done(); break;
+    case 'b':
+    case 'e': if (fresh) kb_close(); break;
+    default: break;
+    }
+}
+
+static void wifi_key(uint32_t k, bool fresh)
+{
+    const wifi_net_t *n = sel >= NET_ROW ? &nets[sel - NET_ROW] : NULL;
+    int rows = NET_ROW + nnets;
+    switch (k) {
+    case LV_KEY_UP:
+    case LV_KEY_DOWN:
+        do sel = (sel + (k == LV_KEY_UP ? rows - 1 : 1)) % rows;
+        while (sel == 1);
+        break;
+    case LV_KEY_LEFT:
+    case LV_KEY_RIGHT:
+        if (sel == 0) wifi_toggle();
+        break;
+    case 'a':
+        if (!fresh) break;
+        if (!n) wifi_toggle();
+        else if (!n->supported) say("WEP and enterprise networks are not supported");
+        else if (n->saved) join(n, NULL);
+        else if (!n->secured) join(n, "");
+        else kb_open(n);
+        break;
+    case 'y':
+        if (fresh && n && n->saved) say(wifi_forget(n) ? "Forgotten" : "Could not forget it");
+        break;
+    default: break;
+    }
+    wifi_texts();
+}
+
+/* ---- acting ---- */
+
+static void adjust(int d)
+{
+    if (page == PAGE_TWEAKS) return;
+    if (page == PAGE_TWEAK) {
+        int n = tweaks_choices(tsec, sel), t = tweaks_get(tsec, sel) + d;
+        if (n == 2) t = !tweaks_get(tsec, sel);
+        if (t >= 0 && t < n) tweaks_set(tsec, sel, t);
+        return;
+    }
+    int kind = kinds[sel], v = val[kind];
+    if (kind == S_LANGUAGE) {
+        if (!nlangs) return;
+        lang = lang < 0 ? 0 : (lang + d + nlangs) % nlangs;
+        sys_write("language", cJSON_CreateString(langs[lang].file));
+        return;
+    }
+    if (!defs[kind].key || kind == S_WIFI) return;   /* Wi-Fi's switch is on its page */
+    if (kind == S_SLEEP) {
+        int i = 0;
+        for (int j = 0; j < 4; j++)
+            if (sleep_steps[j] == v) i = j;
+        v = sleep_steps[(i + (d < 0 ? 3 : 1)) % 4];
+    } else {
+        v += d;
+        if (v < 0 || v > defs[kind].hi) return;
+    }
+    set_value(kind, v);
+}
+
+static void power_off(void)
+{
+    char *argv[] = { SHUTDOWN, NULL };
+    pid_t pid;
+    fprintf(stderr, "covers: shutting down\n");
+    /* it never returns: s6's teardown stops everything, this too */
+    if (posix_spawn(&pid, SHUTDOWN, NULL, NULL, argv, NULL))
+        fprintf(stderr, "covers: %s: %s\n", SHUTDOWN, strerror(errno));
+}
+
+static void choose(void)
+{
+    if (page == PAGE_TWEAKS) {
+        tsec = sel;
+        show_page(PAGE_TWEAK);
+        return;
+    }
+    if (page == PAGE_TWEAK) {
+        if (tweaks_choices(tsec, sel) == 2) adjust(1);
+        return;
+    }
+    int kind = kinds[sel];
+    switch (kind) {
+    case S_SHUTDOWN:
+        if (confirm) power_off();
+        confirm = !confirm;
+        break;
+    case S_DISPLAY: show_page(PAGE_DISPLAY); return;
+    case S_ABOUT: show_page(PAGE_ABOUT); return;
+    case S_TWEAKS: show_page(PAGE_TWEAKS); return;
+    case S_WIFI: show_page(PAGE_WIFI); return;
+    default: break;
+    }
+}
+
+static void close_panel(void)
+{
+    page = -1;
+    lv_obj_set_hidden(panel, true);
+}
+
+/* ---- the interface ---- */
+
+void settings_create(lv_obj_t *scr)
+{
+    panel = lv_obj_create(scr);
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x202028), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(panel, 2, 0);
+    lv_obj_set_style_border_color(panel, lv_color_white(), 0);
+    lv_obj_set_style_pad_all(panel, 8, 0);
+    lv_obj_set_style_pad_row(panel, 2, 0);
+    lv_obj_set_size(panel, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_max_height(panel, lv_display_get_vertical_resolution(lv_display_get_default()) - 24, 0);
+    lv_obj_set_scrollbar_mode(panel, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_hidden(panel, true);
+    kb_create(scr);
+    lv_timer_create(wifi_tick, 1000, NULL);
+}
+
+void settings_open(void)
+{
+    load();
+    show_page(PAGE_MAIN);
+    lv_obj_move_to_index(panel, -1);
+    lv_obj_set_hidden(panel, false);
+}
+
+bool settings_shown(void)
+{
+    return page >= 0;
+}
+
+void settings_key(uint32_t k, bool fresh)
+{
+    int was = sel;
+    if (!lv_obj_is_hidden(kbox)) {
+        kb_key(k, fresh);
+        return;
+    }
+    if (page == PAGE_WIFI && k != 'b' && k != 'e') {
+        wifi_key(k, fresh);
+        return;
+    }
+    switch (k) {
+    case LV_KEY_UP:
+    case LV_KEY_DOWN:
+        if (page == PAGE_ABOUT) return;
+        sel = (sel + (k == LV_KEY_UP ? nkinds - 1 : 1)) % nkinds;
+        break;
+    case LV_KEY_LEFT:
+    case LV_KEY_RIGHT:
+        if (page != PAGE_ABOUT) adjust(k == LV_KEY_LEFT ? -1 : 1);
+        break;
+    case 'a':
+        if (fresh && page != PAGE_ABOUT) choose();
+        break;
+    case 'b':
+        if (!fresh) return;
+        if (page == PAGE_MAIN) {
+            close_panel();
+        } else if (page == PAGE_TWEAK) {
+            show_page(PAGE_TWEAKS);
+            sel = tsec;
+            refresh();
+        } else {
+            int from = page == PAGE_DISPLAY ? S_DISPLAY : page == PAGE_WIFI ? S_WIFI
+                     : page == PAGE_TWEAKS ? S_TWEAKS : S_ABOUT;
+            show_page(PAGE_MAIN);
+            for (int i = 0; i < nkinds; i++)
+                if (kinds[i] == from) sel = i;
+            refresh();
+        }
+        return;
+    case 'e':
+        if (fresh) close_panel();
+        return;
+    default:
+        return;
+    }
+    if (sel != was) confirm = false;
+    if (page >= 0) refresh();
+}

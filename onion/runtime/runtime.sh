@@ -127,8 +127,10 @@ check_main_ui() {
     fi
 }
 
+# The launcher is covers (packages/covers), on the PATH the onion service
+# gives this session; it leaves a launch in /tmp/cmd_to_run.sh as MainUI did
 launch_main_ui() {
-    log "\n:: Launch MainUI"
+    log "\n:: Launch covers"
 
     cd $sysdir
 
@@ -138,15 +140,9 @@ launch_main_ui() {
     # Hide any new recents if applicable
     check_hide_recents
 
-    # Ensure we've mounted the correct MainUI binary
-    mount_main_ui
-
     mute_theme_bgm
 
-    # MainUI launch
-    cd $miyoodir/app
-    PATH="$PATH" \
-        $mainui_bin 2>&1 > /dev/null
+    covers 2>&1 > /dev/null
 
     # Merge the last game launched into the recent list
     check_hide_recents
@@ -598,11 +594,6 @@ check_hide_recents() {
         fi
     fi
     sync
-}
-
-mount_main_ui() {
-    mainui_mode=$([ -f $sysdir/config/.showExpert ] && echo "expert" || echo "clean")
-    mainui_bin=@deps@/libexec/mainui/$DEVICE_ID-$mainui_mode/MainUI
 }
 
 mute_theme_bgm() {

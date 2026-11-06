@@ -581,7 +581,8 @@ pid_t sys_pid(const char *comm)
 }
 
 /* Onion's rule: a launch command on the card means a game or an app is in
- * front, else MainUI if it runs */
+ * front, else MainUI if it runs. covers (packages/covers) is the launcher
+ * as MainUI is: Menu's actions end it the same way. */
 enum sys_state sys_state(pid_t *pid)
 {
     pid_t p = 0;
@@ -597,7 +598,7 @@ enum sys_state sys_state(pid_t *pid)
         else
             s = STATE_APP;
     }
-    else if ((p = sys_pid("MainUI")))
+    else if ((p = sys_pid("MainUI")) || (p = sys_pid("covers")))
         s = STATE_MAINUI;
     else if ((p = sys_pid("advmenu")))
         s = STATE_ADVMENU;
