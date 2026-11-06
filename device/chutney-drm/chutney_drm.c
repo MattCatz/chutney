@@ -18,7 +18,8 @@
  * (mhal's allocation callbacks). U-Boot's bootlogo shows its logo on video
  * layer 0, below the GOP; at load the rootfs's logo goes up on the GOP over
  * it, and that layer is taken down and its memory given back to the kernel
- * a vsync later.
+ * a vsync later. The rootfs's logo is a buffer only the plane holds: the
+ * first client's frame replaces it, and that frees it.
  *
  * The other GOP (GOP 0, also one window, no scaling) is an overlay plane,
  * ARGB1555 with pixel alpha (mhal takes no 565 or 32-bit source on it, and
@@ -28,10 +29,6 @@
  * same update without the master check. A commit that touches only this
  * plane sends no vblank event, the primary's update owns the CRTC's event.
  *
- * /dev/fb0 is this driver's own emulation, not DRM's fbdev helpers (those
- * need FB_DEFERRED_IO, which reshapes struct fb_info under the stock
- * fbdev.ko): ARGB8888 pages with MIU addresses in smem_start, panned by
- * atomic commits, plus FBIO_WAITFORVSYNC and the global-alpha ioctls.
  * /sys/devices/platform/chutney-drm/timing reports the panel size and
  * .../colortemp takes the blue light's B G R gains (128 = 1.0).
  *
@@ -45,7 +42,6 @@
  * the queue and asks for the same interrupt.
  */
 #include <linux/dma-mapping.h>
-#include <linux/fb.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -215,13 +211,6 @@ struct mmap_reserved {
 extern struct mmap_reserved mmap_reserved_config[];
 extern int mstar_driver_boot_mmap_reserved_buffer_num;
 
-/* Miyoo's MI_FB_GlobalAlpha_t and the ioctls `l` calls. */
-struct mi_fb_global_alpha {
-	u8 enable, channel, alpha0, alpha1, global, reserved;
-};
-#define FBIOGET_GLOBAL_ALPHA _IOR('F', 0x64, struct mi_fb_global_alpha)
-#define FBIOSET_GLOBAL_ALPHA _IOW('F', 0x65, struct mi_fb_global_alpha)
-
 struct chutney_fb {
 	struct drm_framebuffer base;
 	struct drm_gem_cma_object *obj;
@@ -248,11 +237,6 @@ struct chutney {
 	/* the boot logo's reserved area: 0 shown, 1 our buffer set, 2 freed */
 	int logo;
 	struct work_struct logo_work;
-	struct mi_fb_global_alpha alpha;
-	/* /dev/fb0 */
-	struct fb_info *info;
-	struct drm_gem_cma_object *fbdev_obj;
-	struct chutney_fb *fbdev_fb;
 	/* the GE: every mhal GFX call under ge_lock */
 	struct mutex ge_lock;
 	bool ge_nearest;
@@ -265,7 +249,7 @@ struct chutney {
 	struct delayed_work ge_reap;
 };
 
-/* A GEM object: the CMA helpers' (dumb buffers, /dev/fb0's, imports),
+/* A GEM object: the CMA helpers' (dumb buffers, the boot logo, imports),
  * write-combined, or a cached one of DRM_IOCTL_CHUTNEY_GEM_CREATE's. */
 struct chutney_bo {
 	struct drm_gem_cma_object cma;	/* first: the CMA helpers kfree it as theirs */
@@ -305,35 +289,10 @@ static u32 gop_format(u32 drm_format)
 	return RGN_ARGB8888;
 }
 
-static bool has_alpha(u32 drm_format)
-{
-	switch (drm_format) {
-	case DRM_FORMAT_ARGB8888:
-	case DRM_FORMAT_ARGB1555:
-	case DRM_FORMAT_ARGB4444:
-		return true;
-	}
-	return false;
-}
-
 static const u32 formats[] = {
 	DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_RGB565,
 	DRM_FORMAT_XRGB1555, DRM_FORMAT_ARGB1555, DRM_FORMAT_XRGB4444, DRM_FORMAT_ARGB4444,
 };
-
-/* Formats with alpha follow the global-alpha setting (constant 0xff by
- * default, as /dev/l left it); the X formats are opaque. */
-static void apply_alpha(struct chutney *c, u32 drm_format)
-{
-	const struct mi_fb_global_alpha *a = &c->alpha;
-
-	if (has_alpha(drm_format) && a->enable && a->channel)
-		MHAL_RGN_GopSetAlphaType(GOP, GWIN, RGN_ALPHA_PIXEL, a->global);
-	else if (has_alpha(drm_format))
-		MHAL_RGN_GopSetAlphaType(GOP, GWIN, RGN_ALPHA_CONSTANT, a->global);
-	else
-		MHAL_RGN_GopSetAlphaType(GOP, GWIN, RGN_ALPHA_CONSTANT, 0xff);
-}
 
 /* ---- framebuffers ---- */
 
@@ -610,7 +569,8 @@ static void chutney_update(struct drm_simple_display_pipe *pipe, struct drm_plan
 				c->fmt = fmt;
 				c->width = 0;
 			}
-			apply_alpha(c, fb->pixel_format);
+			/* opaque, the pixels' alpha ignored */
+			MHAL_RGN_GopSetAlphaType(GOP, GWIN, RGN_ALPHA_CONSTANT, 0xff);
 			c->drm_format = fb->pixel_format;
 		}
 		if (w != c->width || h != c->height || fb->pitches[0] != c->pitch) {
@@ -823,49 +783,23 @@ static void chutney_disable_vblank(struct drm_device *drm, unsigned int pipe)
 {
 }
 
-/* ---- /dev/fb0 ---- */
 
 /*
- * Room for three 640x480 or two 752x560 ARGB8888 pages: what fbdev.ko's
- * 4 MiB held of either (yres_virtual = yres * pages, at most 3).
+ * The plane state holds the only reference to the logo's framebuffer, so the
+ * first frame a client commits frees it.
  */
-#define FBDEV_SIZE PAGE_ALIGN(3 * FB_W * FB_H * 4)
-
-static u32 fbdev_pages(u32 w, u32 h)
-{
-	return min_t(u32, FBDEV_SIZE / (w * h * 4), 3);
-}
-
-/* The DRM framebuffer /dev/fb0 scans out of, for its current geometry. */
-static int fbdev_set_fb(struct chutney *c, u32 w, u32 h)
-{
-	struct drm_mode_fb_cmd2 cmd = {
-		.width = w, .height = h * fbdev_pages(w, h), .pixel_format = DRM_FORMAT_ARGB8888,
-		.pitches = { w * 4 },
-	};
-	struct drm_gem_cma_object *obj = c->fbdev_obj;
-	struct chutney_fb *cfb;
-
-	if (c->fbdev_fb && c->fbdev_fb->base.width == w && c->fbdev_fb->base.pitches[0] == w * 4)
-		return 0;
-	drm_gem_object_reference(&obj->base);
-	cfb = chutney_fb_alloc(c->drm, &cmd, obj);
-	if (IS_ERR(cfb)) {
-		drm_gem_object_unreference_unlocked(&obj->base);
-		return PTR_ERR(cfb);
-	}
-	if (c->fbdev_fb)
-		drm_framebuffer_unreference(&c->fbdev_fb->base);
-	c->fbdev_fb = cfb;
-	return 0;
-}
-
-/* Shows the fbdev buffer; does nothing while a DRM master drives the display. */
-static int fbdev_commit(struct chutney *c, struct fb_var_screeninfo *var)
+static int logo_show(struct chutney *c)
 {
 	struct drm_device *drm = c->drm;
 	struct drm_crtc *crtc = &c->pipe.crtc;
 	struct drm_plane *plane = &c->pipe.plane;
+	struct drm_mode_fb_cmd2 cmd = {
+		.width = FB_W, .height = FB_H, .pixel_format = DRM_FORMAT_ARGB8888,
+		.pitches = { FB_W * 4 },
+	};
+	const struct firmware *fw;
+	struct drm_gem_cma_object *obj;
+	struct chutney_fb *cfb;
 	struct drm_display_mode mode;
 	struct drm_atomic_state *state;
 	struct drm_crtc_state *cs;
@@ -873,13 +807,27 @@ static int fbdev_commit(struct chutney *c, struct fb_var_screeninfo *var)
 	struct drm_connector_state *conn;
 	int ret;
 
-	if (READ_ONCE(drm->master))
-		return 0;
-	fill_mode(&mode, var->xres, var->yres);
+	if (request_firmware(&fw, "chutney-logo.argb", &c->pdev->dev))
+		return -ENOENT;
+	if (fw->size != FB_W * FB_H * 4) {
+		release_firmware(fw);
+		return -EINVAL;
+	}
+	obj = drm_gem_cma_create(drm, PAGE_ALIGN(fw->size));
+	if (IS_ERR(obj)) {
+		release_firmware(fw);
+		return PTR_ERR(obj);
+	}
+	memcpy(obj->vaddr, fw->data, fw->size);
+	release_firmware(fw);
+	cfb = chutney_fb_alloc(drm, &cmd, obj);   /* takes the object's reference */
+	if (IS_ERR(cfb)) {
+		drm_gem_object_unreference_unlocked(&obj->base);
+		return PTR_ERR(cfb);
+	}
+
+	fill_mode(&mode, FB_W, FB_H);
 	drm_modeset_lock_all(drm);
-	ret = fbdev_set_fb(c, var->xres, var->yres);
-	if (ret)
-		goto unlock;
 	state = drm_atomic_state_alloc(drm);
 	if (!state) {
 		ret = -ENOMEM;
@@ -911,15 +859,15 @@ static int fbdev_commit(struct chutney *c, struct fb_var_screeninfo *var)
 	ret = drm_atomic_set_crtc_for_plane(ps, crtc);
 	if (ret)
 		goto fail;
-	drm_atomic_set_fb_for_plane(ps, &c->fbdev_fb->base);
+	drm_atomic_set_fb_for_plane(ps, &cfb->base);
 	ps->crtc_x = 0;
 	ps->crtc_y = 0;
-	ps->crtc_w = var->xres;
-	ps->crtc_h = var->yres;
+	ps->crtc_w = FB_W;
+	ps->crtc_h = FB_H;
 	ps->src_x = 0;
-	ps->src_y = var->yoffset << 16;
-	ps->src_w = var->xres << 16;
-	ps->src_h = var->yres << 16;
+	ps->src_y = 0;
+	ps->src_w = FB_W << 16;
+	ps->src_h = FB_H << 16;
 
 	ret = drm_atomic_commit(state);   /* blocking: returns after the vsync */
 	if (ret == 0)
@@ -928,196 +876,8 @@ fail:
 	drm_atomic_state_free(state);
 unlock:
 	drm_modeset_unlock_all(drm);
+	drm_framebuffer_unreference(&cfb->base);
 	return ret;
-}
-
-static int fbdev_check_var(struct fb_var_screeninfo *var, struct fb_info *info)
-{
-	struct chutney *c = info->par;
-	u32 pages;
-
-	if (var->bits_per_pixel != 32 || !size_ok(c, var->xres, var->yres) || var->xoffset)
-		return -EINVAL;
-	pages = fbdev_pages(var->xres, var->yres);
-	var->xres_virtual = var->xres;
-	var->yres_virtual = clamp(var->yres_virtual, var->yres, var->yres * pages);
-	if (var->yoffset + var->yres > var->yres_virtual)
-		return -EINVAL;
-	var->red = info->var.red;
-	var->green = info->var.green;
-	var->blue = info->var.blue;
-	var->transp = info->var.transp;
-	return 0;
-}
-
-static int fbdev_set_par(struct fb_info *info)
-{
-	struct chutney *c = info->par;
-
-	info->fix.line_length = info->var.xres * 4;
-	return fbdev_commit(c, &info->var);
-}
-
-/*
- * Returns once the new page is on screen (the commit waits for the vsync),
- * as fbdev.ko's pan did: its callers draw into the other page next.
- */
-static int fbdev_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
-{
-	struct chutney *c = info->par;
-	/* the fb core copies var's offsets into info->var only after this returns */
-	struct fb_var_screeninfo v = info->var;
-	int ret;
-
-	v.xoffset = var->xoffset;
-	v.yoffset = var->yoffset;
-	ret = fbdev_commit(c, &v);
-	return ret;
-}
-
-static int fbdev_ioctl(struct fb_info *info, unsigned int cmd, unsigned long arg)
-{
-	struct chutney *c = info->par;
-	struct mi_fb_global_alpha a;
-	struct drm_crtc *crtc = &c->pipe.crtc;
-
-	switch (cmd) {
-	case FBIO_WAITFORVSYNC:
-		if (!crtc->state || !crtc->state->active)
-			return -EBUSY;
-		drm_crtc_wait_one_vblank(crtc);
-		return 0;
-	case FBIOGET_GLOBAL_ALPHA:
-		return copy_to_user((void __user *)arg, &c->alpha, sizeof(a)) ? -EFAULT : 0;
-	case FBIOSET_GLOBAL_ALPHA:
-		if (copy_from_user(&a, (void __user *)arg, sizeof(a)))
-			return -EFAULT;
-		mutex_lock(&c->hw_lock);
-		c->alpha = a;
-		if (crtc->primary->state && crtc->primary->state->fb)
-			apply_alpha(c, crtc->primary->state->fb->pixel_format);
-		mutex_unlock(&c->hw_lock);
-		return 0;
-	}
-	return -ENOTTY;
-}
-
-/* MIU address in smem_start, as fbdev.ko: map the CPU address behind it. */
-static int fbdev_mmap(struct fb_info *info, struct vm_area_struct *vma)
-{
-	unsigned long size = vma->vm_end - vma->vm_start;
-	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
-
-	if (off > info->fix.smem_len || size > info->fix.smem_len - off)
-		return -EINVAL;
-	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-	return remap_pfn_range(vma, vma->vm_start,
-			       ((info->fix.smem_start + MIU_BASE) >> PAGE_SHIFT) + vma->vm_pgoff,
-			       size, vma->vm_page_prot);
-}
-
-static struct fb_ops fbdev_ops = {
-	.owner = THIS_MODULE,
-	.fb_check_var = fbdev_check_var,
-	.fb_set_par = fbdev_set_par,
-	.fb_pan_display = fbdev_pan_display,
-	.fb_ioctl = fbdev_ioctl,
-	.fb_mmap = fbdev_mmap,
-};
-
-/*
- * The boot logo the rootfs carries (/lib/firmware/chutney-logo.argb, from
- * device/logo): a 640x480 ARGB8888 frame as /dev/fb0 holds one, into its
- * page 0.
- */
-static bool logo_load(struct chutney *c)
-{
-	const struct firmware *fw;
-	bool ok;
-
-	if (request_firmware(&fw, "chutney-logo.argb", &c->pdev->dev))
-		return false;
-	ok = fw->size == FB_W * FB_H * 4;
-	if (ok)
-		memcpy(c->fbdev_obj->vaddr, fw->data, fw->size);
-	release_firmware(fw);
-	return ok;
-}
-
-static int fbdev_init(struct chutney *c)
-{
-	struct drm_gem_cma_object *obj;
-	struct fb_info *info;
-	int ret;
-
-	obj = drm_gem_cma_create(c->drm, FBDEV_SIZE);   /* zeroed by the DMA API */
-	if (IS_ERR(obj))
-		return PTR_ERR(obj);
-	c->fbdev_obj = obj;
-
-	info = framebuffer_alloc(0, c->drm->dev);
-	if (!info)
-		return -ENOMEM;
-	c->info = info;
-	info->par = c;
-	info->fbops = &fbdev_ops;
-	info->flags = FBINFO_DEFAULT | FBINFO_HWACCEL_YPAN;
-	info->screen_base = obj->vaddr;
-	info->screen_size = obj->base.size;
-	strlcpy(info->fix.id, "MStar FB0", sizeof(info->fix.id));
-	info->fix.smem_start = obj->paddr - MIU_BASE;
-	info->fix.smem_len = obj->base.size;
-	info->fix.type = FB_TYPE_PACKED_PIXELS;
-	info->fix.visual = FB_VISUAL_TRUECOLOR;
-	info->fix.ypanstep = 1;
-	info->fix.line_length = FB_W * 4;
-	info->fix.accel = FB_ACCEL_NONE;
-	/* fbdev.ko's var for its ARGB8888 layer */
-	info->var.xres = info->var.xres_virtual = FB_W;
-	info->var.yres = FB_H;
-	info->var.yres_virtual = FB_H * fbdev_pages(FB_W, FB_H);
-	info->var.bits_per_pixel = 32;
-	info->var.blue = (struct fb_bitfield){ 0, 8, 0 };
-	info->var.green = (struct fb_bitfield){ 8, 8, 0 };
-	info->var.red = (struct fb_bitfield){ 16, 8, 0 };
-	info->var.transp = (struct fb_bitfield){ 24, 8, 0 };
-	info->var.height = info->var.width = -1;
-	info->var.pixclock = 8037;
-	info->var.left_margin = info->var.right_margin = info->var.hsync_len = 64;
-	info->var.upper_margin = info->var.lower_margin = 32;
-	info->var.vsync_len = 2;
-	info->var.activate = FB_ACTIVATE_NOW;
-
-	ret = register_framebuffer(info);
-	if (ret)
-		return ret;
-	/* The logo goes up on the GOP, over U-Boot's, and stays until userspace
-	 * draws. */
-	if (logo_load(c))
-		fbdev_commit(c, &info->var);
-	return 0;
-}
-
-static void fbdev_fini(struct chutney *c)
-{
-	if (c->info) {
-		if (c->info->dev)
-			unregister_framebuffer(c->info);
-		framebuffer_release(c->info);
-	}
-	if (c->fbdev_fb)
-		drm_framebuffer_unreference(&c->fbdev_fb->base);
-	if (c->fbdev_obj)
-		drm_gem_object_unreference_unlocked(&c->fbdev_obj->base);
-}
-
-/* A DRM client went away: /dev/fb0 is the display again. */
-static void chutney_lastclose(struct drm_device *drm)
-{
-	struct chutney *c = drm->dev_private;
-
-	if (c->info)
-		fbdev_commit(c, &c->info->var);
 }
 
 /* ---- the driver ---- */
@@ -1715,7 +1475,6 @@ static const struct file_operations chutney_fops = {
 
 static struct drm_driver chutney_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_PRIME,
-	.lastclose = chutney_lastclose,
 	.open = chutney_open,
 	.postclose = chutney_postclose,
 	.master_set = chutney_master_set,
@@ -1976,8 +1735,6 @@ static int __init chutney_init(void)
 	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
-	/* what /dev/l set at boot: constant alpha 0xff, the window opaque */
-	c->alpha = (struct mi_fb_global_alpha){ 0, 1, 0xff, 0xff, 0xff, 0 };
 	mutex_init(&c->hw_lock);
 	INIT_WORK(&c->logo_work, logo_work);
 	mutex_init(&c->ge_lock);
@@ -2009,7 +1766,7 @@ static int __init chutney_init(void)
 	drm->mode_config.min_width = 1;		/* overlay buffers; chutney_check floors the primary */
 	drm->mode_config.min_height = 1;
 	drm->mode_config.max_width = MAX_W;
-	drm->mode_config.max_height = MAX_H * 3;   /* fbdev's paged buffer */
+	drm->mode_config.max_height = MAX_H;
 	drm->mode_config.funcs = &chutney_mode_config_funcs;
 	drm->mode_config.helper_private = &chutney_mode_config_helpers;
 	ret = drm_connector_init(drm, &c->connector, &chutney_connector_funcs,
@@ -2050,9 +1807,9 @@ static int __init chutney_init(void)
 	ret = drm_dev_register(drm, 0);
 	if (ret)
 		goto ge;
-	ret = fbdev_init(c);
-	if (ret)
-		goto unregister;
+	/* the logo stays up until userspace draws; without it, U-Boot's */
+	if (logo_show(c))
+		pr_warn("chutney_drm: no boot logo\n");
 	ret = device_create_file(&pdev->dev, &dev_attr_timing);
 	if (!ret)
 		ret = device_create_file(&pdev->dev, &dev_attr_colortemp);
@@ -2064,7 +1821,6 @@ static int __init chutney_init(void)
 	return 0;
 
 unregister:
-	fbdev_fini(c);
 	drm_dev_unregister(drm);
 ge:
 	ge_fini(c);
@@ -2085,7 +1841,6 @@ static void __exit chutney_exit(void)
 {
 	struct chutney *c = the;
 
-	fbdev_fini(c);
 	drm_dev_unregister(c->drm);
 	drm_modeset_lock_all(c->drm);
 	drm_atomic_helper_disable_all(c->drm, c->drm->mode_config.acquire_ctx);

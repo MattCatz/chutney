@@ -3,16 +3,9 @@
  *
  * LVGL display drivers on chutney_drm's KMS ioctls, without libdrm.
  *
- * The screen: LVGL renders straight into two DRM dumb buffers (XRGB8888,
- * write-combined, so blending's read-back is slow and the frame is best drawn
- * opaque), and a page flip shows the finished one at the next vsync. The
- * process is the DRM master while the display exists, so /dev/fb0 clients
- * are held off the screen until it is deleted.
- *
- * The overlay: a small ARGB1555 plane (GOP 0) over whatever owns the screen,
- * for a process that is not the master (batmon's low-battery icon). LVGL
- * renders ARGB8888 into a cached buffer, each frame is packed into the
- * plane's dumb buffer, and chutney_drm's overlay ioctl places and shows it.
+ * The screen's dumb buffers are write-combined: blending's read-back is slow,
+ * so draw the frame opaque. The overlay plane is for a process that is not
+ * the DRM master.
  */
 
 #ifndef LV_CHUTNEY_DRM_H

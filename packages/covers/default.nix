@@ -7,8 +7,9 @@
 , deps        # onion-deps: Miyoo's language files
 }:
 
-# The Covers view launcher, runtime.sh's in place of MainUI. It takes DRM
-# master, so nothing else may hold the screen.
+# The Covers view launcher. It takes DRM master, so nothing else may hold the screen.
+# games service (onion/services), or runtime.sh's in place of MainUI. It
+# takes DRM master, so nothing else may hold the screen.
 stdenv.mkDerivation {
   pname = "covers";
   version = "0.1";
@@ -19,8 +20,9 @@ stdenv.mkDerivation {
     $CC -O2 -Wall -Wextra -Wno-missing-field-initializers -std=gnu11 \
       -DSHUTDOWN=\"${onion}/bin/shutdown\" -DLANG_DIR=\"${deps}/share/miyoo/app/lang\" \
       -DSCRIPT_DIR=\"${onion}/share/chutney/script\" -DAXP=\"${onion}/bin/axp\" \
+      -DS6_BIN=\"${s6}/bin\" -DCORES_DIR=\"${deps}/lib/retroarch/cores\" \
       -DRETROARCH_APP=\"${onion}/share/chutney/launch/App/RetroArch/launch.sh\" \
-      -o covers covers.c settings.c tweaks.c wifi.c $($PKG_CONFIG --cflags --libs lvgl libpng libcjson) -lm -pthread
+      -o covers covers.c game.c settings.c tweaks.c wifi.c $($PKG_CONFIG --cflags --libs lvgl libpng libcjson) -lm -pthread
   '';
   installPhase = ''
     install -D -m 755 covers $out/bin/covers

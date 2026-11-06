@@ -56,7 +56,9 @@ and down with `s6-rc -u|-d change`.
 | `blue-light` | oneshot | `mount-sdcard`, `clock`, `load-modules` | `blue_light.sh check`: Tweaks' schedule, else the filter left on, through `chutney_drm`'s `colortemp` | |
 | `ssh-keys` | oneshot | `mount-sdcard`, `mount-tmp` | root's `authorized_keys` from `.tmp_update/etc/dropbear/` on the card into `/var/lib/dropbear` | |
 | `network-watch` | longrun | `settings` | `network-sync.sh` at boot, then on every `system.json` write (`inotifyd`) | |
-| `onion` | longrun | all of the above but `suspend`, `blue-light`, `blue-light-schedule`, `low-battery`, `achivmentsd`, `boot-log`, `network-watch` | the UI session: chutney's fork of `runtime.sh` | `finish`: SIGTERM to the session's process group (MainUI, a game, an app), SIGKILL after 8 s; s6 itself signals only `runtime.sh` |
+| `games` | longrun | all of the above but `suspend`, `blue-light`, `blue-light-schedule`, `low-battery`, `achivmentsd`, `boot-log`, `network-watch` | supervises the game being played, an instance named for its ROM (`packages/covers/game.c`): `covers --run`, then `covers --ended` as its finish, which stops what is left of its process group and brings `covers` back up | |
+| `covers` | longrun | as `games`, and `games` | the launcher: creates the game's instance, then exits and stays down (`s6-svc -O`) until the instance's finish brings it up | |
+| `onion` | longrun, not at boot | as `games` | the UI session as Onion ran it: chutney's fork of `runtime.sh`, with covers as its launcher. Never up with `covers`: both hold the screen | `finish`: SIGTERM to the session's process group (covers, a game, an app), SIGKILL after 8 s; s6 itself signals only `runtime.sh` |
 
 Every setup oneshot exits 0 whatever happens, so a failed step does not keep
 `onion` from starting.

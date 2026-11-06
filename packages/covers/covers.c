@@ -12,13 +12,15 @@
  * closing), Select opens MainUI's settings (settings.c). Menu is osd's:
  * covers is the launcher to it, as MainUI is, and its actions end covers
  * with SIGTERM. Each second with frames drawn, stderr gets the frame count
- * A launch is MainUI's: the platform's Emu/<X>/config.json is the one whose
- * rompath is the game's folder, its launch script and the ROM go into
- * /tmp/cmd_to_run.sh, the game to the top of Roms/recentlist.json, and
- * covers exits. runtime.sh moves the command into place, runs it, and starts
- * covers again when it ends.
+ * Under the covers service (COVERS_SUPERVISED set), the game is an instance
+ * of the games service, created once covers has released the screen, and
+ * covers stays down until the instance's finish brings it back (game.c).
+ * Under runtime.sh, it is MainUI's: the platform's Emu/<X>/config.json is
+ * the one whose rompath is the game's folder, and its launch script and the
+ * ROM go into /tmp/cmd_to_run.sh for runtime.sh to run.
  *
- * usage: covers [ROOT]   (default /mnt/SDCARD/Roms) */
+ * usage: covers [ROOT]   (default /mnt/SDCARD/Roms)
+ *        covers --run NAME, covers --ended NAME CODE SIGNAL   (game.c) */
 #include <lvgl/lvgl.h>
 #include <cjson/cJSON.h>
 
@@ -40,6 +42,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "game.h"
 #include "settings.h"
 
 #define INPUT_DEV  "/dev/input/event0"
@@ -1218,35 +1221,9 @@ static char *slurp(const char *path)
 
 static bool platform_launch(int pi, char *out, size_t size)
 {
-    char want[PATH_MAX], dir[PATH_MAX], have[PATH_MAX];
-    struct dirent *e;
-    DIR *d;
-    bool found = false;
-
+    char dir[PATH_MAX];
     snprintf(dir, sizeof dir, "%s/%s", lib_root, platforms[pi]);
-    if (!realpath(dir, want) || !(d = opendir(EMU_DIR))) return false;
-    while (!found && (e = readdir(d))) {
-        char cfg[PATH_MAX], *text;
-        cJSON *root;
-        const cJSON *rom, *launch;
-        if (e->d_name[0] == '.') continue;
-        snprintf(cfg, sizeof cfg, EMU_DIR "/%s/config.json", e->d_name);
-        if (!(text = slurp(cfg))) continue;
-        root = cJSON_Parse(text);
-        free(text);
-        rom = cJSON_GetObjectItemCaseSensitive(root, "rompath");
-        launch = cJSON_GetObjectItemCaseSensitive(root, "launch");
-        if (cJSON_IsString(rom) && cJSON_IsString(launch)) {
-            snprintf(dir, sizeof dir, EMU_DIR "/%s/%s", e->d_name, rom->valuestring);
-            if (realpath(dir, have) && !strcmp(have, want)) {
-                snprintf(out, size, EMU_DIR "/%s/%s", e->d_name, launch->valuestring);
-                found = true;
-            }
-        }
-        cJSON_Delete(root);
-    }
-    closedir(d);
-    return found;
+    return game_emu_launch(dir, out, size);
 }
 
 /* MainUI names a ROM by way of Emu/<X>/../../Roms, so an older entry for
@@ -1296,6 +1273,10 @@ static void recent_add(const game_t *g, const char *launch)
     free(text);
 }
 
+/* Under the covers service, the instance to create once the screen is
+ * released (game.c); under runtime.sh, the command goes to CMD_TO_RUN */
+static char pending[NAME_MAX + 1];
+
 static void launch(void)
 {
     char script[PATH_MAX];
@@ -1306,6 +1287,15 @@ static void launch(void)
 
     if (!platform_launch(g->platform, script, sizeof script)) {
         fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", platforms[g->platform]);
+        return;
+    }
+    if (game_supervised()) {
+        if (!game_name(g->path, pending, sizeof pending)) {
+            fprintf(stderr, "covers: %s: no instance name for it\n", g->path);
+            return;
+        }
+        recent_add(g, script);
+        quit = 1;
         return;
     }
     if (!(f = fopen(CMD_TO_RUN, "w"))) {
@@ -1321,8 +1311,13 @@ static void launch(void)
 
 static void launch_app(const char *script)
 {
-    FILE *f = fopen(CMD_TO_RUN, "w");
-    if (!f) {
+    FILE *f;
+    if (game_supervised()) {
+        if (game_name(script, pending, sizeof pending)) quit = 1;
+        else fprintf(stderr, "covers: %s: no instance name for it\n", script);
+        return;
+    }
+    if (!(f = fopen(CMD_TO_RUN, "w"))) {
         fprintf(stderr, "covers: %s: %s\n", CMD_TO_RUN, strerror(errno));
         return;
     }
@@ -1464,6 +1459,10 @@ static void on_signal(int sig)
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "--run")) return game_run(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "--ended"))
+        return game_ended(argv[2], argc > 3 ? argv[3] : NULL, argc > 4 ? argv[4] : NULL);
+
     const char *root = lib_root = argc > 1 ? argv[1] : "/mnt/SDCARD/Roms";
     lv_display_t *disp;
     lv_indev_t *keys;
@@ -1482,6 +1481,7 @@ int main(int argc, char **argv)
         return 1;
     }
     fav_load(root);
+    if (game_supervised()) game_clear();
 
     ev_fd = open(INPUT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (ev_fd < 0) {
@@ -1585,5 +1585,7 @@ int main(int argc, char **argv)
     state_save(focus_game());
     lv_display_delete(disp);
     close(ev_fd);
+    if (game_supervised() && game_power_off()) return 0;
+    if (*pending) return game_start(pending) ? 0 : 1;
     return 0;
 }

@@ -154,7 +154,7 @@ static void release(lv_chutney_drm_t * d)
 
     if(d->fd >= 0) {
         for(i = 0; i < PAGES; i++) free_page(d->fd, &d->page[i]);
-        close(d->fd);   /* the driver puts /dev/fb0 back on screen at last close */
+        close(d->fd);   /* the last client gone, the screen is dark until the next draws */
     }
     lv_free(d);
 }

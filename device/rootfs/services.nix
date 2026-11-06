@@ -86,7 +86,7 @@ let
 
     # The display before the store: mhal.ko (device/mhal), DRM and
     # chutney_drm from /lib/modules, which bring up the panel and register
-    # /dev/dri/card0 and /dev/fb0 (mdevd makes the nodes).
+    # /dev/dri/card0 (mdevd makes the node).
     display = {
       type = "oneshot";
       up = ''
@@ -119,6 +119,9 @@ let
     + lib.optionalString (s ? timeout-finish) (line "timeout-finish" (toString s.timeout-finish))
     + lib.optionalString (s ? notification-fd) (line "notification-fd" (toString s.notification-fd))
     + lib.optionalString (s ? down-signal) (line "down-signal" s.down-signal)
+    # an instanced service's template (s6-instance-maker's layout): a
+    # service directory each instance gets a copy of
+    + lib.optionalString (s ? template) "cp -r ${s.template} ${d}/template\nchmod -R u+w ${d}/template\n"
     + entries "dependencies.d" (s.dependencies or [ ])
     + entries "contents.d" (s.contents or [ ]);
 in

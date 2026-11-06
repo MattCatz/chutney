@@ -7,6 +7,7 @@
 , callPackage
 , busybox
 , execline
+, s6
 , miyooBlobs
 , onion
 , osd
@@ -414,15 +415,66 @@ let
           /bin/sh -c "echo $$ > /run/onion.pgid && exec /bin/sh ${onion}/share/chutney/runtime.sh"'';
         finish = "${script "onion-finish"}";
         timeout-finish = 15000;
-        dependencies = [
-          "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "load-modules" "sound"
-          "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
-          "device-info" "screen-resolution" "launcher-sync" "clear-logs" "swap" "settings" "backlight"
-          "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "charging"
-        ];
+        dependencies = uiDependencies;
+        boot = false;   # covers' in its place; never both up, they hold the screen
+      };
+
+      # games supervises its instances (s6-instance-maker's run: an s6-svscan
+      # on instance/); covers, the launcher, creates one and exits, staying
+      # down (s6-svc -O) until the instance's finish brings it up. s6-rc's
+      # live copy of the service directory leaves out the empty instance/ and
+      # instances/, and keeps the store's read-only template, which every
+      # instance copies and must write its supervise/ into.
+      games = {
+        type = "longrun";
+        run = ''
+          ${el}/foreground { ${bb}/mkdir -p instance instances }
+          ${el}/foreground { ${bb}/chmod -R u+w template }
+          ${el}/fdmove -c 2 1 ${s6}/bin/s6-svscan -d3 -c4 -- instance'';
+        notification-fd = 3;
+        template = gameTemplate;
+        dependencies = uiDependencies;
+      };
+      covers = {
+        type = "longrun";
+        run = uiEnv + ''
+          ${el}/export COVERS_SUPERVISED 1
+          ${covers}/bin/covers'';
+        dependencies = uiDependencies ++ [ "games" ];
       };
     };
   };
+
+  # Arguments: the instance name to run, exit code, signal and name to
+  # finish. SDL's audio opens the card through alsa-lib's plug, not its dmix
+  # "default".
+  # code, signal and name to finish.
+  uiEnv = ''
+    ${el}/export PATH ${covers}/bin:${path}:/bin
+    ${el}/export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE plughw:0,0
+  '';
+  gameTemplate = runCommand "game-template" { } ''
+    mkdir $out
+    cat > $out/run <<'EOF'
+    #!${el}/execlineb -S1
+    ${uiEnv}
+    ${covers}/bin/covers --run $1
+    EOF
+    cat > $out/finish <<'EOF'
+    #!${el}/execlineb -S3
+    ${uiEnv}
+    ${covers}/bin/covers --ended $3 $1 $2
+    EOF
+    sed -i 's/^    //' $out/run $out/finish
+    chmod 755 $out/run $out/finish
+    echo 15000 > $out/timeout-finish
+  '';
+  uiDependencies = [
+    "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "load-modules" "sound"
+    "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
+    "device-info" "screen-resolution" "launcher-sync" "clear-logs" "swap" "settings" "backlight"
+    "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "charging"
+  ];
 
   switch = script "chutney-switch";
 in

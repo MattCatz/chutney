@@ -2,21 +2,9 @@
   SDL3 "chutney" video driver for the Miyoo Mini Plus (SigmaStar SSD202) on
   chutney_drm (KMS).
 
-  Presents through /dev/dri/card0: three dumb buffers, shown in turn by page
-  flips. A present hands its page to the flip thread and returns once the
-  page before it is on screen, so the page drawn next is never the one on
-  screen or the one about to be. The flip thread waits for that flip's event,
-  then for the engine's work on the new page (the fence the renderer left on
-  the window), then queues its flip: the caller never waits for the engine
-  to finish a frame. A window the size of the mode draws straight into the
-  next page (write-combined memory: an app that reads its own pixels back
-  pays for it): an update of the whole window flips it and the app moves to
-  the page after, which holds the frame from two presents before; an update
-  first present until video quits, which holds /dev/fb0 clients off the
-  screen; an app that presents through its own DRM client (RetroArch) never
-  presents here and can take master itself. Input is
-  SDL's own evdev code; the driver only tells it which /dev/input devices
-  exist since libudev is not built in.
+  A present returns once the page before it is on screen, so the page drawn
+  next is never the one on screen or the one about to be. The pages are
+  write-combined: an app that reads its own pixels back pays for it.
 
   The engine handling began as Steward Fu's SDL2 "mini" driver's MI GFX
   (https://github.com/steward-fu/sdl2, LGPL-2.1); the SDL3 driver shape

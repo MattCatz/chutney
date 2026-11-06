@@ -227,7 +227,7 @@ static void CHUTNEY_CloseCard(SDL_VideoData *dd)
         for (i = 0; i < SDL_arraysize(dd->page); i++) {
             CHUTNEY_FreePage(dd, &dd->page[i]);
         }
-        close(dd->fd);   /* the driver puts /dev/fb0 back on screen at last close */
+        close(dd->fd);   /* the last client gone, the screen is dark until the next draws */
         dd->fd = -1;
         CHUTNEY_fd = -1;
     }
