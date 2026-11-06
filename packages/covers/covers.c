@@ -9,7 +9,8 @@
  * its games, laid out in a random order. Y makes the focused game a
  * Y favourites, Start opens the filter list (A flips favourites only, or
  * picks a platform and closes it; B or Start closes it; it applies on
- * closing), Select opens MainUI's settings (settings.c). Menu is osd's:
+ * closing), Select opens MainUI's settings (settings.c), X the game's menu
+ * of Reset game and Game core (gamemenu.c). Menu is osd's:
  * covers is the launcher to it, as MainUI is, and its actions end covers
  * with SIGTERM. Each second with frames drawn, stderr gets the frame count
  * Under the covers service (COVERS_SUPERVISED set), the game is an instance
@@ -43,6 +44,7 @@
 #include <unistd.h>
 
 #include "game.h"
+#include "gamemenu.h"
 #include "settings.h"
 
 #define INPUT_DEV  "/dev/input/event0"
@@ -1277,7 +1279,15 @@ static void recent_add(const game_t *g, const char *launch)
  * released (game.c); under runtime.sh, the command goes to CMD_TO_RUN */
 static char pending[NAME_MAX + 1];
 
-static void launch(void)
+static void reset_flag(bool on)
+{
+    FILE *f;
+    if (!on) unlink(GAME_RESET);
+    else if ((f = fopen(GAME_RESET, "w"))) fclose(f);
+}
+
+/* reset: without the game's auto save state */
+static void launch(bool reset)
 {
     char script[PATH_MAX];
     FILE *f;
@@ -1295,6 +1305,7 @@ static void launch(void)
             return;
         }
         recent_add(g, script);
+        reset_flag(reset);
         quit = 1;
         return;
     }
@@ -1305,8 +1316,26 @@ static void launch(void)
     fprintf(f, "\"%s\" \"%s\"\n", script, g->path);
     fclose(f);
     recent_add(g, script);
-    fprintf(stderr, "covers: launch %s\n", g->path);
+    reset_flag(reset);
+    fprintf(stderr, "covers: launch %s%s\n", g->path, reset ? " (reset)" : "");
     quit = 1;
+}
+
+static void game_menu(void)
+{
+    char script[PATH_MAX];
+    int gi = focus_game();
+    if (gi < 0) return;
+    const game_t *g = &games[gi];
+
+    if (!platform_launch(g->platform, script, sizeof script)) {
+        fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", platforms[g->platform]);
+        return;
+    }
+    stop_camera();
+    snap();
+    if (!gamemenu_open(g->title, g->path, script))
+        fprintf(stderr, "covers: %s: not RetroArch's, no game menu\n", script);
 }
 
 static void launch_app(const char *script)
@@ -1339,6 +1368,10 @@ static void on_key(lv_event_t *e)
         if (app) launch_app(app);
         return;
     }
+    if (gamemenu_shown()) {
+        if (gamemenu_key(k, fresh)) launch(true);
+        return;
+    }
     if (menu_sel >= 0) {
         switch (k) {
         case LV_KEY_UP: menu_move(-1); break;
@@ -1356,10 +1389,11 @@ static void on_key(lv_event_t *e)
     case LV_KEY_DOWN: move(0, 1); break;
     case LV_KEY_LEFT: move(-1, 0); break;
     case LV_KEY_RIGHT: move(1, 0); break;
-    case 'a': launch(); break;
+    case 'a': launch(false); break;
     case 'r': bring_similar(); break;
     case 'l': shuffle(); break;
     case 'y': toggle_fav(); break;
+    case 'x': game_menu(); break;
     case 's': menu_open(); break;
     case 'e':
         stop_camera();
@@ -1372,7 +1406,7 @@ static void on_key(lv_event_t *e)
 
 /* ---- input ---- */
 
-/* A, B, Y, L1, R1, Start and Select as plain characters: the keypad driver gives LV_KEY_ENTER and
+/* A, B, X, Y, L1, R1, Start and Select as plain characters: the keypad driver gives LV_KEY_ENTER and
  * LV_KEY_ESC meanings of its own and resends other keys while held. */
 static uint32_t map_key(uint16_t code)
 {
@@ -1383,6 +1417,7 @@ static uint32_t map_key(uint16_t code)
     case KEY_RIGHT: return LV_KEY_RIGHT;
     case KEY_SPACE: return 'a';      /* A */
     case KEY_LEFTCTRL: return 'b';   /* B */
+    case KEY_LEFTSHIFT: return 'x';  /* X */
     case KEY_LEFTALT: return 'y';    /* Y */
     case KEY_E: return 'l';          /* L1 */
     case KEY_T: return 'r';          /* R1 */
@@ -1481,6 +1516,7 @@ int main(int argc, char **argv)
         return 1;
     }
     fav_load(root);
+    reset_flag(false);   /* a reset whose launch never ran */
     if (game_supervised()) game_clear();
 
     ev_fd = open(INPUT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -1560,6 +1596,7 @@ int main(int argc, char **argv)
     frame_update();
     menu_create(scr);
     settings_create(scr);
+    gamemenu_create(scr);
 
     grp = lv_group_create();
     lv_group_add_obj(grp, frame);

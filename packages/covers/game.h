@@ -7,10 +7,24 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/* The next launch starts the game without loading its auto save state */
+ * runtime.sh's flag, which covers --run takes too */
+#define GAME_RESET "/tmp/reset_game"
+
 /* covers runs as the covers service, not under runtime.sh */
 bool game_supervised(void);
 /* The launch script of the Emu config whose rompath is dir */
 bool game_emu_launch(const char *dir, char *out, size_t size);
+/* The ROM a game's path stands for: the path, or for a folder the ROM in
+ * it; false when a folder has none */
+bool game_rom(const char *path, char *out, size_t size);
+/* The core an Emu launch script runs ("<x>_libretro", "" when it cannot
+ * be told); false when the script is not RetroArch's */
+bool game_default_core(const char *script, char *core, size_t size);
+/* The ROM's core override in its .game_config, "" when none */
+void game_core(const char *rom, char *core, size_t size);
+/* Sets it; NULL removes it */
+bool game_set_core(const char *rom, const char *core);
 /* The instance name of a ROM under ROMS, or of an app's script */
 bool game_name(const char *path, char *out, size_t size);
 /* With the screen released: the instance started, covers left down */

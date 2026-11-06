@@ -11,6 +11,7 @@
  * stopped by s6, and covers --ended leaves covers as it is. */
  * a process group of its own, recorded in ./pgid for the finish, since
  * launch.sh runs RetroArch as a child and s6 signals run alone; the
+ * GAME_RESET taken, the game then starting without its auto save state;
  * then the Emu launch script, or RetroArch with the game's core override.
  * shutdown when osd ordered one (or the battery ran low), else the
 #include "game.h"
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -101,7 +103,9 @@ bool game_supervised(void)
     return getenv("COVERS_SUPERVISED") != NULL;
 }
 
-bool game_emu_launch(const char *dir, char *out, size_t size)
+/* The Emu config whose rompath is dir: its launch script, and its extlist
+ * when ext is not NULL ("" when it has none) */
+static bool emu_config(const char *dir, char *out, size_t size, char *ext, size_t esize)
 {
     char want[PATH_MAX], path[PATH_MAX], have[PATH_MAX];
     struct dirent *e;
@@ -112,7 +116,7 @@ bool game_emu_launch(const char *dir, char *out, size_t size)
     while (!found && (e = readdir(d))) {
         char *text;
         cJSON *root;
-        const cJSON *rom, *launch;
+        const cJSON *rom, *launch, *list;
         if (e->d_name[0] == '.') continue;
         snprintf(path, sizeof path, EMU_DIR "/%s/config.json", e->d_name);
         if (!(text = slurp(path))) continue;
@@ -120,10 +124,12 @@ bool game_emu_launch(const char *dir, char *out, size_t size)
         free(text);
         rom = cJSON_GetObjectItemCaseSensitive(root, "rompath");
         launch = cJSON_GetObjectItemCaseSensitive(root, "launch");
+        list = cJSON_GetObjectItemCaseSensitive(root, "extlist");
         if (cJSON_IsString(rom) && cJSON_IsString(launch)) {
             snprintf(path, sizeof path, EMU_DIR "/%s/%s", e->d_name, rom->valuestring);
             if (realpath(path, have) && !strcmp(have, want)) {
                 snprintf(out, size, EMU_DIR "/%s/%s", e->d_name, launch->valuestring);
+                if (ext) snprintf(ext, esize, "%s", cJSON_IsString(list) ? list->valuestring : "");
                 found = true;
             }
         }
@@ -131,6 +137,52 @@ bool game_emu_launch(const char *dir, char *out, size_t size)
     }
     closedir(d);
     return found;
+}
+
+bool game_emu_launch(const char *dir, char *out, size_t size)
+{
+    return emu_config(dir, out, size, NULL, 0);
+}
+
+static bool in_list(const char *list, const char *x)
+{
+    size_t n = strlen(x);
+    for (const char *p = list; *p; p += strcspn(p, "|"), p += *p == '|')
+        if (strcspn(p, "|") == n && !strncasecmp(p, x, n)) return true;
+    return false;
+}
+
+/* A folder's ROM: its .m3u, else its .cue, else the first file its
+ * platform takes */
+ * .bin tracks MainUI hides), else the first file the extlist takes */
+bool game_rom(const char *path, char *out, size_t size)
+{
+    char dir[PATH_MAX], launch[PATH_MAX], list[512], best[NAME_MAX + 1] = "";
+    struct dirent **ents;
+    struct stat st;
+    int rank = 3, n;
+    const char *slash = strrchr(path, '/');
+
+    snprintf(out, size, "%s", path);
+    if (stat(path, &st) || !S_ISDIR(st.st_mode)) return true;
+    if (!slash) return false;
+    snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
+    if (!emu_config(dir, launch, sizeof launch, list, sizeof list)) return false;
+    if ((n = scandir(path, &ents, NULL, alphasort)) < 0) return false;
+    for (int i = 0; i < n; i++) {
+        const char *name = ents[i]->d_name, *dot = strrchr(name, '.');
+        int r = !dot || name[0] == '.' || !in_list(list, dot + 1) ? 3
+              : !strcasecmp(dot, ".m3u") ? 0 : !strcasecmp(dot, ".cue") ? 1 : 2;
+        if (r < rank) {
+            rank = r;
+            snprintf(best, sizeof best, "%s", name);
+        }
+        free(ents[i]);
+    }
+    free(ents);
+    if (rank == 3) return false;
+    snprintf(out, size, "%s/%s", path, best);
+    return true;
 }
 
 bool game_name(const char *path, char *out, size_t size)
@@ -210,52 +262,159 @@ bool game_start(const char *name)
 
 /* ---- covers --run ---- */
 
+/* The script's text, then that of the script its first exec runs (a card
+ * shim's store script) */
+static char *launcher_text(const char *script)
+{
+    char *text = slurp(script), *line, *end;
+    for (line = text; line && *line; line = *end ? end + 1 : end) {
+        const char *p = line + strspn(line, " \t");
+        char target[PATH_MAX], *inner, *both;
+        size_t n;
+        end = line + strcspn(line, "\n");
+        if (strncmp(p, "exec ", 5)) continue;
+        p += 5 + strspn(p + 5, " \t");
+        n = strcspn(p, " \t\n");
+        if (n >= sizeof target) break;
+        memcpy(target, p, n);
+        target[n] = 0;
+        if (!(inner = slurp(target))) break;
+        if ((both = malloc(strlen(text) + strlen(inner) + 2))) sprintf(both, "%s\n%s", text, inner);
+        free(text);
+        free(inner);
+        return both;
+    }
+    return text;
+}
+
 /* RetroArch's, as runtime.sh's is_retroarch_launcher: the script or the
  * script it execs (a card shim) names a core */
 static bool retroarch_script(const char *script)
 {
-    char *text = slurp(script), *line, *next;
+    char *text = launcher_text(script);
     bool ra = text && strstr(text, "retroarch/cores");
-    for (line = text; !ra && line && *line; line = next) {
-        next = strchr(line, '\n');
-        if (next) *next++ = 0;
-        while (*line == ' ' || *line == '\t') line++;
-        if (!strncmp(line, "exec ", 5)) {
-            char target[PATH_MAX], *t;
-            snprintf(target, sizeof target, "%s", line + 5);
-            for (t = target; *t == ' '; t++) {}
-            t[strcspn(t, " \t")] = 0;
-            char *inner = slurp(t);
-            ra = inner && strstr(inner, "retroarch/cores");
-            free(inner);
-        }
-    }
     free(text);
     return ra;
 }
 
-/* The core in ROMDIR/.game_config/<stem>.cfg (core = "name"), when its .so
- * is in the store */
-static bool core_override(const char *rom, char *core, size_t size)
+/* GBA's launcher picks its core in shell (default_core=gpsp, then
+ * ${default_core}_libretro.so), so default_core= comes first, as in GLO */
+bool game_default_core(const char *script, char *core, size_t size)
 {
-    char cfg[PATH_MAX], stem[NAME_MAX + 1], *text, *p, *q;
-    const char *base = strrchr(rom, '/') + 1;
-    bool ok = false;
+    char *text = launcher_text(script), *p;
+    size_t n;
+    if (!text || !strstr(text, "retroarch/cores")) {
+        free(text);
+        return false;
+    }
+    *core = 0;
+    if ((p = strstr(text, "default_core="))) {
+        p += strlen("default_core=");
+        p += strspn(p, "\"'");
+        n = strcspn(p, "\"' \t\n;");
+        snprintf(core, size, "%.*s_libretro", (int)n, p);
+    } else {
+        for (p = text; (p = strstr(p, "/lib/retroarch/cores/")); ) {
+            p += strlen("/lib/retroarch/cores/");
+            n = strcspn(p, "/\" \t\n");
+            if (n > 3 && !strncmp(p + n - 3, ".so", 3) && !memchr(p, '$', n)) {
+                snprintf(core, size, "%.*s", (int)n - 3, p);
+                break;
+            }
+        }
+    }
+    free(text);
+    return true;
+}
 
+/* ROMDIR/.game_config/<stem>.cfg, the stem the name less its last extension */
+static bool cfg_path(const char *rom, char *cfg, size_t size)
+{
+    const char *base = strrchr(rom, '/');
+    char stem[NAME_MAX + 1], *dot;
+    if (!base) return false;
+    base++;
     snprintf(stem, sizeof stem, "%s", base);
-    if ((p = strrchr(stem, '.'))) *p = 0;
-    snprintf(cfg, sizeof cfg, "%.*s.game_config/%s.cfg", (int)(base - rom), rom, stem);
-    if (!(text = slurp(cfg))) return false;
-    for (p = text; (p = strstr(p, "core")); p++) {
-        if (p != text && p[-1] != '\n') continue;
-        if (!(p = strchr(p, '"')) || !(q = strchr(p + 1, '"'))) break;
-        *q = 0;
-        snprintf(core, size, CORES_DIR "/%s.so", p + 1);
-        ok = exists(core);
+    if ((dot = strrchr(stem, '.'))) *dot = 0;
+    return snprintf(cfg, size, "%.*s.game_config/%s.cfg", (int)(base - rom), rom, stem) < (int)size;
+}
+
+/* A line "core = ..." of the cfg; "core" alone would also take core_options */
+static bool core_line(const char *line)
+{
+    if (strncmp(line, "core", 4)) return false;
+    line += 4;
+    line += strspn(line, " \t");
+    return *line == '=';
+}
+
+void game_core(const char *rom, char *core, size_t size)
+{
+    char cfg[PATH_MAX], *text, *line, *end, *q;
+    *core = 0;
+    if (!cfg_path(rom, cfg, sizeof cfg) || !(text = slurp(cfg))) return;
+    for (line = text; *line; line = *end ? end + 1 : end) {
+        end = line + strcspn(line, "\n");
+        if (!core_line(line)) continue;
+        if ((line = memchr(line, '"', end - line)) && (q = memchr(line + 1, '"', end - line - 1)))
+            snprintf(core, size, "%.*s", (int)(q - line - 1), line + 1);
         break;
     }
     free(text);
-    return ok;
+}
+
+/* The cfg's other lines are kept; the file goes when only the core was in it */
+bool game_set_core(const char *rom, const char *core)
+{
+    char cfg[PATH_MAX], tmp[PATH_MAX + 4], *text, *line, *end;
+    FILE *f;
+    bool other = false;
+
+    if (!cfg_path(rom, cfg, sizeof cfg)) return false;
+    text = slurp(cfg);
+    snprintf(tmp, sizeof tmp, "%s.new", cfg);
+    *strrchr(cfg, '/') = 0;
+    mkdir(cfg, 0755);
+    cfg[strlen(cfg)] = '/';
+    if (!(f = fopen(tmp, "w"))) {
+        fprintf(stderr, "covers: %s: %s\n", tmp, strerror(errno));
+        free(text);
+        return false;
+    }
+    for (line = text; line && *line; line = *end ? end + 1 : end) {
+        end = line + strcspn(line, "\n");
+        if (core_line(line) || end == line) continue;
+        fprintf(f, "%.*s\n", (int)(end - line), line);
+        other = true;
+    }
+    free(text);
+    if (core) fprintf(f, "core = \"%s\"\n", core);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    if (!core && !other) {
+        unlink(tmp);
+        unlink(cfg);
+        *strrchr(cfg, '/') = 0;
+        rmdir(cfg);   /* fails, rightly, while anything else is in it */
+        return true;
+    }
+    if (rename(tmp, cfg)) {
+        fprintf(stderr, "covers: %s: %s\n", cfg, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+/* The core override's .so, when it is in the store */
+static bool core_override(const char *path, char *core, size_t size)
+{
+    char rom[PATH_MAX], name[NAME_MAX + 1];
+    if (!game_rom(path, rom, sizeof rom)) return false;
+    game_core(rom, name, sizeof name);
+    if (!*name) return false;
+    snprintf(core, size, CORES_DIR "/%s.so", name);
+    return exists(core);
 }
 
 int game_run(const char *name)
@@ -296,6 +455,12 @@ int game_run(const char *name)
         if (!exists(CONFIG ".keepServicesAlive")) spawn(sshd, true);
         spawn(play, false);
     }
+    /* the retroarch wrapper appends RA_APPENDCONFIG, whichever way it is run */
+    if (!app && exists(GAME_RESET)) {
+        put("/tmp/reset.cfg", "savestate_auto_load = \"false\"\nconfig_save_on_exit = \"false\"\n");
+        setenv("RA_APPENDCONFIG", "/tmp/reset.cfg", 1);
+    }
+    unlink(GAME_RESET);
 
     *tz = 0;
     if ((f = fopen(CONFIG ".tz", "r"))) {
