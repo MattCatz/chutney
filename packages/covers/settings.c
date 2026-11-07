@@ -2,9 +2,7 @@
  * (network-watch brings Wi-Fi in line on the rename) and touches
  * Display, Tweaks, Language, Sleep timer, About device.
  * /tmp/settings_changed, on which osd rereads the file. The backlight is set
- * here too: osd's reread does not apply the brightness. A running MainUI
- * sees a change only when it next starts. Nothing on this tree applies
- * Display's four values; they are kept for MainUI.
+ * here too: osd's reread does not apply the brightness. Nothing on this tree
  * applies Display's four values. httpd outlives covers if covers dies with
  * File Server open. */
 #include "settings.h"
@@ -192,7 +190,7 @@ static void list_langs(void)
     qsort(langs, nlangs, sizeof *langs, by_lang_name);
 }
 
-/* ---- the values, read on each opening: osd and MainUI change them too ---- */
+/* ---- the values, read on each opening: osd changes them too ---- */
 
 static void load(void)
 {

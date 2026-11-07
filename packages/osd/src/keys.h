@@ -1,6 +1,4 @@
 /* keymon's button semantics outside the switcher. */
- * double press actions, Select and Start combos, MainUI's X and Y
- * shortcuts. */
 #ifndef KEYS_H
 #define KEYS_H
 

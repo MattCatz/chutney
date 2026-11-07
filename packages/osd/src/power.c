@@ -38,8 +38,6 @@ static void poweroff(void)
 
 /* What is in front is closed with its saves, and covers powers off
  * (game_power_off). If it has not within 30 s, power off anyway. */
- * with its saves, and the runtime shows the shutdown screen and powers off
- * (check_off_order). If it has not within 30 s, power off anyway. */
 static void deep_sleep(void)
 {
     pid_t pid;
@@ -48,8 +46,8 @@ static void deep_sleep(void)
     sys_rumble(100);
     temp_flag_set(".offOrder", true);
     switch (s) {
-    case STATE_MAINUI:
-        sys_kill_mainui(pid);
+    case STATE_LAUNCHER:
+        sys_end_launcher(pid);
         break;
     case STATE_GAME:
         ra_cmd("PAUSE");

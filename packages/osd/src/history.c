@@ -89,10 +89,6 @@ void history_read_first(void)
  * is still the same game; every other slot starts over, since games[]
  * outlives a visit and the list's order changes between visits. */
  * whose rom or launcher is gone skipped. A duplicate is the same real path:
- * MainUI writes Emu/<X>/../../Roms/..., covers the plain Roms/... path. Game 0 keeps what
- * history_read_first gave it if it is still the same game; every other slot
- * starts over, since games[] outlives a visit and the list's order changes
- * between visits. */
 void history_read(void)
 {
     const char *path = sys_recent_list();

@@ -1,8 +1,7 @@
-/* The game's side of the launch, what runtime.sh did around a game, under
- * s6. The instance name is the ROM's path under ROMS, or an app's script's
- * absolute path, with '%', '/', space and the control bytes as %XX: s6
- * forbids whitespace in it, and a name is one directory. An app's name so
- * starts %2F; it runs without a ROM, play time or core.
+/* The game's side of the launch, under s6. The instance name is the ROM's
+ * path under ROMS, or an app's script's absolute path, with '%', '/', space
+ * and the control bytes as %XX: s6 forbids whitespace in it, and a name is
+ * one directory. An app's name so starts %2F.
  *
  * covers --run runs in the instance's service directory, in a process group
  * of its own recorded in ./pgid for the finish, since an app's script runs
@@ -36,6 +35,9 @@
 
 #define ROMS        "/mnt/SDCARD/Roms"
 #define EMU_DIR     "/mnt/SDCARD/Emu"
+/* The profile's, not one package's: launchers come from several (onion,
+ * miyoo64), and a path to it survives a profile switch in recentlist.json */
+#define LAUNCH_DIR  "/nix/profile/share/chutney/launch"
 #define SYSDIR      "/mnt/SDCARD/.tmp_update"
 #define CONFIG      SYSDIR "/config/"
 #define CMD_CARD    SYSDIR "/cmd_to_run.sh"
@@ -98,13 +100,8 @@ static void put(const char *path, const char *text)
     fclose(f);
 }
 
-bool game_supervised(void)
-{
-    return getenv("COVERS_SUPERVISED") != NULL;
-}
-
-/* The Emu config whose rompath is dir: its launch script, and its extlist
- * when ext is not NULL ("" when it has none) */
+/* The Emu config whose rompath is dir: the store's copy of its launch
+ * script, and its extlist when ext is not NULL ("" when it has none) */
 static bool emu_config(const char *dir, char *out, size_t size, char *ext, size_t esize)
 {
     char want[PATH_MAX], path[PATH_MAX], have[PATH_MAX];
@@ -128,7 +125,7 @@ static bool emu_config(const char *dir, char *out, size_t size, char *ext, size_
         if (cJSON_IsString(rom) && cJSON_IsString(launch)) {
             snprintf(path, sizeof path, EMU_DIR "/%s/%s", e->d_name, rom->valuestring);
             if (realpath(path, have) && !strcmp(have, want)) {
-                snprintf(out, size, EMU_DIR "/%s/%s", e->d_name, launch->valuestring);
+                snprintf(out, size, LAUNCH_DIR "/Emu/%s/%s", e->d_name, launch->valuestring);
                 if (ext) snprintf(ext, esize, "%s", cJSON_IsString(list) ? list->valuestring : "");
                 found = true;
             }
@@ -267,36 +264,10 @@ bool game_start(const char *name)
 
 /* ---- covers --run ---- */
 
-/* The script's text, then that of the script its first exec runs (a card
- * shim's store script) */
-static char *launcher_text(const char *script)
-{
-    char *text = slurp(script), *line, *end;
-    for (line = text; line && *line; line = *end ? end + 1 : end) {
-        const char *p = line + strspn(line, " \t");
-        char target[PATH_MAX], *inner, *both;
-        size_t n;
-        end = line + strcspn(line, "\n");
-        if (strncmp(p, "exec ", 5)) continue;
-        p += 5 + strspn(p + 5, " \t");
-        n = strcspn(p, " \t\n");
-        if (n >= sizeof target) break;
-        memcpy(target, p, n);
-        target[n] = 0;
-        if (!(inner = slurp(target))) break;
-        if ((both = malloc(strlen(text) + strlen(inner) + 2))) sprintf(both, "%s\n%s", text, inner);
-        free(text);
-        free(inner);
-        return both;
-    }
-    return text;
-}
-
-/* RetroArch's, as runtime.sh's is_retroarch_launcher: the script or the
- * script it execs (a card shim) names a core */
+/* RetroArch's, as Onion's is_retroarch_launcher: the script names a core */
 static bool retroarch_script(const char *script)
 {
-    char *text = launcher_text(script);
+    char *text = slurp(script);
     bool ra = text && strstr(text, "retroarch/cores");
     free(text);
     return ra;
@@ -306,7 +277,7 @@ static bool retroarch_script(const char *script)
  * ${default_core}_libretro.so), so default_core= comes first, as in GLO */
 bool game_default_core(const char *script, char *core, size_t size)
 {
-    char *text = launcher_text(script), *p;
+    char *text = slurp(script), *p;
     size_t n;
     if (!text || !strstr(text, "retroarch/cores")) {
         free(text);
@@ -488,8 +459,6 @@ int game_run(const char *name)
     return 1;
 }
 
-/* The shutdown osd ordered (/tmp/.offOrder), as runtime.sh's
- * check_off_order: the shutdown screen, then shutdown, whose teardown
 /* The shutdown osd ordered (/tmp/.offOrder): the shutdown screen, then
  * shutdown, whose teardown stops everything. covers stays down. */
 bool game_power_off(void)

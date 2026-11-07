@@ -73,13 +73,13 @@ self: super: {
   SDL_compat = (super.SDL_compat.override { openglSupport = false; }).overrideAttrs (o: {
     propagatedNativeBuildInputs = [];
   });
-  # SDL_mixer wants smpeg's dev output, so smpeg stays, minus its GTK and
-  # OpenGL players (it still links libX11); fluidsynth goes.
-  smpeg = (super.smpeg.override { gtk2 = null; libGLU = null; libGL = null; }).overrideAttrs (o: {
-    configureFlags = (o.configureFlags or []) ++ [ "--disable-gtk-player" "--disable-gtktest" "--disable-opengl-player" ];
-    buildInputs = (o.buildInputs or []) ++ [ self.xorg.libX11 ];   # its NIX_LDFLAGS carry -lX11; gtk2 used to bring it
+  # No MP3 (smpeg links libX11) and no fluidsynth: what links SDL_mixer
+  # (Onion's prompt and tweaks) plays only the theme's change.wav.
+  SDL_mixer = (super.SDL_mixer.override { enableNativeMidi = false; fluidsynth = null; }).overrideAttrs (o: {
+    buildInputs = self.lib.remove self.smpeg o.buildInputs;
+    env = removeAttrs o.env [ "SMPEG_CONFIG" ];
+    configureFlags = o.configureFlags ++ [ "--disable-music-mp3" "--disable-smpegtest" "--disable-music-mp3-mad-gpl" ];
   });
-  SDL_mixer = super.SDL_mixer.override { enableNativeMidi = false; fluidsynth = null; };
   # SDL_mixer's MOD support: libopenmpt drags mpg123, whose output plugins
   # pull PulseAudio, JACK, glib and systemd onto a device with one ALSA card.
   mpg123 = super.mpg123.override { withPulse = false; withJack = false; withConplay = false; libOnly = true; };

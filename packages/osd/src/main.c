@@ -82,7 +82,8 @@ static void snapshot(void)
     fclose(f);
 }
 
-/* the runtime asks for the switcher with its flag once MainUI has gone */
+/* the launcher's Menu action asks for the switcher with its flag, then takes
+ * covers down */
 static void check_flags(void)
 {
     if (temp_flag("settings_changed")) {
@@ -92,7 +93,7 @@ static void check_flags(void)
     }
     if (!switcher_active() && file_exists(SWITCHER_FLAG)) {
         enum sys_state s = sys_state(NULL);
-        if (s != STATE_MAINUI && s != STATE_GAME)
+        if (s != STATE_LAUNCHER && s != STATE_GAME)
             switcher_enter(false);
     }
 }

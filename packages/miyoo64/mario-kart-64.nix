@@ -79,8 +79,6 @@ stdenv.mkDerivation {
       --subst-var-by exe $out/libexec/miyoo64/mk64
     chmod 755 $out/share/chutney/launch/App/MarioKart64/launch.sh
 
-    # the card folder MainUI lists (config.json, icon); its launch.sh is the
-    # shim chutney-sync.sh writes
     A=$out/share/chutney/apps/App/MarioKart64
     install -D -m 644 ../miyoo/icon_release.png $A/icon.png
     sed -e 's/@TITLE@/Mario Kart 64/' -e 's/@ROMNAME@/Mario Kart 64 (USA)/' ../miyoo/templates/app_config.json > $A/config.json

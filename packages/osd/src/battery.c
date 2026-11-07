@@ -24,7 +24,7 @@ static uint32_t checked_at;
 
 /* ---- the power log: one row per stretch of one activity ---- */
 
-/* what is in front: app is mainui, retroarch, drastic, advmenu, app:<dir>,
+/* what is in front: app is covers, retroarch, drastic, advmenu, app:<dir>,
  * emu:<dir>, suspend, switcher, or a launch command's program */
 typedef struct {
     char app[64], core[64], rom[256];
@@ -174,8 +174,8 @@ static void classify(activity *a)
     }
     pid_t pid;
     switch (sys_state(&pid)) {
-    case STATE_MAINUI:
-        snprintf(a->app, sizeof(a->app), "mainui");
+    case STATE_LAUNCHER:
+        snprintf(a->app, sizeof(a->app), "covers");
         break;
     case STATE_GAME:
         snprintf(a->app, sizeof(a->app), "retroarch");

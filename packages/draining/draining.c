@@ -1,11 +1,6 @@
 /* draining: the shutdown screen on LVGL's KMS display (lv_chutney_drm).
  * A KMS program's picture goes with its DRM handle, so it leaves covers'
  * process group, which goes down with the services; s6's final kill ends it. */
- * runtime.sh starts it in the background where it showed bootScreen's End
- * screen, just before `shutdown`. It leaves the session's process group:
- * the onion service's finish kills that group as the services go down,
- * and a KMS program's picture goes with its DRM handle, so it has to
- * outlive them. s6's final kill ends it. */
 #include <lvgl/lvgl.h>
 
 #include <errno.h>

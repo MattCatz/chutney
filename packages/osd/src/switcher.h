@@ -1,6 +1,7 @@
 /* The game switcher as a mode of the screen: Onion's recent games over the
- * paused game (entered from the Menu button) or over MainUI's last frame
- * (entered when the runtime's flag is set and MainUI has gone). */
+ * paused game (entered from the Menu button) or over covers' last frame
+ * (entered when the launcher's Menu action has set the flag and taken covers
+ * down). */
 #ifndef SWITCHER_H
 #define SWITCHER_H
 

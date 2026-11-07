@@ -8,12 +8,10 @@
 #include <stddef.h>
 
 /* The next launch starts the game without loading its auto save state */
- * runtime.sh's flag, which covers --run takes too */
 #define GAME_RESET "/tmp/reset_game"
 
-/* covers runs as the covers service, not under runtime.sh */
-bool game_supervised(void);
-/* The launch script of the Emu config whose rompath is dir */
+/* The store's copy of the launch script of the Emu config whose rompath
+ * is dir */
 bool game_emu_launch(const char *dir, char *out, size_t size);
 /* The ROM a game's path stands for: the path, or for a folder the ROM in
  * it; false when a folder has none */

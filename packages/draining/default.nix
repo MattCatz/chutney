@@ -3,9 +3,6 @@
 # The shutdown screen: the chutney pot draining, chutney-pot.svg turned
 # into a one-shot Lottie animation by the charging screen's converter in
 # its drain mode (packages/charging/svg2lottie.py) and played by LVGL's
-# lv_lottie on the KMS display (draining.c). runtime.sh runs it where
-# Onion showed bootScreen's End screens (onion/runtime/runtime.sh,
-# check_off_order). Wrapped as the applets are: a store binary must not
 # see Miyoo's LD_LIBRARY_PATH (onion/store-wrapper.sh).
 stdenv.mkDerivation {
   pname = "draining";

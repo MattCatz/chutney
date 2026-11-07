@@ -7,8 +7,7 @@
 }:
 
 # The Covers view launcher. It takes DRM master, so nothing else may hold the screen.
-# games service (onion/services), or runtime.sh's in place of MainUI. It
-# takes DRM master, so nothing else may hold the screen.
+# hold the screen.
 stdenv.mkDerivation {
   pname = "covers";
   version = "0.1";

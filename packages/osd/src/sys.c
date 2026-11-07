@@ -335,7 +335,7 @@ void sys_settings_load(void)
     sys_settings d = {
         .volume = 20, .brightness = 7, .sleep_timer = 0, .vibration = 2, .haptics = true,
         .warn_at = 15, .language = "en.lang",
-        .mainui_single = 1, .mainui_long = 2, .mainui_double = 0,
+        .launcher_single = 1, .launcher_long = 2, .launcher_double = 0,
         .ingame_single = 1, .ingame_long = 2, .ingame_double = 3,
     };
     cfg = d;
@@ -354,20 +354,18 @@ void sys_settings_load(void)
         cfg.ingame_long = 1;
     }
     if (config_flag(".noGameSwitcher")) {
-        cfg.mainui_single = 0;
+        cfg.launcher_single = 0;
         cfg.ingame_single = 2;
         cfg.ingame_long = 0;
     }
 
     cJSON *keymap = json_load(CONFIG_DIR "keymap.json");
-    json_int(keymap, "mainui_single_press", &cfg.mainui_single);
-    json_int(keymap, "mainui_long_press", &cfg.mainui_long);
-    json_int(keymap, "mainui_double_press", &cfg.mainui_double);
+    json_int(keymap, "mainui_single_press", &cfg.launcher_single);
+    json_int(keymap, "mainui_long_press", &cfg.launcher_long);
+    json_int(keymap, "mainui_double_press", &cfg.launcher_double);
     json_int(keymap, "ingame_single_press", &cfg.ingame_single);
     json_int(keymap, "ingame_long_press", &cfg.ingame_long);
     json_int(keymap, "ingame_double_press", &cfg.ingame_double);
-    json_str(keymap, "mainui_button_x", cfg.button_x, sizeof(cfg.button_x));
-    json_str(keymap, "mainui_button_y", cfg.button_y, sizeof(cfg.button_y));
     cJSON_Delete(keymap);
 
     cJSON *sys = json_load(SYSTEM_JSON);
@@ -385,8 +383,7 @@ void sys_settings_load(void)
 }
 
 /* vol and brightness into system.json, mute as its flag, and
- * settings_changed for the file's other readers. MainUI does not watch the
- * flag: it reads the file only as it starts */
+ * settings_changed for the file's other readers */
 void sys_settings_save(void)
 {
     cJSON *sys = json_load(SYSTEM_JSON);
@@ -585,16 +582,15 @@ pid_t sys_pid(const char *comm)
     return found;
 }
 
-/* Onion's rule: a launch command on the card means a game or an app is in
- * front, else MainUI if it runs. covers (packages/covers) is the launcher
- * as MainUI is: Menu's actions end it the same way. */
+/* Onion's rule: a launch command on the card (covers --run writes it) means
+ * a game or an app is in front, else the launcher, covers, if it runs */
 enum sys_state sys_state(pid_t *pid)
 {
     pid_t p = 0;
     enum sys_state s = STATE_UNKNOWN;
     if (file_exists(CMD_TO_RUN)) {
         char *cmd = file_read(CMD_TO_RUN);
-        bool ra = cmd && (strstr(cmd, "retroarch") || strstr(cmd, SDCARD "/Emu/") || strstr(cmd, SDCARD "/RApp/"));
+        bool ra = cmd && (strstr(cmd, "retroarch") || strstr(cmd, "/Emu/") || strstr(cmd, "/RApp/"));
         free(cmd);
         if (ra && ((p = sys_pid("retroarch")) || (p = sys_pid("ra32"))))
             s = STATE_GAME;
@@ -603,8 +599,8 @@ enum sys_state sys_state(pid_t *pid)
         else
             s = STATE_APP;
     }
-    else if ((p = sys_pid("MainUI")) || (p = sys_pid("covers")))
-        s = STATE_MAINUI;
+    else if ((p = sys_pid("covers")))
+        s = STATE_LAUNCHER;
     else if ((p = sys_pid("advmenu")))
         s = STATE_ADVMENU;
     else
@@ -614,7 +610,7 @@ enum sys_state sys_state(pid_t *pid)
     return s;
 }
 
-void sys_kill_mainui(pid_t pid)
+void sys_end_launcher(pid_t pid)
 {
     if (pid <= 0)
         return;
@@ -648,8 +644,7 @@ void sys_terminate_apps(void)
         }
         fclose(f);
         name[strcspn(name, "\n")] = '\0';
-        if (strcmp(name, "sh") == 0 || strcmp(name, "runtime.sh") == 0 || strcmp(name, "updater") == 0 ||
-            strcmp(name, "MainUI") == 0 || strcmp(name, "tee") == 0 || strncmp(name, "audioserver", 11) == 0 ||
+        if (strcmp(name, "sh") == 0 || strcmp(name, "updater") == 0 || strcmp(name, "tee") == 0 || strncmp(name, "audioserver", 11) == 0 ||
             strcmp(name, "osd") == 0 || strncmp(name, "s6-", 3) == 0 || strcmp(name, "sshd") == 0 ||
             strcmp(name, "dropbear") == 0 || strcmp(name, "wpa_supplicant") == 0 || strcmp(name, "udhcpc") == 0 ||
             strcmp(name, "mdevd") == 0 || strcmp(name, "sleep") == 0)
@@ -672,11 +667,6 @@ const char *sys_recent_list(void)
     return SDCARD "/Roms/recentlist.json";
 }
 
-void sys_write_cmd(const char *cmd)
-{
-    file_write(CMD_TO_RUN, cmd);
-}
-
 /* ---- the covers service (onion/services): a game is an instance of the
  * games service, covers the launcher while none runs ---- */
 
@@ -684,11 +674,6 @@ void sys_write_cmd(const char *cmd)
 #define SV_GAMES "/run/service/games"
 
 extern char **environ;
-
-bool sys_supervised(void)
-{
-    return file_exists(SV_GAMES);
-}
 
 static int run_wait(char *const argv[])
 {
@@ -807,9 +792,6 @@ static bool sys_play(const char *rom)
 
 /* The index-th game of the list (apps skipped) moved to the top of the
  * list and launched as an instance of the games service */
- * the top of the list and launched. Under the covers service an instance of
- * the games service; under runtime.sh the launch command, quick_switch set
- * when it was not at the top already, the state auto-loaded. */
 bool sys_resume_game(int index)
 {
     const char *path = sys_recent_list();
@@ -854,19 +836,8 @@ bool sys_resume_game(int index)
                 free(entry);
             }
         }
-        if (sys_supervised()) {
-            sync();
-            done = sys_play(rom);
-            break;
-        }
-        char cmd[2200];
-        snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\"", launch, rom);
-        if (n > 1)
-            temp_flag_set("quick_switch", true);
-        sys_write_cmd(cmd);
-        temp_flag_set("force_auto_load_state", true);
         sync();
-        done = true;
+        done = sys_play(rom);
         break;
     }
     if (f)

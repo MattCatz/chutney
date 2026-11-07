@@ -6,8 +6,7 @@
 , SDL_ttf
 }:
 
-# Onion's libgamename, which MainUI (onion/miyoo-blobs) links and
-# gameNameList dlopens. Apart from onion/ so the blobs can link it.
+# Onion's libgamename, which gameNameList dlopens.
 stdenv.mkDerivation {
   pname = "libgamename";
   version = "3cdfc884";

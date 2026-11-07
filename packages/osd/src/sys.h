@@ -1,7 +1,4 @@
-/* The device and Onion's files, directly: settings, the shared memory
- * MainUI reads them from, backlight, volume, rumble, battery, processes,
- * what is in front, flags, the recent list, play time, the list cache, the
- * language file, RetroArch's commands. */
+/* The device and Onion's files, directly. */
 #ifndef SYS_H
 #define SYS_H
 
@@ -29,11 +26,11 @@ typedef struct {
     bool rec_hotkey;
     int warn_at;              /* battery/warnAt */
     char language[64];
-    /* Menu button actions (Onion's numbering: 0 none; MainUI 1 switcher,
-     * 2 resume; in-game 1 switcher, 2 exit to menu, 3 quick switch, 4 menu) */
-    int mainui_single, mainui_long, mainui_double;
+    /* Menu button actions (Onion's numbering: 0 none; in the launcher 1
+     * switcher, 2 resume; in-game 1 switcher, 2 exit to menu, 3 quick switch,
+     * 4 menu); keymap.json keeps the launcher's as mainui_*_press */
+    int launcher_single, launcher_long, launcher_double;
     int ingame_single, ingame_long, ingame_double;
-    char button_x[64], button_y[64];   /* MainUI X and Y shortcuts: app:<dir>, tool:<name>, glo */
 } sys_settings;
 extern sys_settings cfg;
 
@@ -49,12 +46,11 @@ int sys_battery(bool *charging);      /* percent, from axp_test */
 bool sys_battery_power(int *mv, int *ma);   /* battery voltage and discharge current, from the AXP */
 void sys_device_init(void);           /* the AXP's 10 s hard power-off */
 
-enum sys_state { STATE_UNKNOWN, STATE_MAINUI, STATE_GAME, STATE_APP, STATE_DRASTIC, STATE_ADVMENU };
+enum sys_state { STATE_UNKNOWN, STATE_LAUNCHER, STATE_GAME, STATE_APP, STATE_DRASTIC, STATE_ADVMENU };
 enum sys_state sys_state(pid_t *pid);   /* scans /proc; pid of the process in front */
 pid_t sys_pid(const char *comm);
-void sys_kill_mainui(pid_t pid);
-/* SIGTERM to the session's programs: not the runtime, MainUI, the audio
- * server, this daemon, s6 or ssh (Onion's list) */
+void sys_end_launcher(pid_t pid);   /* SIGTERM, SIGKILL after 5 s */
+/* SIGTERM to the session's programs: not this daemon, s6 or ssh (Onion's list) */
 void sys_terminate_apps(void);
 void sys_run(const char *cmd);          /* sh -c in the background */
 
@@ -80,9 +76,7 @@ void sys_time_string(char *out, size_t size, int seconds);     /* "3h 2m", "7m 3
 
 const char *sys_recent_list(void);        /* Roms/recentlist.json */
 bool sys_resume_game(int index);          /* the index-th game launched, moved to the top */
-bool sys_supervised(void);                /* under the covers service, not runtime.sh */
 void sys_covers(bool up);                 /* the covers service up or down */
-void sys_write_cmd(const char *cmd);
 int sys_play_time(const char *rompath);   /* seconds */
 int sys_total_play_time(void);
 bool sys_cached_name(const char *rompath, char *out, size_t size);

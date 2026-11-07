@@ -9,16 +9,9 @@
  * its games, laid out in a random order. Y makes the focused game a
  * Y favourites, Start opens the filter list (A flips favourites only, or
  * picks a platform and closes it; B or Start closes it; it applies on
- * closing), Select opens MainUI's settings (settings.c), X the game's menu
+ * closing), Select opens the settings (settings.c), X the game's menu
  * of Reset game and Game core (gamemenu.c). Menu is osd's:
- * covers is the launcher to it, as MainUI is, and its actions end covers
- * with SIGTERM. Each second with frames drawn, stderr gets the frame count
- * Under the covers service (COVERS_SUPERVISED set), the game is an instance
- * of the games service, created once covers has released the screen, and
- * covers stays down until the instance's finish brings it back (game.c).
- * Under runtime.sh, it is MainUI's: the platform's Emu/<X>/config.json is
- * the one whose rompath is the game's folder, and its launch script and the
- * ROM go into /tmp/cmd_to_run.sh for runtime.sh to run.
+ * brings it back (game.c).
  *
  * usage: covers [ROOT]   (default /mnt/SDCARD/Roms)
  *        covers --run NAME, covers --ended NAME CODE SIGNAL   (game.c) */
@@ -54,7 +47,6 @@
 #define STATE_PATH FAV_DIR "/state"
 #define EMU_DIR    "/mnt/SDCARD/Emu"
 #define RECENT     "/mnt/SDCARD/Roms/recentlist.json"
-#define CMD_TO_RUN "/tmp/cmd_to_run.sh"
 #define MAX_RECENT 100
 #define ZOOM       1.25f   /* the focused cover's scale */
 #define FRAME_W    3
@@ -1298,8 +1290,7 @@ static void recent_add(const game_t *g, const char *launch)
     free(text);
 }
 
-/* Under the covers service, the instance to create once the screen is
- * released (game.c); under runtime.sh, the command goes to CMD_TO_RUN */
+/* The instance to create once the screen is released (game.c) */
 static char pending[NAME_MAX + 1];
 
 static void reset_flag(bool on)
@@ -1313,7 +1304,6 @@ static void reset_flag(bool on)
 static void launch(bool reset)
 {
     char script[PATH_MAX];
-    FILE *f;
     int gi = focus_game();
     if (gi < 0) return;
     const game_t *g = &games[gi];
@@ -1322,25 +1312,12 @@ static void launch(bool reset)
         fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", platforms[g->platform]);
         return;
     }
-    if (game_supervised()) {
-        if (!game_name(g->path, pending, sizeof pending)) {
-            fprintf(stderr, "covers: %s: no instance name for it\n", g->path);
-            return;
-        }
-        recent_add(g, script);
-        reset_flag(reset);
-        quit = 1;
+    if (!game_name(g->path, pending, sizeof pending)) {
+        fprintf(stderr, "covers: %s: no instance name for it\n", g->path);
         return;
     }
-    if (!(f = fopen(CMD_TO_RUN, "w"))) {
-        fprintf(stderr, "covers: %s: %s\n", CMD_TO_RUN, strerror(errno));
-        return;
-    }
-    fprintf(f, "\"%s\" \"%s\"\n", script, g->path);
-    fclose(f);
     recent_add(g, script);
     reset_flag(reset);
-    fprintf(stderr, "covers: launch %s%s\n", g->path, reset ? " (reset)" : "");
     quit = 1;
 }
 
@@ -1363,20 +1340,8 @@ static void game_menu(void)
 
 static void launch_app(const char *script)
 {
-    FILE *f;
-    if (game_supervised()) {
-        if (game_name(script, pending, sizeof pending)) quit = 1;
-        else fprintf(stderr, "covers: %s: no instance name for it\n", script);
-        return;
-    }
-    if (!(f = fopen(CMD_TO_RUN, "w"))) {
-        fprintf(stderr, "covers: %s: %s\n", CMD_TO_RUN, strerror(errno));
-        return;
-    }
-    fprintf(f, "\"%s\"\n", script);
-    fclose(f);
-    fprintf(stderr, "covers: launch %s\n", script);
-    quit = 1;
+    if (game_name(script, pending, sizeof pending)) quit = 1;
+    else fprintf(stderr, "covers: %s: no instance name for it\n", script);
 }
 
 static void on_key(lv_event_t *e)
@@ -1543,7 +1508,7 @@ int main(int argc, char **argv)
     }
     fav_load(root);
     reset_flag(false);   /* a reset whose launch never ran */
-    if (game_supervised()) game_clear();
+    game_clear();
 
     ev_fd = open(INPUT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (ev_fd < 0) {
@@ -1648,7 +1613,7 @@ int main(int argc, char **argv)
     state_save(focus_game());
     lv_display_delete(disp);
     close(ev_fd);
-    if (game_supervised() && game_power_off()) return 0;
+    if (game_power_off()) return 0;
     if (*pending) return game_start(pending) ? 0 : 1;
     return 0;
 }

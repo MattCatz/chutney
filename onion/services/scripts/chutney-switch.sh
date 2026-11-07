@@ -32,5 +32,10 @@ if [ -f $old ]; then
     awk 'NR == FNR { new[$1] = $2; next } $1 in new && new[$1] != $2 { print $1, "restart" }' "$db/hashes" $old
 fi > $conv
 sed 's/^/  /' $conv
+# s6-rc-update ends in s6-rc -X, holding no lock (s6rc_lock's fd is
+# close-on-exec), and network-watch runs s6-rc -b when it starts and when
+# system.json is written: two s6-rc writing state at once kill one. Down
+# through the update, it comes back under the lock below.
+s6-rc -b -d change network-watch
 s6-rc-update -f $conv "$db"
 s6-rc -u change default

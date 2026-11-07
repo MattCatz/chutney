@@ -23,7 +23,6 @@
 # The store's half of the boot, as services in the store's s6-rc database
 # (etc/s6-rc/compiled, which the rootfs switches to once the store is up):
 # what stock /etc/profile, /customer/demo.sh and /customer/main do before
-# running the card's runtime.sh, then Onion's runtime itself. services.md
 # lists them, who brings each up and down, and the ones still to do.
 let
   # The rootfs's /bin holds only what the rootfs's own services call: store
@@ -105,7 +104,7 @@ let
   # and chutney_drm, which drives the display and the panel in place of
   # mi_disp, mi_panel, fbdev.ko and /dev/l. Sound is chutney_snd, on mhal
   # too, in place of mi_ao, mi_ai and mi_alsa: ALSA card 0, which RetroArch
-  # (tinyalsa) and MainUI's SDL (alsa-lib) open directly.
+  # (tinyalsa) and SDL (alsa-lib) open directly.
   # mi_gfx must not load: its first open takes the 2D engine back from chutney_drm.
   # A profile switch reruns oneshots without a down, so each must tolerate
   # what is already loaded or mounted.
@@ -113,10 +112,7 @@ let
   # alone is 960 KB); mi_ipu's accelerator is not on this chip. Screen
   # recording will want mi_venc back, and playback mi_vdec, its vdec_fw/
   # and mi_divp, which it imports.
-  # The card is mounted first (load-nls: its vfat wants nls_utf8), so
-  # boot-log is already running and each module is logged to the card as
-  # it goes in: a hang in an insmod leaves that module's name as the last
-  # line of load-modules.log.
+  # does, for ehci-hcd (the RTL8188FU is a USB chip).
   loadNls = writeScript "load-nls" ''
     #!${bb}/sh
     ${bb}/grep -q '^nls_utf8 ' /proc/modules && exit 0
@@ -126,16 +122,11 @@ let
     #!${bb}/sh
     PATH=${bb}
     M=/config/modules/4.9.84
-    L=/mnt/SDCARD/.tmp_update/logs/chutney/load-modules.log
     rc=0
-    mkdir -p ''${L%/*}
-    grep -q '^mi_sys ' /proc/modules || : > $L   # a rerun keeps the boot's log
-    log() { read -r up _ < /proc/uptime; echo "$up $*" >> $L; sync; }
     load() {
       m=$1; shift
       grep -q "^$(echo $m | tr - _) " /proc/modules && return 0
-      log "$m"
-      insmod $M/$m.ko "$@" || { log "$m failed"; echo "load-modules: $m failed" >&2; return 1; }
+      insmod $M/$m.ko "$@" || { echo "load-modules: $m failed" >&2; return 1; }
     }
     for m in msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do load $m; done
     # no mi_gfx: chutney_drm drives the 2D engine, and mi_gfx's first open
@@ -147,20 +138,16 @@ let
       rc=1
     fi
     [ -e /dev/mi_poll ] || mknod /dev/mi_poll c $(awk '$2 == "mi_poll" { print $1 }' /proc/devices) 0
-    log "done, rc $rc"
     exit $rc
   '';
 
   # chutney_snd, apart from load-modules so that a new build of it is
   # unloaded and loaded again: down waits for nothing holding the card, so
-  # what plays through it (onion, osd's mixer) depends on sound.
+  # what plays through it (onion, osd's mixer) depends on sound. It needs
+  # only mhal, which the rootfs's display loaded.
   loadSound = writeScript "load-sound" ''
     #!${bb}/sh
-    L=/mnt/SDCARD/.tmp_update/logs/chutney/load-modules.log
-    read -r up _ < /proc/uptime; echo "$up chutney_snd" >> $L
-    ${bb}/insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko && exit 0
-    echo "$up chutney_snd failed" >> $L
-    exit 1
+    exec ${bb}/insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko
   '';
 
   stockTweaks = writeScript "stock-tweaks" ''
@@ -278,30 +265,24 @@ let
       load-modules = {
         type = "oneshot";
         up = "${loadModules}";
-        dependencies = [ "mount-proc" "mount-config" "mdevd-coldplug" "display" "mount-sdcard" ];
+        dependencies = [ "mount-proc" "mount-config" "mdevd-coldplug" "display" ];
       };
       sound = {
         type = "oneshot";
         up = "${loadSound}";
         down = "${bb}/rmmod chutney_snd";
-        dependencies = [ "load-modules" ];
+        dependencies = [ "display" ];
       };
       stock-tweaks = { type = "oneshot"; up = "${stockTweaks}"; dependencies = [ "mount-proc" "mount-sys" ]; };
-      axp-poweron = { type = "oneshot"; up = "${miyooBlobs}/bin/axp_test poweron"; dependencies = [ "load-modules" ]; };
+      axp-poweron = { type = "oneshot"; up = "${miyooBlobs}/bin/axp_test poweron"; dependencies = [ "mdevd-coldplug" ]; };
       wifi-module = { type = "oneshot"; up = "${wifiModule}"; dependencies = [ "mount-sdcard" ]; };
       loopback = { type = "oneshot"; up = "${bb}/ifconfig lo up"; };
       boot-log = { type = "longrun"; run = "${bootLog}"; dependencies = [ "mount-sdcard" ]; };
 
-      # What runtime.sh's main() set up before its loop (runtime-s6.sh is
-      # what is left of it). Each exits 0 whatever happens: a failed step
-      # must not keep the UI from starting.
-      device-info = oneshot "device-info" [ "mount-tmp" "load-modules" ];
-      screen-resolution = oneshot "screen-resolution" [ "mount-tmp" "load-modules" ];
-      launcher-sync = {
-        type = "oneshot";
-        up = "${el}/foreground { ${el}/export PATH ${path}:/bin ${onion}/share/chutney/script/chutney-sync.sh } ${el}/exit 0";
-        dependencies = [ "mount-sdcard" ];
-      };
+      # Each exits 0 whatever happens: a failed step must not keep the UI
+      # from starting.
+      device-info = oneshot "device-info" [ "mount-tmp" "mdevd-coldplug" ];
+      screen-resolution = oneshot "screen-resolution" [ "mount-tmp" "display" ];
       clear-logs = oneshot "clear-logs" [ "mount-sdcard" ];
       swap = oneshot "swap-up" [ "mount-sdcard" ] // { down = "${bb}/swapoff /mnt/SDCARD/cachefile"; };
       settings = oneshot "settings-up" [ "mount-sdcard" "mount-appconfigs" "device-info" ]
@@ -320,13 +301,13 @@ let
           ${el}/export PATH ${path}:${bb}
           ${el}/foreground { ${bb}/sh ${onion}/share/chutney/script/blue_light.sh check }
           ${el}/exit 0'';
-        dependencies = [ "mount-sdcard" "clock" "load-modules" ];
+        dependencies = [ "mount-sdcard" "clock" "display" ];
       };
 
       charging = {
         type = "oneshot";
         up = "${chargingScreen}";
-        dependencies = [ "mount-sdcard" "device-info" "settings" "load-modules" "lcdvolt" "backlight" ];
+        dependencies = [ "mount-sdcard" "device-info" "settings" "display" "lcdvolt" "backlight" ];
       };
       # After the charging screen, which reads the power button itself.
       osd = {
@@ -369,16 +350,14 @@ let
         dependencies = [ "mount-sdcard" "loopback" ];
       };
 
-      # Networking: MainUI's Wi-Fi switch brings these up and down itself
-      # (net, patched into its binary); network-sync.sh brings them in line
-      # with system.json and Tweaks' flags at boot, on every system.json
-      # write (network-watch) and for Tweaks. None of it is in default.
+      # network-sync.sh brings these in line with system.json and Tweaks'
+      # flags. None of it is in default.
       network-watch = {
         type = "longrun";
         run = "${script "network-watch"}";
         dependencies = [ "settings" "mount-appconfigs" "wifi-module" "boot-flags" "clear-logs" ];
       };
-      wifi = oneshot "wifi-up" [ "wifi-module" ] // { boot = false; down = "${script "wifi-down"}"; };
+      wifi = oneshot "wifi-up" [ "wifi-module" "load-modules" ] // { boot = false; down = "${script "wifi-down"}"; };
       wpa_supplicant = {
         type = "longrun";
         boot = false;
@@ -397,27 +376,6 @@ let
       achivmentsd-sync = oneshot "achivmentsd-sync" [ "ntp" "achivmentsd" ] // { boot = false; };
       ssh-keys = oneshot "ssh-keys" [ "mount-sdcard" "mount-tmp" ];
       sshd = { type = "longrun"; boot = false; run = "${script "sshd"}"; dependencies = [ "wifi" "ssh-keys" ]; };
-
-      # The UI session: what is left of runtime.sh (runtime-s6.sh), restarted
-      # by s6 when it returns. SDL's audio (MainUI, the SDL games) opens the
-      # card through alsa-lib's plug: its "default" is dmix, which wants an
-      # mmap-able card, and chutney_snd has copy ops only. /bin/sh (the rootfs's ash) runs it, the store's
-      # busybox supplies the applets Onion's scripts call. Going down, s6
-      # signals runtime.sh alone: finish stops what it started, by its
-      # process group (run's pid, recorded since s6 does not pass it), before
-      # the services it depends on go down.
-      onion = {
-        type = "longrun";
-        run = ''
-          ${el}/cd /
-          ${el}/export PATH ${covers}/bin:${path}:/bin
-          ${el}/export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE plughw:0,0
-          /bin/sh -c "echo $$ > /run/onion.pgid && exec /bin/sh ${onion}/share/chutney/runtime.sh"'';
-        finish = "${script "onion-finish"}";
-        timeout-finish = 15000;
-        dependencies = uiDependencies;
-        boot = false;   # covers' in its place; never both up, they hold the screen
-      };
 
       # games supervises its instances (s6-instance-maker's run: an s6-svscan
       # on instance/); covers, the launcher, creates one and exits, staying
@@ -438,7 +396,6 @@ let
       covers = {
         type = "longrun";
         run = uiEnv + ''
-          ${el}/export COVERS_SUPERVISED 1
           ${covers}/bin/covers'';
         dependencies = uiDependencies ++ [ "games" ];
       };
@@ -448,7 +405,8 @@ let
   # Arguments: the instance name to run, exit code, signal and name to
   # finish. SDL's audio opens the card through alsa-lib's plug, not its dmix
   # "default".
-  # code, signal and name to finish.
+  # opens the card through alsa-lib's plug: its "default" is dmix, which
+  # wants an mmap-able card, and chutney_snd has copy ops only.
   uiEnv = ''
     ${el}/export PATH ${covers}/bin:${path}:/bin
     ${el}/export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE plughw:0,0
@@ -470,9 +428,9 @@ let
     echo 15000 > $out/timeout-finish
   '';
   uiDependencies = [
-    "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "load-modules" "sound"
+    "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "sound"
     "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
-    "device-info" "screen-resolution" "launcher-sync" "clear-logs" "swap" "settings" "backlight"
+    "device-info" "screen-resolution" "clear-logs" "swap" "settings" "backlight"
     "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "charging"
   ];
 

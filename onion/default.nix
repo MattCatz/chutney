@@ -21,33 +21,30 @@
 
 # Onion from the store, in one output: its C applets, its shell side
 # (scripts, resources, the package launchers and the Package Manager's
-# package data) and chutney's fork of runtime.sh. The applets run the
-# scripts and the scripts run the applets, so both name $out; everything
-# else they call is pinned to `deps` (pin.py). Served at $out/bin,
-# $out/libexec/onion and $out/share/chutney; the card keeps data and the
-# two entry points (.tmp_update/runtime.sh, launcher shims written by
-# chutney-sync.sh), which go through /nix/profile since they outlive a
-# store generation. Packages that ship prebuilt binaries are left out
-# until those are built here.
+# package data). The applets run the scripts and the scripts run the
+# Onion's C applets and the part of its shell side something runs, every
+# code path pinned to the store (pin.py).
+# the card keeps data and the launcher shims the Package Manager copies from
+# the package data, which go through /nix/profile since they outlive a store
+# generation. Packages that ship prebuilt binaries are left out until those
+# are built here.
 let
-  # keymon, batmon and gameSwitcher are packages/osd (one daemon on the overlay
-  # plane); chargingState is packages/charging; bootScreen's End screens
-  # are packages/draining (its clear and lowBat stay)
   applets = [
-    "axp" "batteryMonitorUI" "bootScreen" "clock"
-    "cpuclock" "detectKey" "easter" "gameNameList" "infoPanel"
-    "installUI" "jpg2png" "mainUiBatPerc" "packageManager" "pippi"
-    "playActivity" "playActivityUI" "pngScale" "pressMenu2Kill" "prompt"
-    "randomGamePicker" "read_uuid" "renameRom" "sendkeys" "sendUDP" "setState"
-    "themeSwitcher" "tree" "tweaks"
+    "axp" "cpuclock" "infoPanel" "playActivity" "prompt" "read_uuid" "themeSwitcher"
   ];
 
   # What Onion's code calls that the store does not carry; it stays "not
   # found".
   # stays "not found" as on a card without it. Programs and libraries of
-  # packages with prebuilt binaries, cores not built yet, and
-  # previous_version.txt, which Onion writes at run time beside its version.
-  absent = [ "adv" "dnsmasq" "green" "hostapd" "hostapd_cli" "imgpop" "kbinput"
+  # packages with prebuilt binaries, cores not built yet, the applets
+  # nothing that runs calls (only Onion's apps, OTA, scraper, netplay and
+  # MainUI scripts do), and previous_version.txt, which Onion writes at run
+  # time beside its version.
+  absent = [ "adv" "batteryMonitorUI" "bootScreen" "clock" "detectKey" "dnsmasq" "easter"
+             "gameNameList" "green" "hostapd" "hostapd_cli" "imgpop" "installUI" "jpg2png"
+             "kbinput" "mainUiBatPerc" "packageManager" "pippi" "playActivityUI" "pngScale"
+             "pressMenu2Kill" "randomGamePicker" "renameRom" "sendkeys" "sendUDP" "setState"
+             "tree" "tweaks"
              "parasyte" "samba" "st" "vncserver"
              "lib/parasyte" "lib/retroarch/cores/*" "share/chutney/onionVersion/previous_version.txt" ];
 in
@@ -56,13 +53,12 @@ stdenv.mkDerivation {
   version = "3cdfc884";
 
   src = onionSrc;
-  # MainUI is stopped with SIGTERM, not SIGKILL (header of the patch).
   # Game core option (GLO): cores and .info files from the store, the
   # default core from the store script behind the card's launcher shim.
   # blue_light.sh check: the filter left on (.blfOn) when there is no
   # schedule, for the blue-light boot service.
   patches = [
-    ./applets/kill-mainui-term.patch ./runtime/game-list-options.patch ./runtime/blue-light-check.patch
+    ./runtime/game-list-options.patch ./runtime/blue-light-check.patch
     ./runtime/screen-recorder-colortemp.patch
   ];
 
@@ -79,9 +75,8 @@ stdenv.mkDerivation {
   # Onion's config.mk links every applet against SDL, SDL_image and SDL_ttf
   # (and libstdc++) whether it uses them or not. --as-needed only affects
   # libraries after it, so it has to lead LDFLAGS, not trail them.
-  # EXTRA_LDFLAGS comes first: tweaks finds libkbinput in $out/lib through it.
   postPatch = ''
-    sed -i 's|^LDFLAGS := $(LDFLAGS) -L../../lib|LDFLAGS := $(EXTRA_LDFLAGS) -Wl,--as-needed $(LDFLAGS) -L../../lib|' src/common/config.mk
+    sed -i 's|^LDFLAGS := $(LDFLAGS) -L../../lib|LDFLAGS := -Wl,--as-needed $(LDFLAGS) -L../../lib|' src/common/config.mk
     grep -q -- '--as-needed' src/common/config.mk
     find src -name '*.[ch]' -exec sed -E -i -f ${./applets/c-paths.sed} {} +
     if grep -rnE 'LD_PRELOAD=|/customer/|\.tmp_update/(bin|script|res|onionVersion)|PackageManager/data|miyoo/(lib|app/\.\.)|"res/|[" ]\./bin/|"\./script"' --include='*.[ch]' src; then
@@ -107,9 +102,7 @@ stdenv.mkDerivation {
     for d in src/*/script; do cp -r $d/. $T/script/; done
     cp -r $B/onionVersion/. $T/onionVersion/
     echo -n "v4.4.0-chutney" > $T/onionVersion/version.txt
-    cp $B/bin/mainui_off_order $out/bin/
     sed "s#@out@#$out#g" ${./runtime/shutdown.sh} > $out/bin/shutdown
-    cp ${./runtime/chutney-sync.sh} $T/script/chutney-sync.sh
 
     # what Onion's Makefile copies from SearchFilter's build into the package
     cp -r ${searchFilterSrc}/src/static/build/App/Search/. "static/packages/App/Search (Find your games)/App/Search/"
@@ -157,9 +150,6 @@ stdenv.mkDerivation {
     done
     for c in reboot poweroff halt; do install -m 755 ${./runtime/power.sh} $out/bin/$c; done
 
-    # chutney's runtime.sh (a fork: its boot work is s6 services) and the
-    # networking Tweaks drives, under s6 (onion/services)
-    install -m 755 ${./runtime/runtime.sh} $T/runtime.sh
     # There is no audioserver: sound is the kernel's (device/chutney-snd) and
     # nothing holds the device for a launcher to take, so the script
     # launchers call to free it does nothing.
@@ -167,7 +157,6 @@ stdenv.mkDerivation {
     install -m 755 ${./runtime/network-sync.sh} $T/script/network/network-sync.sh
     install -m 755 ${./runtime/network-event.sh} $T/script/network/network-event.sh
     install -m 755 ${./runtime/update_networking.sh} $T/script/network/update_networking.sh
-    install -m 755 ${./runtime/net.sh} $out/bin/net
 
     # The stock init and /etc/profile (ssh sessions) export Miyoo's
     # LD_LIBRARY_PATH; a store binary must not see it or it loads the stock
@@ -191,11 +180,9 @@ stdenv.mkDerivation {
 
     # PLATFORM=miyoomini selects the 640x480 Mini (Plus) geometry and links
     # libshmvar; its -Wl,-rpath=$(LIB) would put Onion's FAT lib dir ahead of
-    # the store, so LIB is pointed at nothing. tweaks links libkbinput.
-    make -C src/kbinput PLATFORM=miyoomini LIB=/nix/var/empty
-    install -D -t $out/lib src/kbinput/libkbinput.so
+    # the store, so LIB is pointed at nothing.
     for a in ${toString applets}; do
-      make -C src/$a PLATFORM=miyoomini LIB=/nix/var/empty EXTRA_LDFLAGS="-L$out/lib"
+      make -C src/$a PLATFORM=miyoomini LIB=/nix/var/empty
     done
     runHook postBuild
   '';
@@ -211,7 +198,7 @@ stdenv.mkDerivation {
         $T $out/bin --exclude-dir=packages | grep -v 'https://'; then
       echo "card code paths left (above)"; exit 1
     fi
-    if grep -rn /nix/profile $out --exclude-dir=packages --exclude=chutney-sync.sh; then
+    if grep -rn /nix/profile $out --exclude-dir=packages; then
       echo "profile paths left (above)"; exit 1
     fi
     runHook postInstall

@@ -1,9 +1,5 @@
 # Onion's shell code with every code path pointed at the store (sed -E).
 # .tmp_update, miyoo/app and RetroArch stay data dirs on the card.
-# placeholders (onion/pin.py). Applied with sed -E to runtime.sh, the scripts and the package launchers. The card keeps
-# data only: .tmp_update stays the writable sysdir (config, logs,
-# cmd_to_run.sh, flags), miyoo/app the MainUI data dir, RetroArch the
-# RetroArch data dir.
 
 # Every program is linked against the store, Miyoo's included: no library
 # search path.

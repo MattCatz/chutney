@@ -11,7 +11,7 @@
 #include "switcher.h"
 #include "sys.h"
 
-#define LONG_PRESS_MAINUI_MS 300
+#define LONG_PRESS_LAUNCHER_MS 300
 #define LONG_PRESS_GAME_MS 700
 #define DOUBLE_PRESS_MS 300
 #define HOLD_COMBO_MS 2000
@@ -21,17 +21,12 @@ static struct {
     bool menu_held, menu_combo, menu_long, menu_grabbed, menu_ignore_release;
     uint32_t menu_down_at, menu_single_due;   /* single press pending until the double-press window closes */
     enum sys_state menu_state;
-    pid_t menu_pid;
     bool select_held, select_combo, start_held, l2_held, r2_held;
     bool vol_up_held, vol_down_held, muted_by_combo;
     uint32_t menu_a_at, menu_b_at;   /* Menu+A screen recorder, Menu+B blue light, after a 2 s hold */
     bool settings_dirty;
     uint32_t settings_at;
-    int konami;
 } st;
-
-static const int konami[] = {GS_BTN_UP, GS_BTN_UP, GS_BTN_DOWN, GS_BTN_DOWN, GS_BTN_LEFT, GS_BTN_RIGHT,
-                             GS_BTN_LEFT, GS_BTN_RIGHT, GS_BTN_B, GS_BTN_A};
 
 static void settings_changed(void)
 {
@@ -92,19 +87,15 @@ void keys_exit_to_menu(bool quick_switch)
     ra_cmd("QUIT");   /* the autosave writes the state's thumbnail, the switcher's picture */
 }
 
-static void mainui_action(int id)
+static void launcher_action(int id)
 {
     switch (id) {
-    case 1:   /* the switcher, once MainUI has gone */
+    case 1:   /* the switcher, once covers has gone down */
         flag_set(SYSDIR "/", ".runGameSwitcher", true);
-        if (sys_supervised())
-            sys_covers(false);
-        else
-            sys_kill_mainui(st.menu_pid);
+        sys_covers(false);
         break;
-    case 2:   /* resume the last game; supervised, the launch takes covers down */
-        if (sys_resume_game(0) && !sys_supervised())
-            sys_kill_mainui(st.menu_pid);
+    case 2:   /* resume the last game; the launch takes covers down */
+        sys_resume_game(0);
         break;
     default:
         break;
@@ -134,8 +125,8 @@ static void game_action(int id)
 
 static int action_for(enum sys_state s, int which /* 0 single 1 long 2 double */)
 {
-    if (s == STATE_MAINUI)
-        return which == 0 ? cfg.mainui_single : which == 1 ? cfg.mainui_long : cfg.mainui_double;
+    if (s == STATE_LAUNCHER)
+        return which == 0 ? cfg.launcher_single : which == 1 ? cfg.launcher_long : cfg.launcher_double;
     if (s == STATE_GAME)
         return which == 0 ? cfg.ingame_single : which == 1 ? cfg.ingame_long : cfg.ingame_double;
     return 0;
@@ -148,8 +139,8 @@ static void menu_action(int which)
     if (id && cfg.haptics)
         sys_rumble(50);
     grab(false);
-    if (st.menu_state == STATE_MAINUI)
-        mainui_action(id);
+    if (st.menu_state == STATE_LAUNCHER)
+        launcher_action(id);
     else if (st.menu_state == STATE_GAME)
         game_action(id);
 }
@@ -171,13 +162,13 @@ static void menu_event(int value)
         if (st.menu_combo)
             dbg("menu down with another key held: combo");
         st.menu_down_at = now;
-        st.menu_state = sys_state(&st.menu_pid);
-        /* MainUI must not see the press that is ours */
-        if (st.menu_state == STATE_MAINUI && cfg.mainui_single)
+        st.menu_state = sys_state(NULL);
+        /* covers must not see the press that is ours */
+        if (st.menu_state == STATE_LAUNCHER && cfg.launcher_single)
             grab(true);
     }
     else if (value == KEY_REPEAT) {
-        uint32_t limit = st.menu_state == STATE_MAINUI ? LONG_PRESS_MAINUI_MS : LONG_PRESS_GAME_MS;
+        uint32_t limit = st.menu_state == STATE_LAUNCHER ? LONG_PRESS_LAUNCHER_MS : LONG_PRESS_GAME_MS;
         if (st.menu_held && !st.menu_long && !st.menu_combo && now - st.menu_down_at >= limit) {
             st.menu_long = true;
             menu_action(1);
@@ -198,33 +189,6 @@ static void menu_event(int value)
             st.menu_single_due = st.menu_down_at + DOUBLE_PRESS_MS;   /* a second press turns it into a double */
         else
             menu_action(0);
-    }
-}
-
-/* MainUI's X and Y: app:<dir> launches the app, tool:<name> runs a Tweaks
- * tool, glo (Y) marks the next launch for the game list options */
-static void shortcut(const char *action)
-{
-    pid_t pid;
-    if (sys_state(&pid) != STATE_MAINUI || !action[0])
-        return;
-    char cmd[1200];
-    if (strcmp(action, "glo") == 0)
-        temp_flag_set("launch_alt", true);
-    else if (strncmp(action, "app:", 4) == 0) {
-        char config[600], launch[256];
-        snprintf(config, sizeof(config), SDCARD "/App/%s/config.json", action + 4);
-        if (!file_key_value(config, "\"launch\"", launch, sizeof(launch), ':'))
-            return;
-        launch[strcspn(launch, ",")] = '\0';
-        snprintf(cmd, sizeof(cmd), "cd " SDCARD "/App/%s; chmod a+x ./%s; ./%s", action + 4, launch, launch);
-        file_write("/tmp/cmd_to_run.sh", cmd);
-        sys_kill_mainui(pid);
-    }
-    else if (strncmp(action, "tool:", 5) == 0) {
-        snprintf(cmd, sizeof(cmd), "tweaks --apply_tool \"%s\"", action + 5);
-        file_write("/tmp/cmd_to_run.sh", cmd);
-        sys_kill_mainui(pid);
     }
 }
 
@@ -286,14 +250,8 @@ void keys_event(const gs_key *k)
             st.select_held = true;
             st.select_combo = false;
         }
-        else if (up) {
+        else if (up)
             st.select_held = false;
-            /* Select alone in MainUI opens its menu: hand it a Menu press */
-            if (!st.select_combo && sys_state(NULL) == STATE_MAINUI) {
-                input_inject(GS_BTN_MENU, KEY_PRESSED);
-                input_inject(GS_BTN_MENU, KEY_RELEASED);
-            }
-        }
         break;
     case GS_BTN_START:
         st.start_held = held;
@@ -319,14 +277,6 @@ void keys_event(const gs_key *k)
             screen_text(msg);
         }
         break;
-    case GS_BTN_X:
-        if (down)
-            shortcut(cfg.button_x);
-        break;
-    case GS_BTN_Y:
-        if (down)
-            shortcut(cfg.button_y);
-        break;
     case GS_BTN_A:
         st.menu_a_at = down && st.menu_held ? now_ms() : 0;
         break;
@@ -337,24 +287,6 @@ void keys_event(const gs_key *k)
         break;
     }
 
-    if (down && (k->code == GS_BTN_B || k->code == GS_BTN_X))
-        temp_flag_set("launch_alt", false);
-
-    /* the Konami code in MainUI */
-    if (down && st.menu_state != STATE_GAME) {
-        if (k->code == konami[st.konami]) {
-            if (++st.konami == (int)(sizeof(konami) / sizeof(konami[0]))) {
-                st.konami = 0;
-                pid_t pid;
-                if (sys_state(&pid) == STATE_MAINUI) {
-                    file_write(CMD_TO_RUN, "easter");
-                    sys_kill_mainui(pid);
-                }
-            }
-        }
-        else
-            st.konami = k->code == GS_BTN_UP;
-    }
 }
 
 void keys_tick(void)

@@ -34,14 +34,13 @@ let
   };
 
   libmi = crossPkgs.libmi;   # from packages/sdl, shared with sdl3's video driver
-  mainuiShim = crossPkgs.callPackage ./packages/mainui-shim {};   # MainUI on sdl12-compat
   chutneyDrmHeaders = crossPkgs.chutneyDrmHeaders;   # from packages/sdl, shared with sdl3's video driver
   lvgl = crossPkgs.callPackage ./packages/lvgl { inherit chutneyDrmHeaders; };
   inherit (crossPkgs.callPackage ./packages/retroarch { }) retroarch cores;   # Plus
   retroarchMini = crossPkgs.callPackage ./packages/retroarch/retroarch.nix { miyoo354 = false; };
   libgamename = crossPkgs.callPackage ./onion/libgamename.nix { onionSrc = resolvedOnionSrc; };
   miyooBlobs = crossPkgs.callPackage ./onion/miyoo-blobs {
-    inherit libmi libgamename mainuiShim; onionSrc = resolvedOnionSrc;
+    inherit libmi; onionSrc = resolvedOnionSrc;
   };
   onion = crossPkgs.callPackage ./onion {
     inherit libmi searchFilterSrc; onionSrc = resolvedOnionSrc; deps = onionDeps;
@@ -243,5 +242,4 @@ in
   lvgltest = crossPkgs.callPackage ./tests/lvgltest.nix { inherit lvgl; };
   overlaytest = crossPkgs.callPackage ./tests/overlaytest.nix { inherit lvgl; };
   lottietest = crossPkgs.callPackage ./tests/lottietest.nix { inherit lvgl; };
-  inherit mainuiShim;
 }

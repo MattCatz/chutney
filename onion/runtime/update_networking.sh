@@ -1,5 +1,5 @@
 #!/bin/sh
-# Onion's network switchboard as Tweaks and runtime.sh call it, with the
+# Onion's network switchboard as Tweaks calls it.
 # services themselves under s6 (onion/services, network-sync.sh). FTP, the
 # HTTP file browser, Samba and the hotspot are TODO services
 # (onion/services/services.md); Telnet is not carried. Their toggles are

@@ -1,4 +1,3 @@
-/* batmon: the level every 30 s, /tmp/percBat for MainUI and the apps, the
 /* batmon: /tmp/percBat for covers and the apps, the low-battery warning, and
  * the power log, summed per activity into Saves/Common/battery_logs/power.sqlite. */
 #ifndef BATTERY_H

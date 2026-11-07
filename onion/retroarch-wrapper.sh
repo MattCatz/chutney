@@ -1,5 +1,5 @@
 #!/bin/sh
-# runtime.sh passes a per-launch config (reset, forced state load) in
+# covers --run passes a per-launch config (a reset) in
 # RA_APPENDCONFIG, since the launcher scripts are read-only store files.
 # The card's config is named outright: a RetroArch built without DINGUX
 # looks for it under $HOME/.config/retroarch and without it runs on defaults.
