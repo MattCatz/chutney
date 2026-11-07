@@ -23,7 +23,7 @@ if [ "$model" = 283 ]; then
         echo 59 > /sys/class/gpio/export
         echo in > /sys/devices/gpiochip0/gpio/gpio59/direction
     fi
-    if [ "$(jsonval vol)" -ne 20 ] || [ "$(jsonval mute)" -ne 0 ]; then
+    if [ "$(jq -r '.vol // empty' /appconfigs/system.json)" -ne 20 ] || [ "$(jq -r '.mute // empty' /appconfigs/system.json)" -ne 0 ]; then
         sed -e 's/^\s*"vol":\s*[0-9][0-9]*/\t"vol":\t20/g' -e 's/^\s*"mute":\s*[0-9][0-9]*/\t"mute":\t0/g' \
             /mnt/SDCARD/system.json > system.json.tmp && mv -f system.json.tmp /mnt/SDCARD/system.json
     fi

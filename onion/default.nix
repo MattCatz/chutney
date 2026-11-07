@@ -3,8 +3,7 @@
 , buildPackages
 , file
 , onionSrc
-, searchFilterSrc   # the Search app's launcher and data
-, deps             # onion-deps: everything Onion calls that is not Onion
+, deps
 , cjson
 , libpng
 , libjpeg
@@ -30,7 +29,7 @@
 # are built here.
 let
   applets = [
-    "axp" "cpuclock" "infoPanel" "playActivity" "prompt" "read_uuid" "themeSwitcher"
+    "axp" "cpuclock" "infoPanel" "playActivity" "prompt" "read_uuid"
   ];
 
   # What Onion's code calls that the store does not carry; it stays "not
@@ -38,29 +37,24 @@ let
   # stays "not found" as on a card without it. Programs and libraries of
   # packages with prebuilt binaries, cores not built yet, the applets
   # nothing that runs calls (only Onion's apps, OTA, scraper, netplay and
-  # MainUI scripts do), and previous_version.txt, which Onion writes at run
-  # time beside its version.
+  # MainUI scripts do), SearchFilter's (the same), and previous_version.txt,
+  # which Onion writes at run time beside its version.
   absent = [ "adv" "batteryMonitorUI" "bootScreen" "clock" "detectKey" "dnsmasq" "easter"
              "gameNameList" "green" "hostapd" "hostapd_cli" "imgpop" "installUI" "jpg2png"
              "kbinput" "mainUiBatPerc" "packageManager" "pippi" "playActivityUI" "pngScale"
              "pressMenu2Kill" "randomGamePicker" "renameRom" "sendkeys" "sendUDP" "setState"
-             "tree" "tweaks"
+             "tree" "tweaks" "search" "filter" "tools" "themeSwitcher" "jsonval"
              "parasyte" "samba" "st" "vncserver"
-             "lib/parasyte" "lib/retroarch/cores/*" "share/chutney/onionVersion/previous_version.txt" ];
+             "lib/parasyte" "lib/retroarch/cores/*" "lib/libgamename.so" "share/chutney/res/search_config.json" "share/chutney/onionVersion/previous_version.txt" ];
 in
 stdenv.mkDerivation {
   pname = "onion";
   version = "3cdfc884";
 
   src = onionSrc;
-  # Game core option (GLO): cores and .info files from the store, the
-  # default core from the store script behind the card's launcher shim.
   # blue_light.sh check: the filter left on (.blfOn) when there is no
   # schedule, for the blue-light boot service.
-  patches = [
-    ./runtime/game-list-options.patch ./runtime/blue-light-check.patch
-    ./runtime/screen-recorder-colortemp.patch
-  ];
+  patches = [ ./runtime/blue-light-check.patch ./runtime/screen-recorder-colortemp.patch ];
 
   nativeBuildInputs = [ file pkg-config buildPackages.python3 ];
   buildInputs = [ SDL SDL_image SDL_ttf SDL_gfx SDL_mixer cjson libmi sqlite libpng libjpeg zlib ];   # libmi also carries libshmvar
@@ -96,17 +90,11 @@ stdenv.mkDerivation {
     rm -rf $T/script/scraper/launchbox_database   # 31 MB of scraper databases
     cp -r $B/res/. $T/res/
     for d in src/*/res; do cp -r $d/. $T/res/; done
-    # SearchFilter's, which Onion's Makefile merges into .tmp_update
-    cp -r ${searchFilterSrc}/src/static/build/.tmp_update/res/. $T/res/
     chmod -R u+w $T/res
     for d in src/*/script; do cp -r $d/. $T/script/; done
     cp -r $B/onionVersion/. $T/onionVersion/
     echo -n "v4.4.0-chutney" > $T/onionVersion/version.txt
     sed "s#@out@#$out#g" ${./runtime/shutdown.sh} > $out/bin/shutdown
-
-    # what Onion's Makefile copies from SearchFilter's build into the package
-    cp -r ${searchFilterSrc}/src/static/build/App/Search/. "static/packages/App/Search (Find your games)/App/Search/"
-    chmod -R u+w "static/packages/App/Search (Find your games)/App/Search"
 
     # Package data with each launcher script replaced by a shim; the real
     # script goes to launch/<path on the card>. The Package Manager copies

@@ -303,7 +303,6 @@ let
       backlight = oneshot "backlight" [ "settings" "mount-sys" ];
       lcdvolt = oneshot "lcdvolt" [ "device-info" "mount-sdcard" ];
       clock = oneshot "clock" [ "mount-sdcard" ] // { down = "${script "clock-down"}"; };
-      theme = oneshot "theme" [ "settings" "clear-logs" ];
       boot-flags = oneshot "boot-flags" [ "mount-sdcard" ];
       # blue_light.sh has no #!, so sh runs it. Not in onion's dependencies,
       # so its fade does not hold up the UI.
@@ -449,7 +448,7 @@ let
     "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "sound"
     "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
     "device-info" "screen-resolution" "clear-logs" "swap" "settings" "backlight"
-    "lcdvolt" "clock" "theme" "boot-flags" "osd" "charging"
+    "lcdvolt" "clock" "boot-flags" "osd" "charging"
   ];
 
   switch = script "chutney-switch";

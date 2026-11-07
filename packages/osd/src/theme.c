@@ -6,17 +6,9 @@
 
 #include <cjson/cJSON.h>
 
-#define SYSTEM_CONFIG "/mnt/SDCARD/system.json"
-#define FALLBACK_PATH "/mnt/SDCARD/miyoo/app/"
-#define THEME_OVERRIDES "/mnt/SDCARD/Saves/CurrentProfile/theme"
+#define STOCK_PATH "/mnt/SDCARD/miyoo/app/"
 
 gs_theme theme;
-
-static bool is_dir(const char *p)
-{
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
-}
 
 static bool is_file(const char *p)
 {
@@ -93,10 +85,9 @@ static void json_fontstyle(cJSON *o, gs_fontstyle *dest, const gs_fontstyle *fal
         dest->color = fallback->color;
 }
 
-/* config.json's values over what theme already holds; the fallbacks chain
- * hint to title and the rest to hint, as Onion's loader does for a theme's
- * own config and not for the overrides. */
-static void apply_config(const char *path, bool fallbacks)
+/* config.json's values over what theme already holds; hint falls back to
+ * title and the rest to hint. */
+static void apply_config(const char *path)
 {
     char *text = read_file(path);
     if (!text)
@@ -113,18 +104,18 @@ static void apply_config(const char *path, bool fallbacks)
         json_bool(root, "hideIconTitle", &theme.hide_hints);
 
     json_fontstyle(cJSON_GetObjectItem(root, "title"), &theme.title, NULL);
-    json_fontstyle(cJSON_GetObjectItem(root, "hint"), &theme.hint, fallbacks ? &theme.title : NULL);
-    json_fontstyle(cJSON_GetObjectItem(root, "list"), &theme.list, fallbacks ? &theme.title : NULL);
+    json_fontstyle(cJSON_GetObjectItem(root, "hint"), &theme.hint, &theme.title);
+    json_fontstyle(cJSON_GetObjectItem(root, "list"), &theme.list, &theme.title);
     json_color(cJSON_GetObjectItem(root, "currentpage"), "color", &theme.currentpage_color);
     json_color(cJSON_GetObjectItem(root, "total"), "color", &theme.total_color);
     json_color(cJSON_GetObjectItem(root, "grid"), "color", &theme.grid_color);
 
     cJSON *bat = cJSON_GetObjectItem(root, "batteryPercentage");
     json_bool(bat, "visible", &theme.battery.visible);
-    if (!json_string(bat, "font", theme.battery.font, sizeof(theme.battery.font)) && fallbacks)
+    if (!json_string(bat, "font", theme.battery.font, sizeof(theme.battery.font)))
         strcpy(theme.battery.font, theme.hint.font);
     json_int(bat, "size", &theme.battery.size);
-    if (!json_color(bat, "color", &theme.battery.color) && fallbacks)
+    if (!json_color(bat, "color", &theme.battery.color))
         theme.battery.color = theme.hint.color;
     json_int(bat, "offsetX", &theme.battery.offset_x);
     json_int(bat, "offsetY", &theme.battery.offset_y);
@@ -163,41 +154,14 @@ void theme_load(void)
     theme.battery.size = 24;
     theme.battery.color = lv_color_white();
 
-    strcpy(theme.path, FALLBACK_PATH);
-    char *text = read_file(SYSTEM_CONFIG);
-    if (text) {
-        cJSON *root = cJSON_Parse(text);
-        free(text);
-        char p[256];
-        if (root && json_string(root, "theme", p, sizeof(p)) && strcmp(p, "./") != 0 && is_dir(p)) {
-            strcpy(theme.path, p);
-            size_t n = strlen(theme.path);
-            if (theme.path[n - 1] != '/')
-                strcat(theme.path, "/");
-        }
-        cJSON_Delete(root);
-    }
-
-    char config[600];
-    snprintf(config, sizeof(config), "%sconfig.json", theme.path);
-    if (!is_file(config))
-        snprintf(config, sizeof(config), "%sconfig.json", FALLBACK_PATH);
-    apply_config(config, true);
-    apply_config(THEME_OVERRIDES "/config.json", false);
-    dbg("theme %s", theme.path);
+    strcpy(theme.path, STOCK_PATH);
+    apply_config(STOCK_PATH "config.json");
 }
 
 bool theme_image(const char *name, char *out)
 {
-    char rel[300], path[600];
-    snprintf(rel, sizeof(rel), "skin/%s.png", name);
-
-    snprintf(path, sizeof(path), THEME_OVERRIDES "/%s", rel);
-    if (!is_file(path)) {
-        snprintf(path, sizeof(path), "%s%s", theme.path, rel);
-        if (!is_file(path))
-            snprintf(path, sizeof(path), FALLBACK_PATH "%s", rel);
-    }
+    char path[600];
+    snprintf(path, sizeof(path), STOCK_PATH "skin/%s.png", name);
     sprintf(out, "A:%s", path);
     return is_file(path);
 }

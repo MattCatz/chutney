@@ -40,7 +40,6 @@ flowchart LR
     mi["packages/libmi"]
     sdl["packages/sdl<br/>overlay: sdl3 + chutney KMS driver"]
     onion["onion<br/>applets, runtime.sh, scripts, res"]
-    libgamename["onion/libgamename"]
     retroarch["packages/retroarch"]
     cores["packages/retroarch<br/>libretro cores"]
     blobs["onion/miyoo-blobs<br/>MainUI, wpa, ..."]
@@ -67,10 +66,8 @@ flowchart LR
   mi --> sdl
   onionSrc --> onion
   onionSrc --> blobs
-  onionSrc --> libgamename
   sdl --> onion
   sdl --> retroarch
-  libgamename --> blobs
   retroarch --> cores
   rootfs --> services
   blobs --> services
@@ -78,7 +75,6 @@ flowchart LR
   retroarch --> deps
   cores --> deps
   blobs --> deps
-  libgamename --> deps
   tools --> deps
   deps --> onion
   onion --> services
@@ -204,7 +200,6 @@ onion/                 Onion in the store
   default.nix          Onion's applets and shell side as one output, paths pinned (pin.py)
   applets/             the applets' path rewrite (c-paths.sed) and patch
   runtime/             runtime.sh, scripts, launchers, the shell path rewrite (shell-paths.sed)
-  libgamename.nix      Onion's libgamename, apart so miyoo-blobs can link it
   miyoo-blobs/         MainUI, wpa, axp_test
   services/            the store's s6-rc database: stock boot + Onion supervised
   *.sh                 store-program wrappers

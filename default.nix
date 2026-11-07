@@ -38,12 +38,11 @@ let
   lvgl = crossPkgs.callPackage ./packages/lvgl { inherit chutneyDrmHeaders; };
   inherit (crossPkgs.callPackage ./packages/retroarch { }) retroarch cores;   # Plus
   retroarchMini = crossPkgs.callPackage ./packages/retroarch/retroarch.nix { miyoo354 = false; };
-  libgamename = crossPkgs.callPackage ./onion/libgamename.nix { onionSrc = resolvedOnionSrc; };
   miyooBlobs = crossPkgs.callPackage ./onion/miyoo-blobs {
     inherit libmi; onionSrc = resolvedOnionSrc;
   };
   onion = crossPkgs.callPackage ./onion {
-    inherit libmi searchFilterSrc; onionSrc = resolvedOnionSrc; deps = onionDeps;
+    inherit libmi; onionSrc = resolvedOnionSrc; deps = onionDeps;
   };
   osd = crossPkgs.callPackage ./packages/osd { inherit lvgl onion; deps = onionDeps; };
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
@@ -54,16 +53,6 @@ let
   osdWrapped = nativePkgs.runCommand "osd-wrapped" {} (''
     mkdir -p $out/bin
   '' + wrapStore "osd" "${osd}/libexec/osd/osd" ./onion/store-wrapper.sh);
-  # Onion's third-party/SearchFilter submodule (the Onion fetch has no
-  # submodules), at the commit Onion pins
-  searchFilterSrc = nativePkgs.fetchFromGitHub {
-    owner = "OnionUI";
-    repo = "SearchFilter";
-    rev = "fc95ef8a3e67b54046fd03228df5b922f7bde834";
-    fetchSubmodules = true;
-    hash = "sha256-oKO4yMVYRq5mx/Uebfp/FYYd5/SsdOMegsqKGU0n7f0=";
-  };
-  searchFilter = crossPkgs.callPackage ./onion/searchfilter { src = searchFilterSrc; };
   achivmentsd = crossPkgs.callPackage ./packages/achivmentsd {
     src = nativePkgs.lib.cleanSourceWith {
       src = nativePkgs.lib.cleanSource achdSrc;
@@ -96,8 +85,6 @@ let
     chmod 755 $out/bin/retroarch
   '';
 
-  # Programs Onion's scripts call that nixpkgs builds, and jsonval (onion/jsonval.sh)
-  # over jq in place of the firmware's. dropbear keeps its host keys where
   # dropbear keeps its host keys on the card: the rootfs is read-only.
   # OpenSSH's scp speaks SFTP unless given -O, so dropbear gets OpenSSH's
   # sftp-server alongside its own scp. Only sftp-server is kept: the rest of
@@ -131,8 +118,6 @@ let
   ];
   storeTools = nativePkgs.runCommand "store-tools" {} (''
     mkdir -p $out/bin
-    substitute ${./onion/jsonval.sh} $out/bin/jsonval --subst-var-by jq $out/bin/jq
-    chmod 755 $out/bin/jsonval
   '' + nativePkgs.lib.concatMapStrings (t:
     wrapStore (builtins.elemAt t 1) "${builtins.elemAt t 0}/bin/${builtins.elemAt t 1}" ./onion/store-wrapper.sh) tools);
 
@@ -140,7 +125,7 @@ let
   # are pinned to (onion/pin.py).
   onionDeps = nativePkgs.buildEnv {
     name = "onion-deps";
-    paths = [ retroarchPlus retroarchCores miyooBlobs libgamename searchFilter storeTools draining
+    paths = [ retroarchPlus retroarchCores miyooBlobs storeTools draining
               (nativePkgs.lib.lowPrio storeBusybox) ];
   };
 
@@ -238,7 +223,7 @@ let
   };
 in
 {
-  inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps libgamename searchFilter cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm chutneySnd mhal nix rootfs qemu storeServices;
+  inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm chutneySnd mhal nix rootfs qemu storeServices;
   inherit lvgl osd charging draining miyoo64 achivmentsd covers;
   bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
   sdl3 = crossPkgs.sdl3;
