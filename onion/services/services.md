@@ -45,7 +45,6 @@ and down with `s6-rc -u|-d change`.
 | `clock` | oneshot | `mount-sdcard` | last saved time (no RTC), only ever forward; Tweaks' offset is not applied | saves the time, unless the clock is behind the saved one |
 | `theme` | oneshot | `settings` | icons for MainUI's theme | |
 | `boot-flags` | oneshot | `mount-sdcard` | no hotspot or VNC carried over; file browser first run | |
-| `ra-config` | oneshot | `mount-sdcard`, `mount-tmp` | the store's core and `.info` paths, network commands and `achivmentsd` as `cheevos_custom_host` in the card's `retroarch.cfg` | |
 | `charging` | oneshot | `device-info`, `settings`, `display`, `lcdvolt`, `backlight` | the charging screen (packages/charging) when on charge; `/tmp/no_charging_ui`. Unplugged, it boots; its `shutdown` (display timeout) only flags: the service powers off and fails, since s6-rc's teardown waits on the boot transaction | |
 | `osd` | longrun | `device-info`, `screen-resolution`, `settings`, `clear-logs`, `charging`, `sound` | keymon, batmon and the game switcher as one daemon on the overlay plane (osd.md), after the charging screen (which reads the power button itself) | |
 | `suspend` | longrun, not at boot | `osd` | sleep: every process but osd and s6 stopped, screen off, power save, power off after the sleep timer; down resumes | osd, on the power button or idle |
@@ -74,7 +73,7 @@ the UI from starting.
 
 There is no `audioserver`: sound is the kernel's. `sound` loads
 `chutney_snd` (device/chutney-snd) as ALSA card 0 in place of `mi_ao`,
-`mi_ai` and `mi_alsa`; RetroArch plays through tinyalsa (`ra-config`),
+`mi_ai` and `mi_alsa`; RetroArch plays through tinyalsa (`onion/retroarch.cfg`),
 the SDL apps and games through alsa-lib (SDL3's only audio backend, on
 `plughw:0,0` from the session's environment), and keymon sets the volume
 through its mixer control. `stop_audioserver.sh`, which launchers call, is

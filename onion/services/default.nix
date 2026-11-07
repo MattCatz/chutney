@@ -292,7 +292,6 @@ let
       clock = oneshot "clock" [ "mount-sdcard" ] // { down = "${script "clock-down"}"; };
       theme = oneshot "theme" [ "settings" "clear-logs" ];
       boot-flags = oneshot "boot-flags" [ "mount-sdcard" ];
-      ra-config = oneshot "ra-config" [ "mount-sdcard" "mount-tmp" ];
       # blue_light.sh has no #!, so sh runs it. Not in onion's dependencies,
       # so its fade does not hold up the UI.
       blue-light = {
@@ -342,8 +341,6 @@ let
         run = "${lowBattery}";
         dependencies = [ "osd" ];
       };
-      # RetroArch's RetroAchievements traffic, through ra-config's
-      # cheevos_custom_host
       achivmentsd = {
         type = "longrun";
         run = "${achivmentsd}/bin/achivmentsd -c ${achdConfig}";
@@ -431,7 +428,7 @@ let
     "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "sound"
     "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
     "device-info" "screen-resolution" "clear-logs" "swap" "settings" "backlight"
-    "lcdvolt" "clock" "theme" "boot-flags" "ra-config" "osd" "charging"
+    "lcdvolt" "clock" "theme" "boot-flags" "osd" "charging"
   ];
 
   switch = script "chutney-switch";

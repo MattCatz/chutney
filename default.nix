@@ -80,10 +80,21 @@ let
 
   # RetroArch as `retroarch`, the process name keymon
   # looks for when it decides a game is running.
-  retroarchPlus = nativePkgs.runCommand "retroarch-plus" {} (''
-    mkdir -p $out/bin $out/libexec/retroarch
+  # The cores and the .info files RetroArch pairs with them by name, which
+  # the wrapper's appended config names by store path
+  retroarchCores = nativePkgs.buildEnv {
+    name = "retroarch-cores";
+    paths = [ crossPkgs.libretro-core-info ] ++ builtins.attrValues cores;
+  };
+  retroarchPlus = nativePkgs.runCommand "retroarch-plus" {} ''
+    mkdir -p $out/bin $out/libexec/retroarch $out/share/retroarch
     ln -s ${retroarch}/bin/retroarch $out/libexec/retroarch/retroarch
-  '' + wrapStore "retroarch" "$out/libexec/retroarch/retroarch" ./onion/retroarch-wrapper.sh);
+    substitute ${./onion/retroarch.cfg} $out/share/retroarch/chutney.cfg --subst-var-by cores ${retroarchCores}
+    substitute ${./onion/retroarch-wrapper.sh} $out/bin/retroarch \
+      --subst-var-by exe $out/libexec/retroarch/retroarch \
+      --subst-var-by cfg $out/share/retroarch/chutney.cfg
+    chmod 755 $out/bin/retroarch
+  '';
 
   # Programs Onion's scripts call that nixpkgs builds, and jsonval (onion/jsonval.sh)
   # over jq in place of the firmware's. dropbear keeps its host keys where
@@ -126,15 +137,11 @@ let
     wrapStore (builtins.elemAt t 1) "${builtins.elemAt t 0}/bin/${builtins.elemAt t 1}" ./onion/store-wrapper.sh) tools);
 
   # Everything Onion's code calls that is not Onion, as one tree its paths
-  # are pinned to (onion/pin.py). libretro-core-info: the .info files
-  # RetroArch pairs with cores by name (libretro_info_path, set by
-  # runtime.sh before each launch). busybox: the applets Onion's scripts
   # are pinned to (onion/pin.py).
   onionDeps = nativePkgs.buildEnv {
     name = "onion-deps";
-    paths = [ retroarchPlus miyooBlobs libgamename searchFilter storeTools draining crossPkgs.libretro-core-info
-              (nativePkgs.lib.lowPrio storeBusybox) ]
-      ++ builtins.attrValues cores;
+    paths = [ retroarchPlus retroarchCores miyooBlobs libgamename searchFilter storeTools draining
+              (nativePkgs.lib.lowPrio storeBusybox) ];
   };
 
   # What /nix/profile points at on the unit. Only what outlives a store
