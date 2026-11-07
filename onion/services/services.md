@@ -70,6 +70,7 @@ the UI from starting.
 | `ntp` | oneshot | `udhcpc` | busybox `ntpd -q` once there is a lease, `hwclock -w`; saves the time for `clock` | `network-sync.sh`, whenever Wi-Fi is up; Tweaks' NTP switch only re-syncs |
 | `achivmentsd-sync` | oneshot | `ntp`, `achivmentsd` | SIGUSR1 to achivmentsd: replays its queued awards | `network-sync.sh`, whenever Wi-Fi is up |
 | `sshd` | longrun | `wifi`, `ssh-keys` | dropbear; root, password chutney, or key only once `ssh-keys` installed one | `network-sync.sh`; down for a game unless Tweaks keeps services alive |
+| `httpd` | longrun | `wifi`, `mount-sdcard`, `mount-tmp` | lighttpd: the card over WebDAV on port 80, no login; Finder's Connect to Server mounts `http://<address>` | covers' File Server page (Settings): up while it is open, with Wi-Fi switched on for it if it was off |
 
 There is no `audioserver`: sound is the kernel's. `sound` loads
 `chutney_snd` (device/chutney-snd) as ALSA card 0 in place of `mi_ao`,
@@ -89,9 +90,6 @@ a no-op.
 
 | Service | Needs | Notes |
 |---|---|---|
-| `ftpd` | `bftpd` built in the store | Tweaks' FTP toggle and its auth variant; switched back off today |
-| `httpd` | `filebrowser` built in the store | Tweaks' HTTP file browser; `boot-flags` already does its first-run branding |
-| `smbd` | Samba built in the store | Tweaks' Samba toggle; `start_smbd.sh` sets the password from `.password.txt` |
 | `hotspot` | `hostapd`, `dnsmasq` built in the store | Tweaks' hotspot: down `wpa_supplicant`/`udhcpc`, `wlan1` up with `dnsmasq.conf`'s address |
 | WPS | `imgpop` built in the store | `wpsclient.sh` starts and kills `udhcpc` itself |
 | Screen recording | `mi_venc` on `/config` and loaded (`mi_divp`, `mi_vdec` and `vdec_fw/` for playback) | the hardware H.264/H.265/JPEG encoder; the video blocks are not on `/config` (stock's are in `../onion-peel/stock/`), and each needs its `/dev/mi_*` node at the minor it registers |

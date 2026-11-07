@@ -3,9 +3,7 @@
  * a file holding it, a Menu button action a key of keymap.json. osd rereads
  * them all on /tmp/settings_changed. */
  * acts at once (the blue light filter, SSH, the PWM, the LCD voltage) runs
- * build (FTP, HTTP, Samba, Telnet, VNC, the hotspot), the screen recorder (no
- * encoder loaded), the time zone (the clock service does not apply it), and
- * the RetroArch and tools rows. */
+ * service does not apply it), and the RetroArch and tools rows. */
 #include "tweaks.h"
 
 #include <cjson/cJSON.h>

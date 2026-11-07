@@ -1,9 +1,6 @@
 #!/bin/sh
 # Onion's network switchboard as Tweaks calls it.
-# services themselves under s6 (onion/services, network-sync.sh). FTP, the
-# HTTP file browser, Samba and the hotspot are TODO services
-# (onion/services/services.md); Telnet is not carried. Their toggles are
-# switched back off.
+# FTP, Samba and Telnet are not supported.
 sysdir=/mnt/SDCARD/.tmp_update
 c=$sysdir/config
 export PATH=@path@:/bin
@@ -27,25 +24,25 @@ ntp)
     s6-rc -b -d change ntp
     $sync_net
     ;;
-ftp | http | smbd | hotspot | telnet)
+hotspot)
     log "$1: not in this build"
     flag_off ${1}State
     ;;
 disableall)
-    for f in sshState authsshState telnetState ftpState authftpState httpState authhttpState smbdState; do
+    for f in sshState authsshState; do
         flag_off $f
     done
     $sync_net
     ;;
 full_reset)
-    for f in httpState ftpState smbdState sshState authsshState authftpState authhttpState; do
+    for f in sshState authsshState; do
         flag_off $f
     done
     rm -f $c/.net_service_restart.json
     $sync_net
     ;;
 *)
-    echo "Usage: $0 {check|ftp|telnet|http|ssh|smbd|ntp|hotspot|disableall|save|restore|full_reset} [toggle|authed]"
+    echo "Usage: $0 {check|ssh|ntp|hotspot|disableall|save|restore|full_reset} [toggle|authed]"
     exit 1
     ;;
 esac

@@ -155,8 +155,9 @@ let
   # Nix from ssh sessions: measuring it on the unit.
   nix = crossPkgs.callPackage ./packages/nix {};
   storeServices = crossPkgs.callPackage ./onion/services {
-    inherit miyooBlobs onion charging achivmentsd chutneySnd covers; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
+    inherit miyooBlobs onion charging achivmentsd chutneySnd covers lighttpd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
   };
+  lighttpd = crossPkgs.lighttpd.override { enableWebDAV = true; };
   # Busybox's halt, poweroff and reboot signal PID 1 as busybox init reads
   # them; the rootfs's s6-svscan does not.
   # inotifyd: network-watch (onion/services) follows system.json with it.

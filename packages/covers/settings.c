@@ -1,6 +1,7 @@
 /* The settings panel. A change goes into system.json atomically
  * (network-watch brings Wi-Fi in line on the rename) and touches
- * Display, Tweaks, Language, Sleep timer, About device.
+ * Display, Tweaks, Language, Sleep timer, About device; and RetroArch and
+ * File Server.
  * /tmp/settings_changed, on which osd rereads the file. The backlight is set
  * here too: osd's reread does not apply the brightness. Nothing on this tree
  * applies Display's four values. httpd outlives covers if covers dies with
@@ -18,6 +19,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +35,7 @@
 #define ROW_W       460
 
 enum {
-    S_SHUTDOWN, S_BRIGHTNESS, S_WIFI, S_RETROARCH, S_TWEAKS, S_ABOUT,
+    S_SHUTDOWN, S_BRIGHTNESS, S_WIFI, S_RETROARCH, S_FILESERVER, S_TWEAKS, S_ABOUT,
     S_DISPLAY, S_LANGUAGE, S_SLEEP, S_LUMINATION, S_HUE, S_SATURATION, S_CONTRAST, S_COUNT,
 };
 
@@ -48,6 +50,7 @@ static const setting_t defs[S_COUNT] = {
     [S_BRIGHTNESS] = { "Brightness", "brightness", 10, 7 },
     [S_WIFI] = { "Wi-Fi", "wifi", 1, 0 },
     [S_RETROARCH] = { "RetroArch" },
+    [S_FILESERVER] = { "File Server" },
     [S_DISPLAY] = { "Display" },
     [S_TWEAKS] = { "Tweaks" },
     [S_LANGUAGE] = { "Language" },
@@ -61,7 +64,9 @@ static const setting_t defs[S_COUNT] = {
 
 static const int sleep_steps[] = { 0, 5, 15, 30 };
 
-enum { PAGE_MAIN, PAGE_DISPLAY, PAGE_ABOUT, PAGE_WIFI, PAGE_TWEAKS, PAGE_TWEAK };
+enum { PAGE_MAIN, PAGE_DISPLAY, PAGE_ABOUT, PAGE_WIFI, PAGE_TWEAKS, PAGE_TWEAK, PAGE_SHARE };
+
+extern char **environ;
 
 static lv_obj_t *panel;
 static int page = -1;         /* -1: closed */
@@ -290,6 +295,9 @@ static lv_obj_t *row_create(const char *name)
 
 static void wifi_texts(void);
 static void wifi_page(void);
+static void share_texts(void);
+static void share_page(void);
+static void share_stop(void);
 
 static bool adjustable(int kind)
 {
@@ -305,7 +313,8 @@ static void value_text(int kind, char *s, size_t size)
     }
     switch (kind) {
     case S_SHUTDOWN: snprintf(s, size, "%s", confirm ? "Press A again" : ""); return;
-    case S_RETROARCH: *s = 0; return;
+    case S_RETROARCH:
+    case S_FILESERVER: *s = 0; return;
     case S_WIFI: {
         char ip[32] = "Off";
         if (val[kind]) wlan_address(ip, sizeof ip);
@@ -331,6 +340,10 @@ static void refresh(void)
         wifi_texts();
         return;
     }
+    if (page == PAGE_SHARE) {
+        share_texts();
+        return;
+    }
     for (int i = 0; i < nkinds; i++) {
         lv_obj_t *r = lv_obj_get_child(panel, i);
         char v[96], s[128];
@@ -351,6 +364,7 @@ static void refresh(void)
 
 static void show_page(int p)
 {
+    if (page == PAGE_SHARE && p != PAGE_SHARE) share_stop();
     page = p;
     sel = 0;
     confirm = false;
@@ -359,6 +373,8 @@ static void show_page(int p)
     lv_obj_scroll_to_y(panel, 0, LV_ANIM_OFF);
     if (p == PAGE_WIFI) {
         wifi_page();
+    } else if (p == PAGE_SHARE) {
+        share_page();
     } else if (p == PAGE_ABOUT) {
         char lines[8][2][64];
         int n = about_lines(lines);
@@ -501,6 +517,7 @@ static void wifi_tick(lv_timer_t *t)
 {
     (void)t;
     if (page == PAGE_WIFI && lv_obj_is_hidden(kbox)) wifi_poll();
+    if (page == PAGE_SHARE) share_texts();
 }
 
 static void wifi_page(void)
@@ -647,6 +664,61 @@ static void wifi_key(uint32_t k, bool fresh)
     wifi_texts();
 }
 
+/* ---- File Server ---- */
+
+static bool share_wifi;   /* Wi-Fi was turned on for the page */
+
+/* SIGCHLD back to default: covers ignores it, which exec keeps, and s6-rc
+ * would then never see its helpers exit and hold its lock for good */
+static void s6rc(const char *dir, const char *svc)
+{
+    char *argv[] = { "/bin/s6-rc", "-b", (char *)dir, "change", (char *)svc, NULL };
+    posix_spawnattr_t attr;
+    sigset_t def;
+    pid_t pid;
+    sigemptyset(&def);
+    sigaddset(&def, SIGCHLD);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigdefault(&attr, &def);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    if (posix_spawn(&pid, argv[0], NULL, &attr, argv, environ))
+        fprintf(stderr, "covers: s6-rc %s %s: %s\n", dir, svc, strerror(errno));
+    posix_spawnattr_destroy(&attr);
+}
+
+static void share_texts(void)
+{
+    char ip[32], url[48];
+    wlan_address(ip, sizeof ip);
+    bool up = strcmp(ip, "Not connected");
+    snprintf(url, sizeof url, "http://%s", ip);
+    lv_label_set_text(lv_obj_get_child(lv_obj_get_child(panel, 0), 1), up ? "On" : "Waiting for Wi-Fi...");
+    lv_label_set_text(lv_obj_get_child(lv_obj_get_child(panel, 1), 1), up ? url : "");
+    lv_label_set_text(lv_obj_get_child(lv_obj_get_child(panel, 2), 1), "HTTP, WebDAV");
+}
+
+/* system.json's switch, so network-watch brings up wpa_supplicant and
+ * udhcpc too; httpd alone would bring up only the radio */
+static void share_page(void)
+{
+    load();
+    share_wifi = !val[S_WIFI];
+    if (share_wifi) set_value(S_WIFI, 1);
+    s6rc("-u", "httpd");
+    row_create(defs[S_FILESERVER].label);
+    row_create("Address");
+    row_create("Protocols");
+    row_create("Press B to exit");
+    share_texts();
+}
+
+static void share_stop(void)
+{
+    s6rc("-d", "httpd");
+    if (share_wifi) set_value(S_WIFI, 0);
+    share_wifi = false;
+}
+
 /* ---- acting ---- */
 
 static void adjust(int d)
@@ -711,12 +783,14 @@ static void choose(void)
     case S_TWEAKS: show_page(PAGE_TWEAKS); return;
     case S_WIFI: show_page(PAGE_WIFI); return;
     case S_RETROARCH: run = RETROARCH_APP; return;
+    case S_FILESERVER: show_page(PAGE_SHARE); return;
     default: break;
     }
 }
 
 static void close_panel(void)
 {
+    if (page == PAGE_SHARE) share_stop();
     page = -1;
     lv_obj_set_hidden(panel, true);
 }
@@ -758,6 +832,7 @@ bool settings_shown(void)
 static void key(uint32_t k, bool fresh)
 {
     int was = sel;
+    bool still = page == PAGE_ABOUT || page == PAGE_SHARE;   /* no rows to move to */
     if (!lv_obj_is_hidden(kbox)) {
         kb_key(k, fresh);
         return;
@@ -769,15 +844,15 @@ static void key(uint32_t k, bool fresh)
     switch (k) {
     case LV_KEY_UP:
     case LV_KEY_DOWN:
-        if (page == PAGE_ABOUT) return;
+        if (still) return;
         sel = (sel + (k == LV_KEY_UP ? nkinds - 1 : 1)) % nkinds;
         break;
     case LV_KEY_LEFT:
     case LV_KEY_RIGHT:
-        if (page != PAGE_ABOUT) adjust(k == LV_KEY_LEFT ? -1 : 1);
+        if (!still) adjust(k == LV_KEY_LEFT ? -1 : 1);
         break;
     case 'a':
-        if (fresh && page != PAGE_ABOUT) choose();
+        if (fresh && !still) choose();
         break;
     case 'b':
         if (!fresh) return;
@@ -786,7 +861,8 @@ static void key(uint32_t k, bool fresh)
             return;
         }
         int from = page == PAGE_TWEAK ? S_COUNT + tsec : page == PAGE_DISPLAY ? S_DISPLAY
-                 : page == PAGE_WIFI ? S_WIFI : page == PAGE_TWEAKS ? S_TWEAKS : S_ABOUT;
+                 : page == PAGE_WIFI ? S_WIFI : page == PAGE_TWEAKS ? S_TWEAKS
+                 : page == PAGE_SHARE ? S_FILESERVER : S_ABOUT;
         show_page(page == PAGE_TWEAK || page == PAGE_DISPLAY ? PAGE_TWEAKS : PAGE_MAIN);
         for (int i = 0; i < nkinds; i++)
             if (kinds[i] == from) sel = i;

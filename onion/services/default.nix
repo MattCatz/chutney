@@ -16,7 +16,6 @@
 , achivmentsd
 , lighttpd
 , deps
-, deps    # what they call (onion-deps)
 , chutneySnd   # the line out's ALSA module (device/chutney-snd)
 }:
 
@@ -245,6 +244,20 @@ let
 
   udhcpcScript = pin "udhcpc.script" (builtins.readFile ./udhcpc.script);
 
+  # Finder mounts a WebDAV share read-only unless the server takes LOCK,
+  # which needs the locks database.
+  # Upload bodies spool to the card: in /tmp a ROM would sit in RAM.
+  httpdConf = writeText "lighttpd.conf" ''
+    server.modules = ( "mod_webdav", "mod_dirlisting" )
+    server.document-root = "/mnt/SDCARD"
+    server.port = 80
+    server.upload-dirs = ( "/mnt/SDCARD/.tmp_update/tmp/httpd" )
+    dir-listing.activate = "enable"
+    webdav.activate = "enable"
+    webdav.is-readonly = "disable"
+    webdav.sqlite-db-name = "/tmp/httpd/webdav.sqlite"
+  '';
+
   script = name: pin name (''
     #!${bb}/sh
     PATH=${path}:${bb}:/bin
@@ -373,6 +386,14 @@ let
       achivmentsd-sync = oneshot "achivmentsd-sync" [ "ntp" "achivmentsd" ] // { boot = false; };
       ssh-keys = oneshot "ssh-keys" [ "mount-sdcard" "mount-tmp" ];
       sshd = { type = "longrun"; boot = false; run = "${script "sshd"}"; dependencies = [ "wifi" "ssh-keys" ]; };
+      httpd = {
+        type = "longrun";
+        boot = false;
+        run = ''
+          ${el}/foreground { ${bb}/mkdir -p /tmp/httpd /mnt/SDCARD/.tmp_update/tmp/httpd }
+          ${lighttpd}/bin/lighttpd -D -f ${httpdConf}'';
+        dependencies = [ "wifi" "mount-sdcard" "mount-tmp" ];
+      };
 
       # games supervises its instances (s6-instance-maker's run: an s6-svscan
       # on instance/); covers, the launcher, creates one and exits, staying
