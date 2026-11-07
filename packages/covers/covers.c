@@ -367,6 +367,29 @@ static void state_save(int focus)
         fprintf(stderr, "covers: %s: %s\n", STATE_PATH, strerror(errno));
 }
 
+/* The focus set to a game, the filter kept: a game's finish sets it, since
+ * osd's switcher starts games that never pass through covers */
+static void state_focus(const char *path)
+{
+    char line[PATH_MAX + 16];
+    FILE *in = fopen(STATE_PATH, "r"), *out;
+    mkdir(FAV_DIR, 0755);
+    if (!(out = fopen(STATE_PATH ".new", "w"))) {
+        fprintf(stderr, "covers: %s: %s\n", STATE_PATH ".new", strerror(errno));
+        if (in) fclose(in);
+        return;
+    }
+    fprintf(out, "focus %s\n", path);
+    while (in && fgets(line, sizeof line, in))
+        if (strncmp(line, "focus ", 6)) fputs(line, out);
+    if (in) fclose(in);
+    fflush(out);
+    fsync(fileno(out));
+    fclose(out);
+    if (rename(STATE_PATH ".new", STATE_PATH))
+        fprintf(stderr, "covers: %s: %s\n", STATE_PATH, strerror(errno));
+}
+
 /* Sets the filter; returns the focused game, or -1 when it is gone */
 static int state_load(void)
 {
@@ -1495,8 +1518,11 @@ static void on_signal(int sig)
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "--run")) return game_run(argv[2]);
-    if (argc >= 3 && !strcmp(argv[1], "--ended"))
+    if (argc >= 3 && !strcmp(argv[1], "--ended")) {
+        char path[PATH_MAX];
+        if (strncmp(argv[2], "%2F", 3) && game_path(argv[2], path, sizeof path)) state_focus(path);
         return game_ended(argv[2], argc > 3 ? argv[3] : NULL, argc > 4 ? argv[4] : NULL);
+    }
 
     const char *root = lib_root = argc > 1 ? argv[1] : "/mnt/SDCARD/Roms";
     lv_display_t *disp;

@@ -3,7 +3,11 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <spawn.h>
 #include <libgen.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
@@ -17,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cjson/cJSON.h>
@@ -664,8 +669,7 @@ void sys_run(const char *cmd)
 
 const char *sys_recent_list(void)
 {
-    return file_exists(SDCARD "/Roms/recentlist-hidden.json") ? SDCARD "/Roms/recentlist-hidden.json"
-                                                               : SDCARD "/Roms/recentlist.json";
+    return SDCARD "/Roms/recentlist.json";
 }
 
 void sys_write_cmd(const char *cmd)
@@ -673,15 +677,146 @@ void sys_write_cmd(const char *cmd)
     file_write(CMD_TO_RUN, cmd);
 }
 
-/* Onion's resumeGame: the index-th game of the list (apps skipped) as the
- * launch command, moved to the top of the list, quick_switch set when it
- * was not there already, the state auto-loaded */
-void sys_resume_game(int index)
+/* ---- the covers service (onion/services): a game is an instance of the
+ * games service, covers the launcher while none runs ---- */
+
+#define SV_COVERS "/run/service/covers"
+#define SV_GAMES "/run/service/games"
+
+extern char **environ;
+
+bool sys_supervised(void)
+{
+    return file_exists(SV_GAMES);
+}
+
+static int run_wait(char *const argv[])
+{
+    pid_t pid;
+    int st;
+    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) != 0) {
+        dbg("%s: %s", argv[0], strerror(errno));
+        return -1;
+    }
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* Down through s6, not a kill: s6 restarts a killed covers, which then
+ * reads the switcher's keys as its own */
+void sys_covers(bool up)
+{
+    char *argv[] = { S6_BIN "/s6-svc", up ? "-u" : "-d", SV_COVERS, NULL };
+    run_wait(argv);
+}
+
+/* Must match covers' game_name (packages/covers/game.c): the path under
+ * Roms with '%', '/', space and control bytes as %XX */
+static bool instance_name(const char *rom, char *out, size_t size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    const char *roms = SDCARD "/Roms/";
+    size_t n = 0;
+    if (strncmp(rom, roms, strlen(roms)) != 0)
+        return false;
+    for (const char *p = rom + strlen(roms); *p; p++) {
+        unsigned char c = *p;
+        if (c == '%' || c == '/' || c <= ' ' || c == 0x7f) {
+            if (n + 4 > size)
+                return false;
+            out[n++] = '%';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 15];
+        }
+        else {
+            if (n + 2 > size)
+                return false;
+            out[n++] = c;
+        }
+    }
+    out[n] = '\0';
+    return n > 0 && n < NAME_MAX - 16;
+}
+
+static char play_name[NAME_MAX + 1];
+static bool play_running;
+
+/* A running game goes down by s6's signal, so its finish leaves covers down
+ * and its RetroArch saves on the SIGTERM. A game whose run is RetroArch
+ * itself (a core override) exits 0 on it, and that finish brings covers up:
+ * covers is taken down again after the games are gone. */
+static void *play_main(void *arg)
+{
+    DIR *d = opendir(SV_GAMES "/instances");
+    struct dirent *e;
+    if (d) {
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.')
+                continue;
+            char sv[PATH_MAX];
+            snprintf(sv, sizeof(sv), SV_GAMES "/instances/%s", e->d_name);
+            char *down[] = { S6_BIN "/s6-svc", "-wD", "-T", "20000", "-d", sv, NULL };
+            char *del[] = { S6_BIN "/s6-instance-delete", "-t", "3000", SV_GAMES, e->d_name, NULL };
+            run_wait(down);
+            run_wait(del);
+        }
+        closedir(d);
+    }
+    char *covers[] = { S6_BIN "/s6-svc", "-wD", "-T", "10000", "-d", SV_COVERS, NULL };
+    char *create[] = { S6_BIN "/s6-instance-create", "-t", "5000", SV_GAMES, play_name, NULL };
+    run_wait(covers);
+    if (run_wait(create) != 0) {
+        dbg("play: the games service did not take %s", play_name);
+        sys_covers(true);
+    }
+    __atomic_store_n(&play_running, false, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* MainUI's rompath runs through Emu/<X>/../../Roms, which covers --run
+ * refuses: the instance is named for the real path. That path is cut to
+ * Roms/<platform>/<entry>, the game as covers names it: for a folder game
+ * the list holds the .cue or .m3u inside, and covers --run looks up the
+ * Emu config by the platform folder. */
+static bool sys_play(const char *rom)
+{
+    char real[PATH_MAX], *p;
+    pthread_t t;
+    if (!realpath(rom, real)) {
+        dbg("play: %s: %s", rom, strerror(errno));
+        return false;
+    }
+    if (!strncmp(real, SDCARD "/Roms/", strlen(SDCARD "/Roms/")) &&
+        (p = strchr(real + strlen(SDCARD "/Roms/"), '/')) && (p = strchr(p + 1, '/')))
+        *p = '\0';
+    if (!instance_name(real, play_name, sizeof(play_name))) {
+        dbg("play: %s: not a game under " SDCARD "/Roms", rom);
+        return false;
+    }
+    if (__atomic_exchange_n(&play_running, true, __ATOMIC_ACQ_REL))
+        return true;
+    if (pthread_create(&t, NULL, play_main, NULL) != 0) {
+        __atomic_store_n(&play_running, false, __ATOMIC_RELEASE);
+        return false;
+    }
+    pthread_detach(t);
+    return true;
+}
+
+/* The index-th game of the list (apps skipped) moved to the top of the
+ * list and launched as an instance of the games service */
+ * the top of the list and launched. Under the covers service an instance of
+ * the games service; under runtime.sh the launch command, quick_switch set
+ * when it was not at the top already, the state auto-loaded. */
+bool sys_resume_game(int index)
 {
     const char *path = sys_recent_list();
     FILE *f = fopen(path, "r");
     if (!f)
-        return;
+        return false;
+    bool done = false;
     char line[4096];
     int n = 0, games = -1;
     while (fgets(line, sizeof(line), f)) {
@@ -710,11 +845,8 @@ void sys_resume_game(int index)
             continue;
         fclose(f);
         f = NULL;
-        char cmd[2200];
-        snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\"", launch, rom);
         remove(SWITCHER_FLAG);
         if (n > 1) {
-            temp_flag_set("quick_switch", true);
             char *entry = file_read_line(path, n);
             if (entry) {
                 file_prepend_line(path, entry);
@@ -722,13 +854,24 @@ void sys_resume_game(int index)
                 free(entry);
             }
         }
+        if (sys_supervised()) {
+            sync();
+            done = sys_play(rom);
+            break;
+        }
+        char cmd[2200];
+        snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\"", launch, rom);
+        if (n > 1)
+            temp_flag_set("quick_switch", true);
         sys_write_cmd(cmd);
         temp_flag_set("force_auto_load_state", true);
         sync();
+        done = true;
         break;
     }
     if (f)
         fclose(f);
+    return done;
 }
 
 #define PLAY_DB SDCARD "/Saves/CurrentProfile/play_activity/play_activity_db.sqlite"

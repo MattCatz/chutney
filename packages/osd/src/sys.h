@@ -78,8 +78,10 @@ uint32_t sys_hash(const char *s);         /* Onion's rom screen file names */
 void sys_clean_name(char *out, size_t size, const char *file_name);
 void sys_time_string(char *out, size_t size, int seconds);     /* "3h 2m", "7m 31s" */
 
-const char *sys_recent_list(void);        /* the recent list, hidden or not */
-void sys_resume_game(int index);          /* cmd_to_run.sh for the index-th game, moved to the top */
+const char *sys_recent_list(void);        /* Roms/recentlist.json */
+bool sys_resume_game(int index);          /* the index-th game launched, moved to the top */
+bool sys_supervised(void);                /* under the covers service, not runtime.sh */
+void sys_covers(bool up);                 /* the covers service up or down */
 void sys_write_cmd(const char *cmd);
 int sys_play_time(const char *rompath);   /* seconds */
 int sys_total_play_time(void);

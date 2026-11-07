@@ -137,15 +137,9 @@ launch_main_ui() {
     # Generate battery percentage image
     mainUiBatPerc
 
-    # Hide any new recents if applicable
-    check_hide_recents
-
     mute_theme_bgm
 
     covers 2>&1 > /dev/null
-
-    # Merge the last game launched into the recent list
-    check_hide_recents
 
     @bin@/freemma
     mv -f /tmp/cmd_to_run.sh $sysdir/cmd_to_run.sh
@@ -570,30 +564,6 @@ check_off_order() {
         sleep 1 # Allow the screen to come up
         shutdown
     fi
-}
-
-recentlist=/mnt/SDCARD/Roms/recentlist.json
-recentlist_hidden=/mnt/SDCARD/Roms/recentlist-hidden.json
-recentlist_temp=/tmp/recentlist-temp.json
-
-check_hide_recents() {
-    # Hide recents on
-    if [ ! -f $sysdir/config/.showRecents ]; then
-        # Hide recents by removing the json file
-        if [ -f $recentlist ]; then
-            cat $recentlist $recentlist_hidden > $recentlist_temp
-            mv -f $recentlist_temp $recentlist_hidden
-            rm -f $recentlist
-        fi
-    else
-        # Restore recentlist
-        if [ -f $recentlist_hidden ]; then
-            cat $recentlist $recentlist_hidden > $recentlist_temp
-            mv -f $recentlist_temp $recentlist
-            rm -f $recentlist_hidden
-        fi
-    fi
-    sync
 }
 
 mute_theme_bgm() {

@@ -97,11 +97,14 @@ static void mainui_action(int id)
     switch (id) {
     case 1:   /* the switcher, once MainUI has gone */
         flag_set(SYSDIR "/", ".runGameSwitcher", true);
-        sys_kill_mainui(st.menu_pid);
+        if (sys_supervised())
+            sys_covers(false);
+        else
+            sys_kill_mainui(st.menu_pid);
         break;
-    case 2:   /* resume the last game */
-        sys_resume_game(0);
-        sys_kill_mainui(st.menu_pid);
+    case 2:   /* resume the last game; supervised, the launch takes covers down */
+        if (sys_resume_game(0) && !sys_supervised())
+            sys_kill_mainui(st.menu_pid);
         break;
     default:
         break;

@@ -27,6 +27,8 @@ void game_core(const char *rom, char *core, size_t size);
 bool game_set_core(const char *rom, const char *core);
 /* The instance name of a ROM under ROMS, or of an app's script */
 bool game_name(const char *path, char *out, size_t size);
+/* Back from an instance name: the game's path, or the app's script */
+bool game_path(const char *name, char *out, size_t size);
 /* With the screen released: the instance started, covers left down */
 bool game_start(const char *name);
 /* --run: execs the game; returns only on failure */

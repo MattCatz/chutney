@@ -2,6 +2,7 @@
 
 #include <inttypes.h>
 #include <libgen.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -87,7 +88,8 @@ void history_read_first(void)
  * dropped from the file. Game 0 keeps what history_read_first gave it if it
  * is still the same game; every other slot starts over, since games[]
  * outlives a visit and the list's order changes between visits. */
- * whose rom or launcher is gone skipped. Game 0 keeps what
+ * whose rom or launcher is gone skipped. A duplicate is the same real path:
+ * MainUI writes Emu/<X>/../../Roms/..., covers the plain Roms/... path. Game 0 keeps what
  * history_read_first gave it if it is still the same game; every other slot
  * starts over, since games[] outlives a visit and the list's order changes
  * between visits. */
@@ -101,6 +103,7 @@ void history_read(void)
     bool have_first = game_count > 0 && games[0].processed;
     if (have_first)
         first = games[0];
+    static char reals[MAX_HISTORY][PATH_MAX];
     char line[512 * 6];
     int n = 0, line_no = 0;
     while (fgets(line, sizeof(line), f) && n < MAX_HISTORY) {
@@ -108,9 +111,11 @@ void history_read(void)
         gs_game *g = &games[n];
         if (!parse_entry(line, g, line_no))
             continue;
+        if (!realpath(g->rompath, reals[n]))
+            snprintf(reals[n], sizeof(reals[n]), "%s", g->rompath);
         bool dup = false;
         for (int i = 0; i < n; i++)
-            if (strcmp(games[i].rompath, g->rompath) == 0) {
+            if (strcmp(reals[i], reals[n]) == 0) {
                 dup = true;
                 break;
             }

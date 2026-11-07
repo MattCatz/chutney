@@ -559,16 +559,23 @@ static void leave(void)
         remove(SWITCHER_FLAG);
         break;
     case RESUME_OTHER:
-        sys_resume_game(index);   /* removes the flag; the runtime launches it */
-        if (in_game)
-            keys_exit_to_menu(false);
-        break;
+        /* removes the flag. Supervised, it stops the running game itself;
+         * under runtime.sh, the runtime launches it once RetroArch quits */
+        if (sys_resume_game(index)) {
+            if (in_game && !sys_supervised())
+                keys_exit_to_menu(false);
+            break;
+        }
+        /* nothing launched */
+        __attribute__((fallthrough));
     case EXIT_MENU:
     default:
         remove(SWITCHER_FLAG);
         remove(CMD_TO_RUN);
         if (in_game)
             keys_exit_to_menu(false);
+        else if (sys_supervised())
+            sys_covers(true);
         break;
     }
 }

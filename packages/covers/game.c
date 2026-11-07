@@ -225,6 +225,11 @@ static bool rom_of(const char *name, char *out, size_t size)
     return !strstr(out, "/../") && exists(out);
 }
 
+bool game_path(const char *name, char *out, size_t size)
+{
+    return rom_of(name, out, size);
+}
+
 /* ---- covers: the launch ---- */
 
 void game_clear(void)
