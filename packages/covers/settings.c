@@ -1,12 +1,11 @@
 /* The settings panel. A change goes into system.json atomically
  * (network-watch brings Wi-Fi in line on the rename) and touches
- * Display, Tweaks, Language, Sleep timer, About device; and RetroArch and
- * File Server.
  * /tmp/settings_changed, on which osd rereads the file. The backlight is set
  * here too: osd's reread does not apply the brightness. Nothing on this tree
  * applies Display's four values. httpd outlives covers if covers dies with
  * File Server open. */
 #include "settings.h"
+#include "library.h"
 #include "tweaks.h"
 #include "wifi.h"
 
@@ -25,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -35,7 +35,7 @@
 #define ROW_W       460
 
 enum {
-    S_SHUTDOWN, S_BRIGHTNESS, S_WIFI, S_RETROARCH, S_FILESERVER, S_TWEAKS, S_ABOUT,
+    S_SHUTDOWN, S_BRIGHTNESS, S_WIFI, S_RETROARCH, S_FILESERVER, S_SCRAPE, S_TWEAKS, S_ABOUT,
     S_DISPLAY, S_LANGUAGE, S_SLEEP, S_LUMINATION, S_HUE, S_SATURATION, S_CONTRAST, S_COUNT,
 };
 
@@ -51,6 +51,7 @@ static const setting_t defs[S_COUNT] = {
     [S_WIFI] = { "Wi-Fi", "wifi", 1, 0 },
     [S_RETROARCH] = { "RetroArch" },
     [S_FILESERVER] = { "File Server" },
+    [S_SCRAPE] = { "Scrape covers" },
     [S_DISPLAY] = { "Display" },
     [S_TWEAKS] = { "Tweaks" },
     [S_LANGUAGE] = { "Language" },
@@ -64,7 +65,8 @@ static const setting_t defs[S_COUNT] = {
 
 static const int sleep_steps[] = { 0, 5, 15, 30 };
 
-enum { PAGE_MAIN, PAGE_DISPLAY, PAGE_ABOUT, PAGE_WIFI, PAGE_TWEAKS, PAGE_TWEAK, PAGE_SHARE };
+enum { PAGE_MAIN, PAGE_DISPLAY, PAGE_ABOUT, PAGE_WIFI, PAGE_TWEAKS, PAGE_TWEAK, PAGE_SHARE, PAGE_SCRAPE, PAGE_CREDS,
+       PAGE_LOG };
 
 extern char **environ;
 
@@ -76,6 +78,7 @@ static int val[S_COUNT];
 static bool confirm;          /* Shutdown has had its first A */
 static int tsec;              /* PAGE_TWEAK's section */
 static const char *run;       /* what settings_key hands covers to launch */
+static void (*cover_changed)(const char *rel);
 
 typedef struct { char *file, *name; } lang_t;
 
@@ -298,6 +301,19 @@ static void wifi_page(void);
 static void share_texts(void);
 static void share_page(void);
 static void share_stop(void);
+static void scrape_texts(void);
+static void scrape_page(void);
+static void scrape_stop(void);
+static void scrape_choose(void);
+static void creds_texts(void);
+static void creds_page(void);
+static void kb_open_cred(int i);
+static void log_page(void);
+
+static bool scraping_page(int p)
+{
+    return p == PAGE_SCRAPE || p == PAGE_CREDS || p == PAGE_LOG;
+}
 
 static bool adjustable(int kind)
 {
@@ -314,7 +330,8 @@ static void value_text(int kind, char *s, size_t size)
     switch (kind) {
     case S_SHUTDOWN: snprintf(s, size, "%s", confirm ? "Press A again" : ""); return;
     case S_RETROARCH:
-    case S_FILESERVER: *s = 0; return;
+    case S_FILESERVER:
+    case S_SCRAPE: *s = 0; return;
     case S_WIFI: {
         char ip[32] = "Off";
         if (val[kind]) wlan_address(ip, sizeof ip);
@@ -344,6 +361,15 @@ static void refresh(void)
         share_texts();
         return;
     }
+    if (page == PAGE_SCRAPE) {
+        scrape_texts();
+        return;
+    }
+    if (page == PAGE_CREDS) {
+        creds_texts();
+        return;
+    }
+    if (page == PAGE_LOG) return;
     for (int i = 0; i < nkinds; i++) {
         lv_obj_t *r = lv_obj_get_child(panel, i);
         char v[96], s[128];
@@ -365,9 +391,11 @@ static void refresh(void)
 static void show_page(int p)
 {
     if (page == PAGE_SHARE && p != PAGE_SHARE) share_stop();
+    if (scraping_page(page) && !scraping_page(p)) scrape_stop();
     page = p;
     sel = 0;
     confirm = false;
+    lv_obj_set_scrollbar_mode(panel, p == PAGE_LOG ? LV_SCROLLBAR_MODE_ON : LV_SCROLLBAR_MODE_OFF);
     nkinds = 0;
     lv_obj_clean(panel);
     lv_obj_scroll_to_y(panel, 0, LV_ANIM_OFF);
@@ -375,6 +403,12 @@ static void show_page(int p)
         wifi_page();
     } else if (p == PAGE_SHARE) {
         share_page();
+    } else if (p == PAGE_SCRAPE) {
+        scrape_page();
+    } else if (p == PAGE_CREDS) {
+        creds_page();
+    } else if (p == PAGE_LOG) {
+        log_page();
     } else if (p == PAGE_ABOUT) {
         char lines[8][2][64];
         int n = about_lines(lines);
@@ -513,11 +547,14 @@ static void wifi_poll(void)
     wifi_texts();
 }
 
+static void scrape_tick(void);
+
 static void wifi_tick(lv_timer_t *t)
 {
     (void)t;
     if (page == PAGE_WIFI && lv_obj_is_hidden(kbox)) wifi_poll();
     if (page == PAGE_SHARE) share_texts();
+    if (scraping_page(page)) scrape_tick();
 }
 
 static void wifi_page(void)
@@ -537,23 +574,45 @@ static void wifi_toggle(void)
     wifi_poll();
 }
 
+static int kb_cred = -1;      /* the credential being typed, or -1: a Wi-Fi password */
+
 static void kb_close(void)
 {
+    kb_cred = -1;
     lv_obj_set_hidden(kbox, true);
     lv_obj_set_hidden(panel, false);
 }
 
-static void kb_open(const wifi_net_t *n)
+static void kb_show(const char *title, const char *text)
 {
-    joining = *n;
-    lv_label_set_text_fmt(ktitle, "Password for %s", n->ssid);
-    lv_textarea_set_text(ta, "");
+    lv_label_set_text(ktitle, title);
+    lv_textarea_set_text(ta, text);
     lv_keyboard_set_textarea(kb, ta);   /* its close key drops the text area */
     lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
     lv_buttonmatrix_set_selected_button(kb, 0);
     lv_obj_set_hidden(panel, true);
     lv_obj_move_to_index(kbox, -1);
     lv_obj_set_hidden(kbox, false);
+}
+
+static void kb_open(const wifi_net_t *n)
+{
+    char title[160];
+    joining = *n;
+    snprintf(title, sizeof title, "Password for %s", n->ssid);
+    kb_show(title, "");
+}
+
+static void cred_get(int i, char *out, size_t size);
+static void cred_set(int i, const char *value);
+static const char *cred_label(int i);
+
+static void kb_open_cred(int i)
+{
+    char v[256];
+    cred_get(i, v, sizeof v);
+    kb_show(cred_label(i), v);
+    kb_cred = i;
 }
 
 static void join(const wifi_net_t *n, const char *password)
@@ -566,10 +625,18 @@ static void join(const wifi_net_t *n, const char *password)
     renewed = false;
 }
 
+static void refresh(void);
+
 static void kb_done(void)
 {
     const char *pw = lv_textarea_get_text(ta);
     size_t len = strlen(pw);
+    if (kb_cred >= 0) {
+        cred_set(kb_cred, pw);
+        kb_close();
+        refresh();
+        return;
+    }
     if (len < 8 || len > 64 || (len == 64 && strspn(pw, "0123456789abcdefABCDEF") != 64)) {
         lv_label_set_text(ktitle, "A password is 8 to 63 characters");
         return;
@@ -719,10 +786,413 @@ static void share_stop(void)
     share_wifi = false;
 }
 
+/* A line amid space, w wide: flex has no margin for the space */
+static void divider(lv_obj_t *parent, int32_t w)
+{
+    lv_obj_t *gap = lv_obj_create(parent), *line;
+    lv_obj_remove_style_all(gap);
+    lv_obj_set_size(gap, w, 14);
+    line = lv_obj_create(gap);
+    lv_obj_remove_style_all(line);
+    lv_obj_set_size(line, w, 2);
+    lv_obj_set_style_bg_color(line, lv_color_hex(0x606068), 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
+    lv_obj_center(line);
+}
+
+/* ---- Scrape covers: Start, Invalidate all, Credentials and View Log, then the run's counts ---- */
+
+#define SCRAPE_ROWS 4                  /* the rows A acts on, then a divider */
+#define SCRAPE_INFO (SCRAPE_ROWS + 1)  /* Progress, Found, Skipped, Not found */
+#define SCRAPE_NOW  (SCRAPE_INFO + 4)  /* the last game, or what went wrong */
+#define LOG_TAIL    8192               /* the end of the log the page shows */
+
+enum { SC_IDLE, SC_WAITING, SC_RUNNING, SC_DONE };
+
+static int scrape_state;
+static pid_t scraper = -1;
+static int scrape_fd = -1;    /* its stdout while SC_RUNNING */
+static bool scrape_wifi;      /* Wi-Fi was turned on for the run */
+static int scrape_total, scrape_seen, scrape_found, scrape_skipped, scrape_none;
+static char scrape_buf[1024]; /* a line not yet whole */
+static size_t scrape_len;
+static char scrape_now[160], scrape_fail[160];
+
+static bool wifi_up(void)
+{
+    char ip[32];
+    wlan_address(ip, sizeof ip);
+    return strcmp(ip, "Not connected");
+}
+
+/* The scraper with its stdout on *fd. SIGCHLD back to default: covers
+ * ignores it, which exec keeps, and the scraper waits for 7z. */
+static pid_t scraper_spawn(char *const argv[], int *fd)
+{
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    sigset_t def;
+    pid_t pid = -1;
+    int p[2];
+
+    if (pipe(p)) return -1;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+    posix_spawn_file_actions_addclose(&fa, p[0]);
+    posix_spawn_file_actions_addclose(&fa, p[1]);
+    sigemptyset(&def);
+    sigaddset(&def, SIGCHLD);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigdefault(&attr, &def);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    if (posix_spawn(&pid, argv[0], &fa, &attr, argv, environ)) {
+        pid = -1;
+        close(p[0]);
+    } else {
+        *fd = p[0];
+        fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    }
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    close(p[1]);
+    return pid;
+}
+
+static void scrape_start(void)
+{
+    char *argv[] = { SCRAPER, NULL };
+    if ((scraper = scraper_spawn(argv, &scrape_fd)) < 0) {
+        snprintf(scrape_fail, sizeof scrape_fail, "%s: %s", SCRAPER, strerror(errno));
+        scrape_state = SC_DONE;
+        return;
+    }
+    fcntl(scrape_fd, F_SETFL, O_NONBLOCK);
+    scrape_state = SC_RUNNING;
+}
+
+static void scrape_line(const char *l)
+{
+    const char *sp = strchr(l, ' '), *name;
+    if (!sp) return;
+    if (!strncmp(l, "total ", 6)) {
+        scrape_total = atoi(sp + 1);
+        return;
+    }
+    if (!strncmp(l, "skipped ", 8)) {
+        scrape_skipped = atoi(sp + 1);
+        return;
+    }
+    if (!strncmp(l, "fail ", 5)) {
+        snprintf(scrape_fail, sizeof scrape_fail, "%s", sp + 1);
+        return;
+    }
+    scrape_seen++;
+    if (!strncmp(l, "screenscraper ", 14) || !strncmp(l, "retroachievements ", 18)) {
+        scrape_found++;
+        cover_changed(sp + 1);
+    }
+    else if (!strncmp(l, "none ", 5) || !strncmp(l, "noart ", 6)) scrape_none++;
+    name = strchr(sp + 1, '/');
+    snprintf(scrape_now, sizeof scrape_now, "%s", name ? name + 1 : sp + 1);
+}
+
+static void scrape_read(void)
+{
+    ssize_t r;
+    while ((r = read(scrape_fd, scrape_buf + scrape_len, sizeof scrape_buf - 1 - scrape_len)) != 0) {
+        char *nl, *p = scrape_buf;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) return;
+            break;
+        }
+        scrape_len += r;
+        scrape_buf[scrape_len] = 0;
+        while ((nl = strchr(p, '\n'))) {
+            *nl = 0;
+            scrape_line(p);
+            p = nl + 1;
+        }
+        scrape_len -= p - scrape_buf;
+        memmove(scrape_buf, p, scrape_len);
+        if (scrape_len == sizeof scrape_buf - 1) scrape_len = 0;   /* a line too long to be ours */
+    }
+    close(scrape_fd);
+    scrape_fd = -1;
+    scraper = -1;
+    scrape_state = SC_DONE;
+}
+
+static void set_row(int row, int col, const char *text)
+{
+    lv_label_set_text(lv_obj_get_child(lv_obj_get_child(panel, row), col), text);
+}
+
+static void scrape_texts(void)
+{
+    static const char *status[] = { "", "Waiting for Wi-Fi...", "Scraping...", "Done" };
+    char s[64];
+    set_row(0, 1, *scrape_fail ? "Failed" : status[scrape_state]);
+    set_row(1, 1, confirm ? "Are you sure?" : "");
+    set_row(2, 1, LV_SYMBOL_RIGHT);
+    set_row(3, 1, LV_SYMBOL_RIGHT);
+    if (scrape_state >= SC_RUNNING) snprintf(s, sizeof s, "%d of %d", scrape_seen, scrape_total);
+    else *s = 0;
+    set_row(SCRAPE_INFO, 1, s);
+    snprintf(s, sizeof s, "%d", scrape_found);
+    set_row(SCRAPE_INFO + 1, 1, s);
+    snprintf(s, sizeof s, "%d", scrape_skipped);
+    set_row(SCRAPE_INFO + 2, 1, s);
+    snprintf(s, sizeof s, "%d", scrape_none);
+    set_row(SCRAPE_INFO + 3, 1, s);
+    char now[176];
+    snprintf(now, sizeof now, "> %s", *scrape_fail ? scrape_fail : scrape_now);
+    set_row(SCRAPE_NOW, 0, now);
+    for (int i = 0; i < SCRAPE_ROWS; i++) row_style(lv_obj_get_child(panel, i), i == sel);
+}
+
+static void scrape_page(void)
+{
+    static const char *acts[SCRAPE_ROWS] = { "Start", "Invalidate all", "Credentials", "View Log" },
+                      *info[] = { "Progress", "Found", "Skipped", "Not found" };
+    lv_obj_t *now;
+    for (int i = 0; i < SCRAPE_ROWS; i++) row_create(acts[i]);
+    divider(panel, ROW_W);
+    for (size_t i = 0; i < sizeof info / sizeof *info; i++) row_create(info[i]);
+    now = lv_obj_get_child(row_create(""), 0);
+    lv_obj_set_width(now, ROW_W - 24);
+    lv_label_set_long_mode(now, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_color(now, lv_color_hex(0xb0b0b8), 0);
+    row_create("Press B to exit");
+    nkinds = SCRAPE_ROWS;
+}
+
+static void scrape_tick(void)
+{
+    if (scrape_state == SC_WAITING && wifi_up()) scrape_start();
+    if (scrape_state == SC_RUNNING) scrape_read();
+    if (page == PAGE_SCRAPE) scrape_texts();
+}
+
+/* Wi-Fi on for the run as for File Server: system.json's switch */
+static void scrape_begin(void)
+{
+    if (scrape_state == SC_WAITING || scrape_state == SC_RUNNING) return;
+    scrape_total = scrape_seen = scrape_found = scrape_skipped = scrape_none = 0;
+    scrape_len = 0;
+    *scrape_now = *scrape_fail = 0;
+    load();
+    if (!val[S_WIFI]) {
+        scrape_wifi = true;
+        set_value(S_WIFI, 1);
+    }
+    scrape_state = SC_WAITING;
+    scrape_tick();
+}
+
+/* Every game's cover deleted, by the scraper, which lists the games as
+ * covers does; covers shows the change when it starts again */
+static void scrape_invalidate(void)
+{
+    char *argv[] = { SCRAPER, "--invalidate", NULL }, out[64] = "";
+    int fd, n = 0;
+    ssize_t r;
+    size_t len = 0;
+    if (scraper_spawn(argv, &fd) < 0) {
+        snprintf(scrape_now, sizeof scrape_now, "%s: %s", SCRAPER, strerror(errno));
+        return;
+    }
+    while (len < sizeof out - 1 && (r = read(fd, out + len, sizeof out - 1 - len)) != 0)
+        if (r > 0) len += r;
+        else if (errno != EINTR) break;
+    close(fd);
+    out[len] = 0;
+    if (sscanf(out, "invalidated %d", &n) == 1) {
+        snprintf(scrape_now, sizeof scrape_now, "Deleted %d cover%s", n, n == 1 ? "" : "s");
+        if (n) cover_changed(NULL);
+    } else {
+        snprintf(scrape_now, sizeof scrape_now, "Could not delete the covers");
+    }
+    *scrape_fail = 0;
+}
+
+static void scrape_choose(void)
+{
+    switch (sel) {
+    case 0: scrape_begin(); return;
+    case 1:
+        if (scrape_state == SC_WAITING || scrape_state == SC_RUNNING) return;
+        if (confirm) scrape_invalidate();
+        confirm = !confirm;
+        return;
+    case 2: show_page(PAGE_CREDS); return;
+    default: show_page(PAGE_LOG); return;
+    }
+}
+
+static void log_block(lv_obj_t *box, const char *text)
+{
+    lv_obj_t *l = lv_label_create(box);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    lv_label_set_text(l, text);
+}
+
+static bool log_result(const char *line)
+{
+    return !strncmp(line, "Found  ", 7) || !strncmp(line, "Not found  ", 11) || !strncmp(line, "No box art  ", 12) ||
+           !strncmp(line, "Error  ", 7);
+}
+
+/* The log's end as it is, scrolled to its last line, a divider after each
+ * game's lines: its details, result and hash line. What is
+ * wider than the panel scrolls sideways. */
+static void log_page(void)
+{
+    char *text = slurp(SCRAPER_LOG, 1 << 20), *from = text, *block, *nl;
+    lv_obj_t *box = lv_obj_create(panel);
+    size_t n;
+    bool first = true;
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, ROW_W, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(box, 12, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
+    if (!text || !*text) {
+        log_block(box, "No log yet");
+    } else {
+        n = strlen(text);
+        if (n > LOG_TAIL) from = text + n - LOG_TAIL;
+        if (from != text && strchr(from, '\n')) from = strchr(from, '\n') + 1;   /* from a whole line */
+        for (block = from; *from; from = nl + 1) {
+            if (!(nl = strchr(from, '\n'))) nl = from + strlen(from) - 1;
+            /* a block ends at a hash line, at a result with none after it, and after the run's first line */
+            bool ends = !strncmp(from, "  ", 2) || (log_result(from) && strncmp(nl + 1, "  ", 2)) || block == text;
+            if (!ends && nl[1]) continue;
+            char keep = nl[1];
+            if (*nl == '\n') *nl = 0;
+            if (!first) divider(box, ROW_W - 24);
+            log_block(box, block);
+            first = false;
+            block = nl + 1;
+            if (!keep) break;
+        }
+    }
+    free(text);
+    nkinds = 0;
+    lv_obj_update_layout(panel);
+    lv_obj_scroll_by(panel, 0, -lv_obj_get_scroll_bottom(panel), LV_ANIM_OFF);
+}
+
+static void scrape_stop(void)
+{
+    if (scrape_state == SC_RUNNING) {
+        kill(scraper, SIGTERM);
+        close(scrape_fd);
+        scrape_fd = -1;
+        scraper = -1;
+    }
+    if (scrape_state != SC_DONE) scrape_state = SC_IDLE;
+    if (scrape_wifi) set_value(S_WIFI, 0);
+    scrape_wifi = false;
+}
+
+/* ---- Scrape covers' Credentials: SCRAPER_CONFIG's, each on the keyboard ---- */
+
+static const struct { const char *label, *site, *key; bool secret; } creds[] = {
+    { "ScreenScraper dev ID", "screenscraper", "devid", false },
+    { "ScreenScraper dev password", "screenscraper", "devpassword", true },
+    { "ScreenScraper user", "screenscraper", "user", false },
+    { "ScreenScraper password", "screenscraper", "password", true },
+    { "RetroAchievements API key", "retroachievements", "apikey", true },
+};
+#define NCREDS (int)(sizeof creds / sizeof *creds)
+
+static const char *cred_label(int i)
+{
+    return creds[i].label;
+}
+
+/* An empty object when the file is missing; NULL when it is there but not
+ * an object, which a write must then leave alone */
+static cJSON *creds_read(void)
+{
+    char *text = slurp(SCRAPER_CONFIG, 1 << 16);
+    if (!text) return errno == ENOENT ? cJSON_CreateObject() : NULL;
+    cJSON *root = cJSON_Parse(text);
+    free(text);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    return root;
+}
+
+static void cred_get(int i, char *out, size_t size)
+{
+    cJSON *root = creds_read();
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, creds[i].site), creds[i].key);
+    snprintf(out, size, "%s", cJSON_IsString(v) ? v->valuestring : "");
+    cJSON_Delete(root);
+}
+
+/* An empty value removes the field */
+static void cred_set(int i, const char *value)
+{
+    cJSON *root = creds_read(), *site;
+    char *text;
+    FILE *f;
+    if (!root) {
+        snprintf(scrape_now, sizeof scrape_now, "%s is damaged; not saved", SCRAPER_CONFIG);
+        return;
+    }
+    if (!cJSON_IsObject(site = cJSON_GetObjectItemCaseSensitive(root, creds[i].site))) {
+        cJSON_DeleteItemFromObjectCaseSensitive(root, creds[i].site);
+        site = cJSON_AddObjectToObject(root, creds[i].site);
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(site, creds[i].key);
+    if (*value) cJSON_AddStringToObject(site, creds[i].key, value);
+    text = cJSON_Print(root);
+    cJSON_Delete(root);
+    mkdir(SCRAPER_DIR, 0755);
+    if (!(f = fopen(SCRAPER_CONFIG ".new", "w"))) {
+        fprintf(stderr, "covers: %s: %s\n", SCRAPER_CONFIG ".new", strerror(errno));
+        free(text);
+        return;
+    }
+    fputs(text, f);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    free(text);
+    if (rename(SCRAPER_CONFIG ".new", SCRAPER_CONFIG))
+        fprintf(stderr, "covers: %s: %s\n", SCRAPER_CONFIG, strerror(errno));
+}
+
+static void creds_texts(void)
+{
+    for (int i = 0; i < NCREDS; i++) {
+        char v[256], s[64];
+        cred_get(i, v, sizeof v);
+        if (!*v) snprintf(s, sizeof s, "Not set");
+        else if (creds[i].secret) snprintf(s, sizeof s, "Set");
+        else snprintf(s, sizeof s, "%.40s", v);
+        set_row(i, 1, s);
+        row_style(lv_obj_get_child(panel, i), i == sel);
+    }
+}
+
+static void creds_page(void)
+{
+    for (int i = 0; i < NCREDS; i++) row_create(creds[i].label);
+    nkinds = NCREDS;
+}
+
 /* ---- acting ---- */
 
 static void adjust(int d)
 {
+    if (scraping_page(page)) return;
     if (page == PAGE_TWEAK) {
         int n = tweaks_choices(tsec, sel), t = tweaks_get(tsec, sel) + d;
         if (n == 2) t = !tweaks_get(tsec, sel);
@@ -763,6 +1233,14 @@ static void power_off(void)
 
 static void choose(void)
 {
+    if (page == PAGE_SCRAPE) {
+        scrape_choose();
+        return;
+    }
+    if (page == PAGE_CREDS) {
+        kb_open_cred(sel);
+        return;
+    }
     if (page == PAGE_TWEAK) {
         if (tweaks_choices(tsec, sel) == 2) adjust(1);
         return;
@@ -784,6 +1262,7 @@ static void choose(void)
     case S_WIFI: show_page(PAGE_WIFI); return;
     case S_RETROARCH: run = RETROARCH_APP; return;
     case S_FILESERVER: show_page(PAGE_SHARE); return;
+    case S_SCRAPE: show_page(PAGE_SCRAPE); return;
     default: break;
     }
 }
@@ -791,14 +1270,16 @@ static void choose(void)
 static void close_panel(void)
 {
     if (page == PAGE_SHARE) share_stop();
+    if (scraping_page(page)) scrape_stop();
     page = -1;
     lv_obj_set_hidden(panel, true);
 }
 
 /* ---- the interface ---- */
 
-void settings_create(lv_obj_t *scr)
+void settings_create(lv_obj_t *scr, void (*on_cover)(const char *rel))
 {
+    cover_changed = on_cover;
     panel = lv_obj_create(scr);
     lv_obj_remove_style_all(panel);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x202028), 0);
@@ -811,6 +1292,11 @@ void settings_create(lv_obj_t *scr)
     lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_max_height(panel, lv_display_get_vertical_resolution(lv_display_get_default()) - 24, 0);
     lv_obj_set_scrollbar_mode(panel, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_width(panel, 4, LV_PART_SCROLLBAR);   /* the Log page's */
+    lv_obj_set_style_radius(panel, 2, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0xb0b0b8), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_right(panel, 2, LV_PART_SCROLLBAR);
     lv_obj_set_hidden(panel, true);
     kb_create(scr);
     lv_timer_create(wifi_tick, 1000, NULL);
@@ -841,6 +1327,21 @@ static void key(uint32_t k, bool fresh)
         wifi_key(k, fresh);
         return;
     }
+    if (page == PAGE_LOG) {   /* the d-pad scrolls it; no rows */
+        lv_obj_t *box = lv_obj_get_child(panel, 0);
+        if (k == LV_KEY_UP || k == LV_KEY_DOWN)
+            lv_obj_scroll_by_bounded(panel, 0, k == LV_KEY_UP ? 120 : -120, LV_ANIM_OFF);
+        else if (k == LV_KEY_LEFT || k == LV_KEY_RIGHT)
+            lv_obj_scroll_by_bounded(box, k == LV_KEY_LEFT ? 120 : -120, 0, LV_ANIM_OFF);
+        else if (k == 'b' && fresh) {
+            show_page(PAGE_SCRAPE);
+            sel = 3;
+            refresh();
+        } else if (k == 'e' && fresh) {
+            close_panel();
+        }
+        return;
+    }
     switch (k) {
     case LV_KEY_UP:
     case LV_KEY_DOWN:
@@ -860,9 +1361,15 @@ static void key(uint32_t k, bool fresh)
             close_panel();
             return;
         }
+        if (page == PAGE_CREDS) {
+            show_page(PAGE_SCRAPE);
+            sel = 2;
+            refresh();
+            return;
+        }
         int from = page == PAGE_TWEAK ? S_COUNT + tsec : page == PAGE_DISPLAY ? S_DISPLAY
                  : page == PAGE_WIFI ? S_WIFI : page == PAGE_TWEAKS ? S_TWEAKS
-                 : page == PAGE_SHARE ? S_FILESERVER : S_ABOUT;
+                 : page == PAGE_SHARE ? S_FILESERVER : page == PAGE_SCRAPE ? S_SCRAPE : S_ABOUT;
         show_page(page == PAGE_TWEAK || page == PAGE_DISPLAY ? PAGE_TWEAKS : PAGE_MAIN);
         for (int i = 0; i < nkinds; i++)
             if (kinds[i] == from) sel = i;

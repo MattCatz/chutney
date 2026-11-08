@@ -10,7 +10,6 @@
  * Y favourites, Start opens the filter list (A flips favourites only, or
  * picks a platform and closes it; B or Start closes it; it applies on
  * closing), Select opens the settings (settings.c), X the game's menu
- * of Reset game and Game core (gamemenu.c). Menu is osd's:
  * brings it back (game.c).
  *
  * usage: covers [ROOT]   (default /mnt/SDCARD/Roms)
@@ -38,6 +37,7 @@
 
 #include "game.h"
 #include "gamemenu.h"
+#include "library.h"
 #include "settings.h"
 
 #define INPUT_DEV  "/dev/input/event0"
@@ -66,6 +66,7 @@ typedef struct {
     char *stem;            /* the file name less its extension */
     int platform;
     bool fav;
+    bool dirty;            /* its cover may have changed on the card */
     char *tok[MAX_TOK];    /* the title's words, lower case, stopwords out */
     int ntok;
     lv_draw_buf_t *tile;   /* NULL until baked */
@@ -112,6 +113,7 @@ static row_t *rows;            /* R rows, each a loop of L pixels */
 static int R;
 static int32_t L;
 static tile_t pool[POOL];
+static lv_obj_t *plane;        /* the tiles and the frame, under the menus: raising one stays in here */
 static lv_obj_t *frame;
 static lv_obj_t *canvas;       /* title tiles draw on it */
 static lv_draw_buf_t *waiting;
@@ -162,19 +164,6 @@ static void shuffle_ints(int *a, int n)
 }
 
 /* ---- the library ---- */
-
-static const char *skip_ext[] = {
-    "db", "srm", "sav", "xml", "txt", "cfg", "png", "jpg", "state", "json", "log", "bak", "auto",
-};
-
-static bool skipped(const char *name)
-{
-    const char *dot = strrchr(name, '.');
-    if (!dot) return false;
-    for (size_t i = 0; i < sizeof skip_ext / sizeof *skip_ext; i++)
-        if (!strcasecmp(dot + 1, skip_ext[i])) return true;
-    return false;
-}
 
 static char *clean_title(const char *stem)
 {
@@ -266,7 +255,7 @@ static void scan(const char *root)
             const char *name = ents[j]->d_name;
             char p[PATH_MAX];
             snprintf(p, sizeof p, "%s/%s", dir, name);
-            if (name[0] != '.' && strcmp(name, "Imgs") && !skipped(name) && !stat(p, &st))
+            if (name[0] != '.' && strcmp(name, "Imgs") && !library_skipped(name) && !stat(p, &st))
                 add_game(root, plat, nplatforms, name, S_ISDIR(st.st_mode));
             free(ents[j]);
         }
@@ -628,6 +617,10 @@ static void bake_take(lv_timer_t *t)
     if (!n) return;
     for (int i = 0; i < n; i++) {
         game_t *g = &games[got[i].game];
+        if (!g->cover) {   /* invalidated since it was decoded */
+            free(got[i].px);
+            continue;
+        }
         if (got[i].px) {
             g->tile = calloc(1, sizeof *g->tile);
             lv_draw_buf_init(g->tile, g->w, tile_h, LV_COLOR_FORMAT_XRGB8888, g->w * 4, got[i].px,
@@ -1327,15 +1320,134 @@ static void game_menu(void)
     int gi = focus_game();
     if (gi < 0) return;
     const game_t *g = &games[gi];
+    bool known = platform_launch(g->platform, script, sizeof script);
 
-    if (!platform_launch(g->platform, script, sizeof script)) {
-        fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", platforms[g->platform]);
-        return;
-    }
+    if (!known) fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", platforms[g->platform]);
     stop_camera();
     snap();
-    if (!gamemenu_open(g->title, g->path, script))
-        fprintf(stderr, "covers: %s: not RetroArch's, no game menu\n", script);
+    if (!gamemenu_open(g->title, g->path, known ? script : NULL, g->cover != NULL))
+        fprintf(stderr, "covers: %s: not RetroArch's and no cover, no game menu\n", g->path);
+}
+
+/* ---- covers changed on the card: the scraper's, or invalidated ---- */
+
+static bool recheck_due;
+
+/* A tile no game has any more; tiles off screen may still be on it */
+static void tile_free(lv_draw_buf_t *old)
+{
+    for (int s = 0; s < POOL; s++) {
+        if (pool[s].src != old) continue;
+        pool[s].game = -1;
+        pool[s].src = NULL;
+    }
+    if (lv_draw_buf_has_flag(old, LV_IMAGE_FLAGS_ALLOCATED)) {
+        lv_draw_buf_destroy(old);   /* a title tile */
+    } else {
+        free(old->data);
+        free(old);
+    }
+}
+
+/* g's cover as the card has it now, taken up or dropped, and its width
+ * measured again. Returns the tile it had, for tile_free once the screen
+ * is off it, or NULL when nothing changed. */
+static lv_draw_buf_t *recheck(game_t *g, bool *resized)
+{
+    char path[PATH_MAX];
+    lv_draw_buf_t *old;
+    int32_t w = g->w;
+    snprintf(path, sizeof path, "%s/%s/Imgs/%s.png", lib_root, platforms[g->platform], g->stem);
+    bool there = access(path, R_OK) == 0;
+    if (there == (g->cover != NULL)) return NULL;
+    for (;;) {   /* the baker reads g->cover and g->w while it decodes */
+        pthread_mutex_lock(&bake_mu);
+        if (g->state != BAKE_TAKEN) break;
+        pthread_mutex_unlock(&bake_mu);
+        usleep(2000);
+    }
+    free(g->cover);
+    g->cover = there ? strdup(path) : NULL;
+    measure(g);   /* drops a cover whose header does not read */
+    g->state = g->cover ? BAKE_TODO : BAKE_DONE;
+    old = g->tile;
+    g->tile = NULL;
+    pthread_mutex_unlock(&bake_mu);
+    *resized |= g->w != w;
+    return old;
+}
+
+/* The layout again with the games in the order they stand, nearest the
+ * focus first, as build() measures nearness, so they move the least */
+static void arrange_kept(void)
+{
+    int f = focus_game(), n = 0, fj = mod(fr, R);
+    if (f < 0) return;
+    int32_t fc = row_at(fr)->it[fi].x + games[f].w / 2;
+    near_t ranked[ngames];
+    int order[ngames];
+    for (int j = 0; j < R; j++) {
+        int dj = mod(j - fj, R);
+        if (dj > R / 2) dj -= R;
+        for (int i = 0; i < rows[j].n; i++) {
+            int g = rows[j].it[i].game;
+            int64_t dx = mod(rows[j].it[i].x + games[g].w / 2 - fc, L), dy = (int64_t)dj * pitch;
+            if (dx > L / 2) dx -= L;
+            ranked[n++] = (near_t){ g == f ? INT64_MIN : dx * dx * H * H + dy * dy * W * W, 0, g };
+        }
+    }
+    qsort(ranked, n, sizeof *ranked, by_near);
+    for (int i = 0; i < n; i++) order[i] = ranked[i].c;
+    arrange(order, n);
+}
+
+/* The games marked dirty brought in line with the card: laid out again
+ * when a width changed, else only their tiles */
+static void recheck_apply(void)
+{
+    lv_draw_buf_t **old = malloc(ngames * sizeof *old);
+    int nold = 0;
+    bool resized = false;
+    recheck_due = false;
+    for (int g = 0; g < ngames; g++) {
+        lv_draw_buf_t *t;
+        if (!games[g].dirty) continue;
+        games[g].dirty = false;
+        if ((t = recheck(&games[g], &resized))) old[nold++] = t;
+    }
+    if (resized) arrange_kept();
+    else place_all();
+    for (int i = 0; i < nold; i++) tile_free(old[i]);
+    free(old);
+    frame_update();
+}
+
+/* A second's covers at once: a scrape finds them one by one */
+static void recheck_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (recheck_due) recheck_apply();
+}
+
+static void cover_changed(const char *rel)
+{
+    char path[PATH_MAX];
+    if (rel) snprintf(path, sizeof path, "%s/%s", lib_root, rel);
+    for (int g = 0; g < ngames; g++)
+        if (!rel || !strcmp(games[g].path, path)) games[g].dirty = recheck_due = true;
+}
+
+/* The focused game's cover deleted, its tile its title */
+static void invalidate_cover(void)
+{
+    int f = focus_game();
+    if (f < 0 || !games[f].cover) return;
+    if (unlink(games[f].cover) && errno != ENOENT) {
+        fprintf(stderr, "covers: %s: %s\n", games[f].cover, strerror(errno));
+        return;
+    }
+    games[f].dirty = true;
+    recheck_apply();
 }
 
 static void launch_app(const char *script)
@@ -1357,7 +1469,11 @@ static void on_key(lv_event_t *e)
         return;
     }
     if (gamemenu_shown()) {
-        if (gamemenu_key(k, fresh)) launch(true);
+        switch (gamemenu_key(k, fresh)) {
+        case GAMEMENU_RESET: launch(true); break;
+        case GAMEMENU_INVALIDATE: invalidate_cover(); break;
+        default: break;
+        }
         return;
     }
     if (menu_sel >= 0) {
@@ -1546,14 +1662,18 @@ int main(int argc, char **argv)
     fill_buf(waiting, lv_color_hex(WAITING_BG));
     bake_start();
 
+    plane = lv_obj_create(scr);
+    lv_obj_remove_style_all(plane);
+    lv_obj_set_size(plane, W, H);
+    lv_obj_set_scrollable(plane, false);
     for (int s = 0; s < POOL; s++) {
-        pool[s].obj = lv_image_create(scr);
+        pool[s].obj = lv_image_create(plane);
         lv_obj_set_hidden(pool[s].obj, true);
         pool[s].game = -1;
         pool[s].scale = 256;
     }
 
-    frame = lv_obj_create(scr);
+    frame = lv_obj_create(plane);
     lv_obj_remove_style_all(frame);
     lv_obj_set_scroll_on_focus(frame, false);
     lv_obj_set_style_border_width(frame, FRAME_W, 0);
@@ -1586,7 +1706,7 @@ int main(int argc, char **argv)
     place_all();
     frame_update();
     menu_create(scr);
-    settings_create(scr);
+    settings_create(scr, cover_changed);
     gamemenu_create(scr);
 
     grp = lv_group_create();
@@ -1602,6 +1722,7 @@ int main(int argc, char **argv)
 
     lv_timer_create(stats_cb, 1000, NULL);
     lv_timer_create(bake_take, 20, NULL);
+    lv_timer_create(recheck_tick, 1000, NULL);
     lv_display_add_event_cb(disp, on_render, LV_EVENT_RENDER_START, NULL);
     lv_display_add_event_cb(disp, on_render, LV_EVENT_RENDER_READY, NULL);
 

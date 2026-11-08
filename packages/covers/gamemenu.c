@@ -2,7 +2,7 @@
  * lists the ROM's extension; for a zip or a 7z, that of the file in it named
  * [!], else of its largest, and the archive's own when those leave out the
  * platform's core. */
- * game_list_options.sh) that act on a RetroArch game.
+ * A game that is not RetroArch's gets the menu only for its cover.
  * reads, and picking the launcher's own core removes it. The cores offered
  * archive's own when those leave out the launcher's core, as GLO does.
 #define _GNU_SOURCE   /* memmem */
@@ -35,12 +35,15 @@ typedef struct {
 } core_t;
 
 enum { PAGE_MAIN, PAGE_CORES };
-enum { ROW_RESET, ROW_CORE };
+enum { ROW_RESET, ROW_CORE, ROW_COVER };
 
 static lv_obj_t *panel;
 static int page = -1;         /* -1: closed */
 static int sel;
-static int rows[2], nrows;    /* PAGE_MAIN's rows, ROW_* */
+static int rows[3], nrows;    /* PAGE_MAIN's rows, ROW_* */
+static bool ra;               /* RetroArch's game: Reset game and Game core */
+static bool has_cover;
+static bool confirm;          /* Invalidate cover has had its first A */
 
 static core_t *cores;
 static int ncores = -1;       /* -1: not read yet */
@@ -316,6 +319,8 @@ static void refresh(void)
     for (int i = 0; i < (page == PAGE_MAIN ? nrows : noffer); i++) {
         lv_obj_t *r = lv_obj_get_child(panel, i + 1);
         row_style(r, i == sel);
+        if (page == PAGE_MAIN && rows[i] == ROW_COVER)
+            lv_label_set_text(lv_obj_get_child(r, 1), confirm ? "Press A again" : "");
     }
     lv_obj_scroll_to_view(lv_obj_get_child(panel, sel + 1), LV_ANIM_OFF);
 }
@@ -344,6 +349,10 @@ static void show_page(int p, const char *heading)
                 row_create("Reset game");
                 continue;
             }
+            if (rows[i] == ROW_COVER) {
+                row_create("Invalidate cover");
+                continue;
+            }
             if (!noffer) snprintf(s, sizeof s, "None for .%s", ext);
             else snprintf(s, sizeof s, "%s%s  " LV_SYMBOL_RIGHT, core_label(cur), strcmp(cur, def) ? "" : " (Default)");
             lv_label_set_text(lv_obj_get_child(row_create("Game core"), 1), s);
@@ -370,8 +379,10 @@ static void show_main(int at)
     char path[PATH_MAX];
     snprintf(path, sizeof path, CORES_DIR "/%s.so", cur);
     nrows = 0;
-    if (*cur && !access(path, F_OK)) rows[nrows++] = ROW_RESET;   /* GLO's: the core is there */
-    rows[nrows++] = ROW_CORE;
+    if (ra && *cur && !access(path, F_OK)) rows[nrows++] = ROW_RESET;
+    if (ra) rows[nrows++] = ROW_CORE;
+    if (has_cover) rows[nrows++] = ROW_COVER;
+    confirm = false;
     show_page(PAGE_MAIN, heading);
     for (int i = 0; i < nrows; i++)
         if (rows[i] == at) sel = i;
@@ -405,15 +416,19 @@ void gamemenu_create(lv_obj_t *scr)
     lv_obj_set_hidden(panel, true);
 }
 
-bool gamemenu_open(const char *title, const char *path, const char *launch)
+bool gamemenu_open(const char *title, const char *path, const char *launch, bool cover)
 {
-    if (!game_rom(path, rom, sizeof rom) || !game_default_core(launch, def, sizeof def)) return false;
-    if (ncores < 0) cores_load();
+    ra = launch && game_rom(path, rom, sizeof rom) && game_default_core(launch, def, sizeof def);
+    has_cover = cover;
+    if (!ra && !has_cover) return false;
     snprintf(heading, sizeof heading, "%s", title);
-    game_core(rom, cur, sizeof cur);
-    if (!*cur) snprintf(cur, sizeof cur, "%s", def);
-    offer_cores();
-    show_main(ROW_RESET);
+    if (ra) {
+        if (ncores < 0) cores_load();
+        game_core(rom, cur, sizeof cur);
+        if (!*cur) snprintf(cur, sizeof cur, "%s", def);
+        offer_cores();
+    }
+    show_main(ra ? ROW_RESET : ROW_COVER);
     lv_obj_move_to_index(panel, -1);
     lv_obj_set_hidden(panel, false);
     return true;
@@ -424,39 +439,47 @@ bool gamemenu_shown(void)
     return page >= 0;
 }
 
-bool gamemenu_key(uint32_t k, bool fresh)
+int gamemenu_key(uint32_t k, bool fresh)
 {
     int n = page == PAGE_MAIN ? nrows : noffer;
     switch (k) {
     case LV_KEY_UP:
     case LV_KEY_DOWN:
         if (n) sel = (sel + (k == LV_KEY_UP ? n - 1 : 1)) % n;
+        confirm = false;
         refresh();
-        return false;
+        return GAMEMENU_NONE;
     case 'a':
-        if (!fresh) return false;
+        if (!fresh) return GAMEMENU_NONE;
         if (page == PAGE_CORES) {
             const char *c = cores[offer[sel]].core;
             if (game_set_core(rom, strcmp(c, def) ? c : NULL)) snprintf(cur, sizeof cur, "%s", c);
             show_main(ROW_CORE);
         } else if (rows[sel] == ROW_RESET) {
             close_panel();
-            return true;
+            return GAMEMENU_RESET;
+        } else if (rows[sel] == ROW_COVER) {
+            if (confirm) {
+                close_panel();
+                return GAMEMENU_INVALIDATE;
+            }
+            confirm = true;
+            refresh();
         } else if (noffer) {
             char h[64];
             snprintf(h, sizeof h, "Game core (.%s)", ext);
             show_page(PAGE_CORES, h);
         }
-        return false;
+        return GAMEMENU_NONE;
     case 'b':
-        if (!fresh) return false;
+        if (!fresh) return GAMEMENU_NONE;
         if (page == PAGE_CORES) show_main(ROW_CORE);
         else close_panel();
-        return false;
+        return GAMEMENU_NONE;
     case 'x':
         if (fresh) close_panel();
-        return false;
+        return GAMEMENU_NONE;
     default:
-        return false;
+        return GAMEMENU_NONE;
     }
 }

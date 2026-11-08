@@ -48,7 +48,7 @@ let
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
   miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { };
   charging = crossPkgs.callPackage ./packages/charging { inherit lvgl; };
-  covers = crossPkgs.callPackage ./packages/covers { inherit lvgl onion; deps = onionDeps; };
+  covers = crossPkgs.callPackage ./packages/covers { inherit lvgl onion; deps = onionDeps; retroarchSrc = retroarch.src; };
   draining = crossPkgs.callPackage ./packages/draining { inherit lvgl; };
   osdWrapped = nativePkgs.runCommand "osd-wrapped" {} (''
     mkdir -p $out/bin
