@@ -54,7 +54,7 @@ and down with `s6-rc -u|-d change`.
 | `ssh-keys` | oneshot | `mount-sdcard`, `mount-tmp` | root's `authorized_keys` from `.tmp_update/etc/dropbear/` on the card into `/var/lib/dropbear` | |
 | `network-watch` | longrun | `settings` | `network-sync.sh` at boot, then on every `system.json` write (`inotifyd`) | |
 | `games` | longrun | all of the above but `suspend`, `blue-light`, `blue-light-schedule`, `low-battery`, `achivmentsd`, `boot-log`, `network-watch` | supervises the game being played, an instance named for its ROM (`packages/covers/game.c`): `covers --run`, then `covers --ended` as its finish, which stops what is left of its process group and brings `covers` back up | |
-| `covers` | longrun | as `games`, and `games` | the launcher: creates the game's instance, then exits and stays down (`s6-svc -O`) until the instance's finish brings it up | |
+| `covers` | longrun | as `games`, and `games` | the launcher: creates the game's instance, then exits and stays down (`s6-svc -O`) until the instance's finish brings it up. At boot it first starts the game a power-off ended (`.tmp_update/resume`, the finish's), unless Tweaks' Auto-resume is off | |
 
 Every setup oneshot exits 0 whatever happens, so a failed step does not keep
 the UI from starting.

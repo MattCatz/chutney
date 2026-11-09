@@ -10,7 +10,6 @@
  * Y favourites, Start opens the filter list (A flips favourites only, or
  * picks a platform and closes it; B or Start closes it; it applies on
  * closing), Select opens the settings (settings.c), X the game's menu
- * brings it back (game.c).
  *
  * usage: covers [ROOT]   (default /mnt/SDCARD/Roms)
  *        covers --run NAME, covers --ended NAME CODE SIGNAL   (game.c) */
@@ -1668,6 +1667,9 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
     signal(SIGCHLD, SIG_IGN);   /* shutdown and s6-svc, never waited for */
     srand((unsigned)now_us());
+    reset_flag(false);   /* a reset whose launch never ran */
+    game_clear();
+    if (game_resume()) return 0;
 
     scan(root);
     if (!ngames) {
@@ -1675,8 +1677,6 @@ int main(int argc, char **argv)
         return 1;
     }
     fav_load(root);
-    reset_flag(false);   /* a reset whose launch never ran */
-    game_clear();
 
     ev_fd = open(INPUT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (ev_fd < 0) {

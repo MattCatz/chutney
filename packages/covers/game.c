@@ -12,7 +12,6 @@
  * launch.sh runs RetroArch as a child and s6 signals run alone; the
  * GAME_RESET taken, the game then starting without its auto save state;
  * then the Emu launch script, or RetroArch with the game's core override.
- * shutdown when osd ordered one (or the battery ran low), else the
 #include "game.h"
 
 #include <cjson/cJSON.h>
@@ -41,6 +40,7 @@
 #define SYSDIR      "/mnt/SDCARD/.tmp_update"
 #define CONFIG      SYSDIR "/config/"
 #define CMD_CARD    SYSDIR "/cmd_to_run.sh"
+#define RESUME      SYSDIR "/resume"   /* the game a power-off ended, for the next boot */
 #define RA_HOME     "/mnt/SDCARD/RetroArch"
 #define SV_COVERS   "/run/service/covers"
 #define SV_GAMES    "/run/service/games"
@@ -232,6 +232,22 @@ bool game_path(const char *name, char *out, size_t size)
 void game_clear(void)
 {
     unlink(CMD_CARD);
+}
+
+/* The marker goes whether or not it is taken: a game that fails to come
+ * back is not tried again. */
+bool game_resume(void)
+{
+    char *name = slurp(RESUME);
+    bool start;
+    if (!name) return false;
+    unlink(RESUME);
+    name[strcspn(name, "\r\n")] = 0;
+    start = *name && !exists(CONFIG ".noAutoStart");
+    if (start) fprintf(stderr, "covers: resuming %s\n", name);
+    start = start && game_start(name);
+    free(name);
+    return start;
 }
 
 bool game_start(const char *name)
@@ -527,6 +543,7 @@ int game_ended(const char *name, const char *code, const char *sig)
     fprintf(stderr, "covers: %s ended (exit %s, signal %s)\n", name, code ? code : "?", sig && *sig ? sig : "none");
 
     if (exists("/tmp/.lowBat")) put("/tmp/.offOrder", "");
+    if (!app && exists("/tmp/.offOrder")) put(RESUME, name);
     if (game_power_off()) return 125;
     if (signalled) return 125;
     if (!app && !exists(CONFIG ".keepServicesAlive")) spawn(net, false);

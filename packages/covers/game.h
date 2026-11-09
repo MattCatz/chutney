@@ -37,5 +37,8 @@ int game_ended(const char *name, const char *code, const char *sig);
 bool game_power_off(void);
 /* On start: no game is running, whatever a stale command on the card says */
 void game_clear(void);
+/* At start: the game a power-off ended started again as Tweaks' Auto-resume
+ * asks; true when it was, covers then exiting as after a launch */
+bool game_resume(void);
 
 #endif
