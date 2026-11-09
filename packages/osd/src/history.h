@@ -13,8 +13,10 @@ typedef struct {
     /* the recent list's entry */
     char label[512], rompath[512], imgpath[512], launch[512];
     int type, line_no;
-    /* derived once (history_process) */
-    char rom_name[512], name[512], shortname[512], core_name[512], core_path[512];
+    /* derived once (history_process): content is what the emulator opens,
+     * a folder's .m3u or .cue (covers' game_rom), else rompath; RetroArch's
+     * history and state names follow it */
+    char content[512], rom_name[512], name[512], shortname[512], core_name[512], core_path[512];
     char total_time[100];
     int index;
     bool processed;

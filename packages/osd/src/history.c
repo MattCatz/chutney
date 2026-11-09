@@ -1,17 +1,20 @@
 #include "history.h"
 
+#include <dirent.h>
 #include <inttypes.h>
 #include <libgen.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 
 #include <cjson/cJSON.h>
 
 #include "sys.h"
 
 #define HISTORY_PATH "/mnt/SDCARD/Saves/CurrentProfile/lists/content_history.lpl"
-#define RETROARCH_CONFIG_PATH "/mnt/SDCARD/RetroArch/.retroarch/retroarch.cfg"
+#define EMU_DIR "/mnt/SDCARD/Emu"
 
 gs_game games[MAX_HISTORY];
 int game_count;
@@ -57,7 +60,7 @@ static bool parse_entry(const char *line, gs_game *g, int line_no)
 
 static void reset_entry(gs_game *g, int index)
 {
-    g->rom_name[0] = g->name[0] = g->shortname[0] = g->core_name[0] = g->core_path[0] = '\0';
+    g->content[0] = g->rom_name[0] = g->name[0] = g->shortname[0] = g->core_name[0] = g->core_path[0] = '\0';
     g->total_time[0] = '\0';
     g->index = index;
     g->processed = false;
@@ -161,9 +164,9 @@ static bool ra_find(gs_game *g)
     cJSON *items = cJSON_GetObjectItem(ra_history, "items");
     if (!cJSON_IsArray(items))
         return false;
-    char *clean = realpath(g->rompath, NULL);
+    char *clean = realpath(g->content, NULL);
     if (!clean) {
-        dbg("history: %s does not resolve", g->rompath);
+        dbg("history: %s does not resolve", g->content);
         return false;
     }
     bool found = false;
@@ -189,14 +192,74 @@ static void strip_extension(char *s)
         *dot = '\0';
 }
 
+/* The extlist of the Emu config the entry's launch script belongs to
+ * (Emu/<platform>/launch.sh under the store's launch dir), "" if none */
+static void emu_extlist(const gs_game *g, char *out, size_t size)
+{
+    out[0] = '\0';
+    const char *emu = strstr(g->launch, "/Emu/");
+    if (!emu)
+        return;
+    const char *end = strchr(emu + 5, '/');
+    char path[600];
+    snprintf(path, sizeof(path), EMU_DIR "/%.*s/config.json", (int)(end ? end - (emu + 5) : (long)strlen(emu + 5)), emu + 5);
+    char *text = file_read(path);
+    if (!text)
+        return;
+    cJSON *o = cJSON_Parse(text);
+    free(text);
+    if (o)
+        copy_string(o, "extlist", out, size);
+    cJSON_Delete(o);
+}
+
+static bool in_list(const char *list, const char *x)
+{
+    size_t n = strlen(x);
+    for (const char *p = list; *p; p += strcspn(p, "|"), p += *p == '|')
+        if (strcspn(p, "|") == n && !strncasecmp(p, x, n))
+            return true;
+    return false;
+}
+
+/* covers' game_rom: a folder's .m3u, else its .cue, else the first file
+ * the platform's extlist takes; a file is itself */
+static void resolve_content(gs_game *g)
+{
+    struct stat st;
+    snprintf(g->content, sizeof(g->content), "%s", g->rompath);
+    if (stat(g->rompath, &st) || !S_ISDIR(st.st_mode))
+        return;
+    char list[512], best[NAME_MAX + 1] = "";
+    emu_extlist(g, list, sizeof(list));
+    struct dirent **ents;
+    int n = scandir(g->rompath, &ents, NULL, alphasort), rank = 3;
+    if (n < 0)
+        return;
+    for (int i = 0; i < n; i++) {
+        const char *name = ents[i]->d_name, *dot = strrchr(name, '.');
+        int r = !dot || name[0] == '.' || !in_list(list, dot + 1) ? 3
+              : !strcasecmp(dot, ".m3u") ? 0 : !strcasecmp(dot, ".cue") ? 1 : 2;
+        if (r < rank) {
+            rank = r;
+            snprintf(best, sizeof(best), "%s", name);
+        }
+        free(ents[i]);
+    }
+    free(ents);
+    if (rank < 3)
+        snprintf(g->content, sizeof(g->content), "%s/%s", g->rompath, best);
+}
+
 void history_process(gs_game *g)
 {
     if (g->processed)
         return;
     g->processed = true;
 
-    const char *base = strrchr(g->rompath, '/');
-    snprintf(g->rom_name, sizeof(g->rom_name), "%s", base ? base + 1 : g->rompath);
+    resolve_content(g);
+    const char *base = strrchr(g->content, '/');
+    snprintf(g->rom_name, sizeof(g->rom_name), "%s", base ? base + 1 : g->content);
     strip_extension(g->rom_name);
 
     if (!sys_cached_name(g->rompath, g->name, sizeof(g->name)))
@@ -211,15 +274,14 @@ void history_process_core(gs_game *g)
         return;
     g->core_looked = true;
     if (ra_find(g) && g->core_path[0]) {
-        /* the core's .info: in RetroArch's info directory (the store's,
-         * libretro_info_path), else beside the core as Onion ships them */
-        char base[512], info[1200], dir[600];
+        /* the core's .info: in the store's info directory (the card's
+         * retroarch.cfg holds a stale path), else beside the core */
+        char base[512], info[1200];
         const char *slash = strrchr(g->core_path, '/');
         snprintf(base, sizeof(base), "%s", slash ? slash + 1 : g->core_path);
         strip_extension(base);
-        if (file_key_value(RETROARCH_CONFIG_PATH, "libretro_info_path", dir, sizeof(dir), '=') && dir[0])
-            snprintf(info, sizeof(info), "%s/%s.info", dir, base);
-        if (!dir[0] || !file_exists(info)) {
+        snprintf(info, sizeof(info), LIBRETRO_INFO_DIR "/%s.info", base);
+        if (!file_exists(info)) {
             snprintf(info, sizeof(info), "%s", g->core_path);
             strip_extension(info);
             strcat(info, ".info");
