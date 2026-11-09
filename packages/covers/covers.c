@@ -505,16 +505,64 @@ static void measure(game_t *g)
     }
 }
 
+/* A cover's baked tile, beside it (library_tile_path): this header, then
+ * w x h XRGB8888 pixels. It stands for the cover while the tile's size and
+ * the PNG's size and mtime match; anything else bakes it again. */
+typedef struct {
+    char magic[4];
+    uint32_t w, h;
+    int64_t png_size, png_mtime;
+} tile_hdr_t;
+
+#define TILE_MAGIC "CVT1"
+
+static uint32_t *tile_load(const game_t *g, const struct stat *st)
+{
+    char path[PATH_MAX];
+    tile_hdr_t h;
+    size_t n = (size_t)g->w * tile_h * 4;
+    uint32_t *px = NULL;
+    FILE *f;
+    library_tile_path(g->cover, path, sizeof path);
+    if (!(f = fopen(path, "rb"))) return NULL;
+    if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, TILE_MAGIC, 4) && h.w == (uint32_t)g->w &&
+        h.h == (uint32_t)tile_h && h.png_size == st->st_size && h.png_mtime == st->st_mtime &&
+        (px = malloc(n)) && fread(px, 1, n, f) != n) {
+        free(px);
+        px = NULL;
+    }
+    fclose(f);
+    return px;
+}
+
+/* Written aside and renamed in, so a tile is whole or absent */
+static void tile_save(const game_t *g, const struct stat *st, const uint32_t *px)
+{
+    char path[PATH_MAX], part[PATH_MAX + 8];
+    tile_hdr_t h = { TILE_MAGIC, (uint32_t)g->w, (uint32_t)tile_h, st->st_size, st->st_mtime };
+    size_t n = (size_t)g->w * tile_h * 4;
+    FILE *f;
+    library_tile_path(g->cover, path, sizeof path);
+    snprintf(part, sizeof part, "%s.part", path);
+    if (!(f = fopen(part, "wb"))) return;
+    bool ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(px, 1, n, f) == n;
+    ok &= fclose(f) == 0;
+    if (!ok || rename(part, path)) unlink(part);
+}
+
 /* The cover, decoded and fitted over the screen's colour so its
  * transparency is the screen's: w x tile_h pixels, or NULL. Thread-safe:
- * libpng and malloc only. */
+ * stdio, libpng and malloc only. */
 static uint32_t *decode(const game_t *g)
 {
     png_image png;
     uint8_t *px = NULL;
     uint32_t *out = NULL;
     lv_color_t bg = lv_color_hex(SCREEN_BG);
+    struct stat st;
+    bool have = !stat(g->cover, &st);
 
+    if (have && (out = tile_load(g, &st))) return out;
     memset(&png, 0, sizeof png);
     png.version = PNG_IMAGE_VERSION;
     if (png_image_begin_read_from_file(&png, g->cover) && png.width && png.height) {
@@ -527,6 +575,7 @@ static uint32_t *decode(const game_t *g)
     }
     png_image_free(&png);
     free(px);
+    if (out && have) tile_save(g, &st, out);
     return out;
 }
 
@@ -1437,15 +1486,18 @@ static void cover_changed(const char *rel)
         if (!rel || !strcmp(games[g].path, path)) games[g].dirty = recheck_due = true;
 }
 
-/* The focused game's cover deleted, its tile its title */
+/* The focused game's cover and its baked tile deleted, its tile its title */
 static void invalidate_cover(void)
 {
+    char tile[PATH_MAX];
     int f = focus_game();
     if (f < 0 || !games[f].cover) return;
     if (unlink(games[f].cover) && errno != ENOENT) {
         fprintf(stderr, "covers: %s: %s\n", games[f].cover, strerror(errno));
         return;
     }
+    library_tile_path(games[f].cover, tile, sizeof tile);
+    unlink(tile);
     games[f].dirty = true;
     recheck_apply();
 }

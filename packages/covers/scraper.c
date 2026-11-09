@@ -13,7 +13,7 @@
  *                         art), none (found nowhere) or error
  *   fail MESSAGE          the run cannot go on
  *
- * --invalidate deletes every game's cover instead, and prints
+ * --invalidate deletes every game's cover and its baked tile instead, and prints
  *   invalidated N
  *
  * usage: scraper [--invalidate] [ROOT]   (default /mnt/SDCARD/Roms) */
@@ -751,9 +751,12 @@ static int invalidate(const char *root)
     }
     for (int i = 0; i < n; i++) {
         if (!games[i].covered) continue;
+        char tile[PATH_MAX];
         cover_path(root, &games[i], path, sizeof path);
         if (!unlink(path)) gone++;
         else fprintf(stderr, "scraper: %s: %s\n", path, strerror(errno));
+        library_tile_path(path, tile, sizeof tile);
+        unlink(tile);
     }
     printf("invalidated %d\n", gone);
     return 0;
