@@ -4,15 +4,15 @@ A software distribution of [Onion OS](https://github.com/OnionUI/Onion) for
 the Miyoo Mini Plus (SigmaStar SSD202D, dual Cortex-A7), built with Nix.
 Everything Onion runs
 lives in a Nix store on an f2fs partition carved from the end of the SD card;
-the FAT side keeps only user data and a few boot helpers. Alongside it: a
-stock-ABI 4.9.84 kernel the stock U-Boot flashes from the card, and a repacked
-s6 rootfs (in progress, booted in QEMU) that mounts the store and starts Onion
-from it.
+the FAT side keeps only user data and a few boot helpers. Alongside it,
+flashed to NOR by the stock U-Boot from the card: a stock-ABI 4.9.84 kernel
+and a repacked s6 rootfs that mounts the store and starts Onion from it.
 
 ## Build
 
 ```sh
-nix-build -A all                      # kernel image, store tarball, device helpers
+nix-build -A allRootfs                # upgrade image (kernel, rootfs, /config, LOGO), store tarball, device helpers
+nix-build -A all                      # the same with a kernel-only upgrade image
 tools/seed.sh [--carve] result <card> # copy them to a mounted card or root@unit
 tools/push.sh                         # push the closure of `all` to cachix
 nix-build -A qemu.run && result/bin/chutney-qemu   # boot the s6 rootfs in QEMU
@@ -39,11 +39,12 @@ flowchart LR
   subgraph cross[crossPkgs: armv7l glibc]
     mi["packages/libmi"]
     sdl["packages/sdl<br/>overlay: sdl3 + chutney KMS driver"]
-    onion["onion<br/>applets, runtime.sh, scripts, res"]
+    onion["onion<br/>applets, scripts, res"]
     retroarch["packages/retroarch"]
     cores["packages/retroarch<br/>libretro cores"]
-    blobs["onion/miyoo-blobs<br/>MainUI, wpa, ..."]
+    blobs["onion/miyoo-blobs<br/>wpa, axp_test, ..."]
     tools["storeTools<br/>dropbear, jq, sqlite3, iw, 7z"]
+    ui["packages/covers, packages/osd<br/>LVGL on chutney_drm"]
     services["onion/services<br/>store s6-rc db"]
   end
 
@@ -58,10 +59,10 @@ flowchart LR
 
   deps["onion-deps<br/>buildEnv"]
   kernel["device/kernel<br/>uImage + GPL modules"]
-  fwimg["device/fwimg<br/>miyoo354_fw.img"]
+  fwimg["device/fwimg<br/>miyoo354_fw.img: kernel;<br/>+ rootfs, /config, LOGO in allRootfs"]
   profile["profile<br/>buildEnv"]
   tarball["tarball<br/>outputs.tar.gz"]
-  all(["all"])
+  all(["all / allRootfs"])
 
   mi --> sdl
   onionSrc --> onion
@@ -79,6 +80,7 @@ flowchart LR
   deps --> onion
   onion --> services
   deps --> services
+  ui --> services
 
   onion --> profile
   deps --> profile
@@ -88,6 +90,7 @@ flowchart LR
   vendor --> kernel
   armgcc --> kernel
   kernel --> fwimg
+  rootfs --> fwimg
 
   tarball --> all
   fwimg --> all
@@ -95,7 +98,7 @@ flowchart LR
 ```
 
 Not in `all`: `qemu.*` (below), `perf` (copied to `/tmp` when profiling),
-and the on-unit probes `fbtest` and `disptest` under `tests/`.
+and the on-unit probes under `tests/`.
 
 ### QEMU
 
@@ -115,9 +118,10 @@ flowchart LR
 flowchart TB
   subgraph nor[NOR flash]
     uboot["stock U-Boot"]
-    kpart["kernel<br/>from miyoo354_fw.img"]
-    stockroot["stock rootfs<br/>/customer/main"]
-    config["/config squashfs<br/>MI modules, libs"]
+    logo["LOGO<br/>device/logo"]
+    kpart["kernel<br/>device/kernel"]
+    rootpart["s6 rootfs<br/>device/rootfs"]
+    config["/config squashfs<br/>MI modules, libs (device/miyoo-blobs)"]
     appcfg["/appconfigs jffs2"]
   end
 
@@ -125,49 +129,36 @@ flowchart TB
     subgraph p1["p1 FAT32: /mnt/SDCARD"]
       userdata["Roms, Saves, BIOS, ..."]
       fwfile["miyoo354_fw.img"]
-      seed["nix-seed/<br/>outputs.tar.gz, store-paths, profile"]
-      tmpupd[".tmp_update/<br/>runtime.sh, startup/nix.sh,<br/>bin/nsrun, carve, mkfs.f2fs"]
+      seed["nix-seed/<br/>outputs.tar.gz, profile,<br/>store-paths, registration"]
+      tmpupd[".tmp_update/<br/>logs/chutney/, card bootstrap helpers"]
     end
-    subgraph p2["p2 f2fs: /nix"]
-      store["store/"]
-      prof["profile -> onion-profile"]
+    subgraph p2["p2 f2fs: /mnt/store"]
+      store["store/: upper layer of /nix/store"]
+      var["var/nix: the card's Nix database, profiles"]
     end
   end
 
   fwfile -. "cold boot on USB power,<br/>new build: string" .-> kpart
-  seed -. "unpacked by startup/nix.sh<br/>when newer" .-> store
+  fwfile -.-> rootpart
+  fwfile -.-> config
+  fwfile -.-> logo
+  seed -. "unpacked by store-seed<br/>when newer" .-> store
 ```
 
-### Boot today: card-side bootstrap
+### Boot: the s6 rootfs
 
-The stock rootfs runs `/customer/main`, which loops on the card's
-`.tmp_update/runtime.sh`. `tools/seed.sh` makes that `bootstrap-runtime.sh`.
-
-```mermaid
-flowchart TB
-  main["/customer/main loop"] --> boot[".tmp_update/runtime.sh<br/>(device/bootstrap/bootstrap-runtime.sh)"]
-  boot --> hook["startup/nix.sh"]
-  hook --> p2q{"/dev/mmcblk0p2?"}
-  p2q -- "no, nix-seed/carve set" --> carve["bootstrap-carve.sh:<br/>shrink FAT, add p2, reboot"]
-  p2q -- yes --> mount["mount f2fs on /mnt/SDCARD/nix<br/>(mkfs.f2fs if it will not mount)"]
-  mount --> unpack["unpack seed if newer,<br/>repoint profile, drop unreachable paths"]
-  unpack --> ok{"store usable?"}
-  ok -- yes --> nsrun["nsrun: mount namespace<br/>with /mnt/SDCARD/nix on /nix"]
-  nsrun --> onion["/nix/profile/share/chutney/runtime.sh<br/>Onion: MainUI, osd, RetroArch, ..."]
-  ok -- no --> stock["stock MainUI"]
-```
-
-### Boot next: repacked s6 rootfs
-
-Built by `device/rootfs`, booted in QEMU, not yet flashed (see `TODO.md`).
-The rootfs carries just enough to mount the store; the store's own s6-rc
-database (`onion/services`) does the rest of the stock boot and supervises
-Onion.
+Built by `device/rootfs`, flashed by `allRootfs`'s upgrade image, also
+booted in QEMU. The rootfs carries just enough to bring up the display and
+mount the store; the store's own s6-rc database (`onion/services`, described
+in `onion/services/services.md`) does the rest of the stock boot and
+supervises the UI. Nothing runs off the card: every program comes from the
+store.
 
 ```mermaid
 flowchart TB
   init["s6-linux-init (PID 1)"] --> rdb["rootfs s6-rc db<br/>device/rootfs/services.nix"]
   rdb --> base["mount-proc, mount-sys, mount-tmp,<br/>mount-devpts, console-shell"]
+  rdb --> display["mount-config, display:<br/>mhal.ko, drm, chutney_drm (shows the logo)"]
   rdb --> mdevd["mdevd + coldplug"]
   mdevd -- "mmcblk0p2 appears<br/>(device/rootfs/mdev.conf)" --> mcard["mount-card:<br/>f2fs on /mnt/store"]
   mcard --> seed["store-seed:<br/>new seed from the FAT, if any"]
@@ -175,9 +166,25 @@ flowchart TB
   mstore --> register["store-register:<br/>a new seed into the card's Nix database"]
   register --> switch["switch to /nix/profile/etc/s6-rc/compiled"]
   switch --> sdb["store s6-rc db<br/>onion/services"]
-  sdb --> stockish["mount-config, mount-appconfigs,<br/>load-modules, mount-sdcard, stock-tweaks,<br/>axp-poweron, wifi-module, loopback"]
-  stockish --> onion["onion (longrun):<br/>runtime.sh, restarted when it exits"]
+  sdb --> stockish["mount-appconfigs, mount-sdcard,<br/>load-modules, sound, stock-tweaks,<br/>axp-poweron, wifi-module, loopback, ..."]
+  stockish --> ui["covers (longrun): the launcher<br/>games: one s6 instance per running game<br/>osd, charging, network, sshd, httpd, ..."]
 ```
+
+A later build reaches a running unit with `nix copy` over ssh and
+`chutney-switch` (`onion/services/scripts`), which restarts the services
+whose definition changed; a new seed on the FAT is applied at the next
+boot.
+
+### The card-side bootstrap
+
+Before the rootfs, the stock rootfs's `/customer/main` ran the card's
+`.tmp_update/runtime.sh`, which `tools/seed.sh` makes
+`bootstrap-runtime.sh` (`device/bootstrap`): carve p2 off the FAT
+(`bootstrap-carve.sh`), format it, unpack the seed and enter the store
+through `nsrun`. The store no longer carries the `runtime.sh` it entered,
+so the path is dead, but `device/bootstrap` is still built and copied and
+its carve is still the only thing that makes p2; retiring it is in
+`notes/TODO.md`.
 
 ## Layout
 
@@ -192,6 +199,13 @@ packages/              cross packages the rest builds on
   libmi/               Miyoo's MI libraries and audio plugins, 0628 firmware
   retroarch/           Onion's RetroArch-patch (Plus and Mini) and the libretro cores
   perf/                static perf, not in the profile
+  strace/              static strace, not in the profile
+  covers/              the LVGL cover-grid launcher, its game menu and cover scraper
+  osd/                 keymon, batmon and the game switcher as one daemon on the overlay plane
+  lvgl/                LVGL as a shared library with the KMS display drivers (lv-chutney-drm/)
+  miyoo64/             miyoo64's native N64 ports, built from their ROMs
+  nix/                 Nix on the unit, over a local-overlay store
+  bootstrap-gui/       Wi-Fi setup on LVGL, run by hand
   charging/            the charging screen: the chutney pot cooking, the SVG as a Lottie played by LVGL
   draining/            the shutdown screen: the pot draining, the same converter's drain mode
   achivmentsd/         the offline RetroAchievements proxy, from a sibling ../achivmentsd checkout
@@ -199,21 +213,21 @@ packages/              cross packages the rest builds on
 onion/                 Onion in the store
   default.nix          Onion's applets and shell side as one output, paths pinned (pin.py)
   applets/             the applets' path rewrite (c-paths.sed) and patch
-  runtime/             runtime.sh, scripts, launchers, the shell path rewrite (shell-paths.sed)
-  miyoo-blobs/         MainUI, wpa, axp_test
-  services/            the store's s6-rc database: stock boot + Onion supervised
+  runtime/             power, shutdown and network scripts, patches, the shell path rewrite (shell-paths.sed)
+  miyoo-blobs/         wpa_supplicant, axp_test, riu_r, tinymix, freemma
+  services/            the store's s6-rc database: stock boot, the UI and games supervised (services.md)
   *.sh                 store-program wrappers
 device/                what boots the unit
   toolchain/           Arm GCC 8.2-2018.08, Miyoo's compiler
   kernel/              vendor 4.9.84, patches, DTS, config fragment
-  chutney-drm/         KMS driver for the panel: the display device, /dev/fb0, the boot logo
+  chutney-drm/         KMS driver for the panel and the 2D engine: the display device, the boot logo
   chutney-snd/         ALSA driver for the line out, on mhal's audio calls
   logo/                U-Boot's LOGO partition (panel table, boot and upgrade screens), the kernel's logo
   fwimg/               U-Boot SD upgrade image (miyoo354_fw.img, with the rootfs, miservice and LOGO)
   rootfs/              s6 rootfs squashfs, its s6-rc database, mdev rules, the KMS modules
   miyoo-blobs/         /config (miservice): Miyoo's MI drivers and firmware, this kernel's GPL modules
-  bootstrap/           static helpers and scripts on the FAT: nsrun, carve, startup hook
+  bootstrap/           the card-side bootstrap's static helpers and scripts: nsrun, carve, startup hook
 qemu/                  vexpress-a15 kernel, test card and runner for the rootfs
-tests/                 on-unit probes (fbtest, disptest)
+tests/                 on-unit probes (disptest, lvgltest, overlaytest, ...)
 tools/                 seed.sh (install to a card), push.sh (cachix), carve-test.sh
 ```
