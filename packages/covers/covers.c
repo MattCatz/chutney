@@ -1692,7 +1692,7 @@ int main(int argc, char **argv)
 
     W = lv_display_get_horizontal_resolution(disp);
     H = lv_display_get_vertical_resolution(disp);
-    pitch = H / 4;
+    pitch = H / 3;
     tile_h = pitch * 9 / 10;
     gap = pitch - tile_h;
     maxw = 2 * tile_h;
