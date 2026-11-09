@@ -395,7 +395,7 @@ static bool core_override(const char *path, char *core, size_t size)
 
 int game_run(const char *name)
 {
-    char rom[PATH_MAX], dir[PATH_MAX], script[PATH_MAX], core[PATH_MAX], cmd[3 * PATH_MAX], tz[64];
+    char rom[PATH_MAX], content[PATH_MAX], dir[PATH_MAX], script[PATH_MAX], core[PATH_MAX], cmd[3 * PATH_MAX], tz[64];
     char *sshd[] = { "/bin/s6-rc", "-b", "-d", "change", "sshd", NULL };
     char *play[] = { "playActivity", "start", rom, NULL };
     bool ra_core;
@@ -414,6 +414,13 @@ int game_run(const char *name)
         fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", dir);
         return 1;
     }
+    /* what the emulator opens: a folder's .m3u or .cue; play time stays on rom, as the finish names it */
+    if (app) {
+        snprintf(content, sizeof content, "%s", rom);
+    } else if (!game_rom(rom, content, sizeof content)) {
+        fprintf(stderr, "covers: %s: nothing in it the emulator takes\n", rom);
+        return 1;
+    }
 
     if (getpgrp() != getpid()) setpgid(0, 0);
     if ((f = fopen("pgid", "w"))) {
@@ -422,9 +429,9 @@ int game_run(const char *name)
     }
 
     ra_core = !app && retroarch_script(script) && core_override(rom, core, sizeof core);
-    if (ra_core) snprintf(cmd, sizeof cmd, "retroarch -v -L \"%s\" \"%s\"\n", core, rom);
+    if (ra_core) snprintf(cmd, sizeof cmd, "retroarch -v -L \"%s\" \"%s\"\n", core, content);
     else if (app) snprintf(cmd, sizeof cmd, "\"%s\"\n", script);
-    else snprintf(cmd, sizeof cmd, "\"%s\" \"%s\"\n", script, rom);
+    else snprintf(cmd, sizeof cmd, "\"%s\" \"%s\"\n", script, content);
     put(CMD_CARD, cmd);
 
     if (!app) {
@@ -449,10 +456,10 @@ int game_run(const char *name)
     fprintf(stderr, "covers: playing %s", cmd);
 
     if (ra_core) {
-        char *argv[] = { "retroarch", "-v", "-L", core, rom, NULL };
+        char *argv[] = { "retroarch", "-v", "-L", core, content, NULL };
         execvp(argv[0], argv);
     } else {
-        char *argv[] = { "/bin/sh", script, app ? NULL : rom, NULL };
+        char *argv[] = { "/bin/sh", script, app ? NULL : content, NULL };
         execv(argv[0], argv);
     }
     fprintf(stderr, "covers: %s: %s\n", script, strerror(errno));
