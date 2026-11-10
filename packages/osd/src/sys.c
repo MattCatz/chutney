@@ -1192,5 +1192,5 @@ int ra_status(char *content_info, int size, int timeout_ms)
 bool ra_autosave_enabled(void)
 {
     char v[32];
-    return file_key_value(RETROARCH_CFG, "savestate_auto_save", v, sizeof(v), '=') && strcmp(v, "true") == 0;
+    return file_key_value(RETROARCH_USER_CFG, "savestate_auto_save", v, sizeof(v), '=') && strcmp(v, "true") == 0;
 }

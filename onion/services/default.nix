@@ -86,7 +86,7 @@ let
       exit_at=$(cat /mnt/SDCARD/.tmp_update/config/battery/exitAt 2>/dev/null) || return 0
       [ "$level" -gt 0 ] && [ "$exit_at" -gt 0 ] && [ "$level" -le "$exit_at" ] || return 0
       pidof retroarch > /dev/null || return 0
-      grep -q '^savestate_auto_save = "true"' /mnt/SDCARD/RetroArch/.retroarch/retroarch.cfg || return 0
+      grep -q '^savestate_auto_save = "true"' /mnt/SDCARD/RetroArch/retroarch.cfg || return 0
       touch /tmp/.lowBat
       printf QUIT | nc -u -w1 127.0.0.1 55355
     }

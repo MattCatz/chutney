@@ -17,7 +17,8 @@
  * launch this marks, whatever Tweaks says: the switcher resumes its game */
 #define GAME_LOAD "/tmp/load_game"
 #define SYSTEM_JSON SDCARD "/system.json"
-#define RETROARCH_CFG SDCARD "/RetroArch/.retroarch/retroarch.cfg"
+/* the user's hand-kept layer (retroarch-wrapper.sh); menu saves never touch it */
+#define RETROARCH_USER_CFG SDCARD "/RetroArch/retroarch.cfg"
 
 /* ---- settings: system.json, config/keymap.json and the config flags ---- */
 typedef struct {
