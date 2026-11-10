@@ -2,9 +2,6 @@
  * lists the ROM's extension; for a zip or a 7z, that of the file in it named
  * [!], else of its largest, and the archive's own when those leave out the
  * platform's core. */
- * A game that is not RetroArch's gets the menu only for its cover.
- * reads, and picking the launcher's own core removes it. The cores offered
- * archive's own when those leave out the launcher's core, as GLO does.
 #define _GNU_SOURCE   /* memmem */
 #include "gamemenu.h"
 #include "game.h"
@@ -50,7 +47,7 @@ static int ncores = -1;       /* -1: not read yet */
 static int *offer, noffer;    /* the cores for the ROM, indices into cores */
 
 static char rom[PATH_MAX];
-static char def[CORE_N];      /* the launcher's core, "" when it cannot be told */
+static char def[CORE_N];      /* the platform's core */
 static char cur[CORE_N];      /* the one the game runs on */
 static char ext[16];          /* the extension the offer is for */
 
@@ -251,8 +248,7 @@ static bool sevenzip_inner(const char *path, char *out, size_t size)
     return found && *out;
 }
 
-/* GLO's choice of extension and cores; none offered when the launcher's
- * core is known and is not among them */
+/* None offered when the platform's core is not among them */
 static void offer_cores(void)
 {
     char arch[16] = "";
@@ -416,9 +412,9 @@ void gamemenu_create(lv_obj_t *scr)
     lv_obj_set_hidden(panel, true);
 }
 
-bool gamemenu_open(const char *title, const char *path, const char *launch, bool cover)
+bool gamemenu_open(const char *title, const char *path, bool cover)
 {
-    ra = launch && game_rom(path, rom, sizeof rom) && game_default_core(launch, def, sizeof def);
+    ra = game_rom(path, rom, sizeof rom) && game_default_core(path, def, sizeof def);
     has_cover = cover;
     if (!ra && !has_cover) return false;
     snprintf(heading, sizeof heading, "%s", title);

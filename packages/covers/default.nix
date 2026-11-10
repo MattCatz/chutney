@@ -25,8 +25,8 @@ stdenv.mkDerivation {
       -DS6_BIN=\"${s6}/bin\" -DCORES_DIR=\"${deps}/lib/retroarch/cores\" \
       -DCORE_INFO_DIR=\"${deps}/share/retroarch/cores\" -DSEVENZIP=\"${deps}/bin/7z\" \
       -DRETROARCH_APP=\"${onion}/share/chutney/launch/App/RetroArch/launch.sh\" \
-      -DSCRAPER=\"$out/bin/scraper\" \
-      -o covers covers.c game.c gamemenu.c kb.c settings.c tweaks.c wifi.c $($PKG_CONFIG --cflags --libs lvgl libpng libcjson) -lm -pthread
+      -DSCRAPER=\"$out/bin/scraper\" -DPLATFORMS=\"${platforms}\" \
+      -o covers covers.c game.c gamemenu.c kb.c plat.c settings.c tweaks.c wifi.c $($PKG_CONFIG --cflags --libs lvgl libpng libcjson) -lm -pthread
 
     # rcheevos' own warnings are not ours
     for f in ${rc}/src/rhash/{hash,hash_rom,hash_disc,hash_zip,cdreader}.c ${rc}/src/rc_compat.c ${lrc}/utils/md5.c; do
@@ -34,8 +34,8 @@ stdenv.mkDerivation {
     done
     $CC -O2 -Wall -Wextra -Wno-missing-field-initializers -std=gnu11 \
       -DSEVENZIP=\"${deps}/bin/7z\" -DCA_BUNDLE=\"${cacert}/etc/ssl/certs/ca-bundle.crt\" \
-      -DRC_HASH_NO_ENCRYPTED -I${rc}/include -I${lrc}/include \
-      -o scraper scraper.c *.o $($PKG_CONFIG --cflags --libs libcjson libcurl)
+      -DRC_HASH_NO_ENCRYPTED -DPLATFORMS=\"${platforms}\" -I${rc}/include -I${lrc}/include \
+      -o scraper scraper.c plat.c *.o $($PKG_CONFIG --cflags --libs libcjson libcurl)
   '';
   installPhase = ''
     install -D -m 755 covers $out/bin/covers

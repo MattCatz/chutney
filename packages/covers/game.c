@@ -8,10 +8,8 @@
  * its program as a child and s6 signals run alone. osd tells a game from an
  * app by the command on the card. A game brought down by a signal was
  * stopped by s6, and covers --ended leaves covers as it is. */
- * a process group of its own, recorded in ./pgid for the finish, since
- * launch.sh runs RetroArch as a child and s6 signals run alone; the
- * then the Emu launch script, or RetroArch with the game's core override.
 #include "game.h"
+#include "plat.h"
 
 #include <cjson/cJSON.h>
 #include <ctype.h>
@@ -32,10 +30,6 @@
 #include <unistd.h>
 
 #define ROMS        "/mnt/SDCARD/Roms"
-#define EMU_DIR     "/mnt/SDCARD/Emu"
-/* The profile's, not one package's: launchers come from several (onion,
- * miyoo64), and a path to it survives a profile switch in recentlist.json */
-#define LAUNCH_DIR  "/nix/profile/share/chutney/launch"
 #define SYSDIR      "/mnt/SDCARD/.tmp_update"
 #define CONFIG      SYSDIR "/config/"
 #define CMD_CARD    SYSDIR "/cmd_to_run.sh"
@@ -99,61 +93,26 @@ static void put(const char *path, const char *text)
     fclose(f);
 }
 
-/* The Emu config whose rompath is dir: the store's copy of its launch
- * script, and its extlist when ext is not NULL ("" when it has none) */
-static bool emu_config(const char *dir, char *out, size_t size, char *ext, size_t esize)
+static const plat_t *plat_in(const char *dir)
 {
-    char want[PATH_MAX], path[PATH_MAX], have[PATH_MAX];
-    struct dirent *e;
-    DIR *d;
-    bool found = false;
-
-    if (!realpath(dir, want) || !(d = opendir(EMU_DIR))) return false;
-    while (!found && (e = readdir(d))) {
-        char *text;
-        cJSON *root;
-        const cJSON *rom, *launch, *list;
-        if (e->d_name[0] == '.') continue;
-        snprintf(path, sizeof path, EMU_DIR "/%s/config.json", e->d_name);
-        if (!(text = slurp(path))) continue;
-        root = cJSON_Parse(text);
-        free(text);
-        rom = cJSON_GetObjectItemCaseSensitive(root, "rompath");
-        launch = cJSON_GetObjectItemCaseSensitive(root, "launch");
-        list = cJSON_GetObjectItemCaseSensitive(root, "extlist");
-        if (cJSON_IsString(rom) && cJSON_IsString(launch)) {
-            snprintf(path, sizeof path, EMU_DIR "/%s/%s", e->d_name, rom->valuestring);
-            if (realpath(path, have) && !strcmp(have, want)) {
-                snprintf(out, size, LAUNCH_DIR "/Emu/%s/%s", e->d_name, launch->valuestring);
-                if (ext) snprintf(ext, esize, "%s", cJSON_IsString(list) ? list->valuestring : "");
-                found = true;
-            }
-        }
-        cJSON_Delete(root);
-    }
-    closedir(d);
-    return found;
+    const char *slash = strrchr(dir, '/');
+    return plat_find(slash ? slash + 1 : dir);
 }
 
-bool game_emu_launch(const char *dir, char *out, size_t size)
+/* A port's game: ROMS/PORTS/<name>, no file on the card */
+static const plat_port_t *port_of(const char *rom)
 {
-    return emu_config(dir, out, size, NULL, 0);
-}
-
-static bool in_list(const char *list, const char *x)
-{
-    size_t n = strlen(x);
-    for (const char *p = list; *p; p += strcspn(p, "|"), p += *p == '|')
-        if (strcspn(p, "|") == n && !strncasecmp(p, x, n)) return true;
-    return false;
+    const char *pre = ROMS "/" PORTS_DIR "/";
+    if (strncmp(rom, pre, strlen(pre)) || strchr(rom + strlen(pre), '/')) return NULL;
+    return plat_port(rom + strlen(pre));
 }
 
 /* A folder's ROM: its .m3u, else its .cue, else the first file its
  * platform takes */
- * .bin tracks MainUI hides), else the first file the extlist takes */
 bool game_rom(const char *path, char *out, size_t size)
 {
-    char dir[PATH_MAX], launch[PATH_MAX], list[512], best[NAME_MAX + 1] = "";
+    char dir[PATH_MAX], best[NAME_MAX + 1] = "";
+    const plat_t *plat;
     struct dirent **ents;
     struct stat st;
     int rank = 3, n;
@@ -163,11 +122,11 @@ bool game_rom(const char *path, char *out, size_t size)
     if (stat(path, &st) || !S_ISDIR(st.st_mode)) return true;
     if (!slash) return false;
     snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
-    if (!emu_config(dir, launch, sizeof launch, list, sizeof list)) return false;
+    if (!(plat = plat_in(dir))) return false;
     if ((n = scandir(path, &ents, NULL, alphasort)) < 0) return false;
     for (int i = 0; i < n; i++) {
         const char *name = ents[i]->d_name, *dot = strrchr(name, '.');
-        int r = !dot || name[0] == '.' || !in_list(list, dot + 1) ? 3
+        int r = !dot || name[0] == '.' || !plat_takes(plat, dot + 1) ? 3
               : !strcasecmp(dot, ".m3u") ? 0 : !strcasecmp(dot, ".cue") ? 1 : 2;
         if (r < rank) {
             rank = r;
@@ -218,7 +177,7 @@ static bool rom_of(const char *name, char *out, size_t size)
         }
     }
     out[n] = 0;
-    return !strstr(out, "/../") && exists(out);
+    return !strstr(out, "/../") && (exists(out) || port_of(out));
 }
 
 bool game_path(const char *name, char *out, size_t size)
@@ -279,42 +238,17 @@ bool game_start(const char *name)
 
 /* ---- covers --run ---- */
 
-/* RetroArch's, as Onion's is_retroarch_launcher: the script names a core */
-static bool retroarch_script(const char *script)
+bool game_default_core(const char *path, char *core, size_t size)
 {
-    char *text = slurp(script);
-    bool ra = text && strstr(text, "retroarch/cores");
-    free(text);
-    return ra;
-}
-
-/* GBA's launcher picks its core in shell (default_core=gpsp, then
- * ${default_core}_libretro.so), so default_core= comes first, as in GLO */
-bool game_default_core(const char *script, char *core, size_t size)
-{
-    char *text = slurp(script), *p;
-    size_t n;
-    if (!text || !strstr(text, "retroarch/cores")) {
-        free(text);
-        return false;
-    }
-    *core = 0;
-    if ((p = strstr(text, "default_core="))) {
-        p += strlen("default_core=");
-        p += strspn(p, "\"'");
-        n = strcspn(p, "\"' \t\n;");
-        snprintf(core, size, "%.*s_libretro", (int)n, p);
-    } else {
-        for (p = text; (p = strstr(p, "/lib/retroarch/cores/")); ) {
-            p += strlen("/lib/retroarch/cores/");
-            n = strcspn(p, "/\" \t\n");
-            if (n > 3 && !strncmp(p + n - 3, ".so", 3) && !memchr(p, '$', n)) {
-                snprintf(core, size, "%.*s", (int)n - 3, p);
-                break;
-            }
-        }
-    }
-    free(text);
+    char dir[PATH_MAX];
+    const plat_t *plat;
+    const char *base, *slash = strrchr(path, '/');
+    if (!slash) return false;
+    snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
+    if (!(plat = plat_in(dir))) return false;
+    base = strrchr(plat->core, '/');
+    base = base ? base + 1 : plat->core;
+    snprintf(core, size, "%.*s", (int)(strlen(base) > 3 ? strlen(base) - 3 : strlen(base)), base);   /* less .so */
     return true;
 }
 
@@ -397,23 +331,24 @@ bool game_set_core(const char *rom, const char *core)
     return true;
 }
 
-/* The core override's .so, when it is in the store */
-static bool core_override(const char *path, char *core, size_t size)
+/* The core override's .so in place of core, when it is in the store */
+static void core_override(const char *path, char *core, size_t size)
 {
-    char rom[PATH_MAX], name[NAME_MAX + 1];
-    if (!game_rom(path, rom, sizeof rom)) return false;
+    char rom[PATH_MAX], name[NAME_MAX + 1], so[PATH_MAX];
+    if (!game_rom(path, rom, sizeof rom)) return;
     game_core(rom, name, sizeof name);
-    if (!*name) return false;
-    snprintf(core, size, CORES_DIR "/%s.so", name);
-    return exists(core);
+    if (!*name) return;
+    snprintf(so, sizeof so, CORES_DIR "/%s.so", name);
+    if (exists(so)) snprintf(core, size, "%s", so);
 }
 
 int game_run(const char *name)
 {
-    char rom[PATH_MAX], content[PATH_MAX], dir[PATH_MAX], script[PATH_MAX], core[PATH_MAX], cmd[3 * PATH_MAX], tz[64];
+    char rom[PATH_MAX], content[PATH_MAX] = "", dir[PATH_MAX], core[PATH_MAX], cmd[3 * PATH_MAX], tz[64];
     char *sshd[] = { "/bin/s6-rc", "-b", "-d", "change", "sshd", NULL };
     char *play[] = { "playActivity", "start", rom, NULL };
-    bool ra_core;
+    const plat_port_t *port = NULL;
+    const plat_t *plat = NULL;
     FILE *f;
 
     bool app = !strncmp(name, "%2F", 3);
@@ -423,19 +358,17 @@ int game_run(const char *name)
         return 1;
     }
     snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(rom, '/') - rom), rom);
-    if (app) {
-        snprintf(script, sizeof script, "%s", rom);
-    } else if (!game_emu_launch(dir, script, sizeof script)) {
-        fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", dir);
+    if (!app && !(port = port_of(rom)) && !(plat = plat_in(dir))) {
+        fprintf(stderr, "covers: %s: no platform in " PLATFORMS " for it\n", dir);
         return 1;
     }
-    /* what the emulator opens: a folder's .m3u or .cue; play time stays on rom, as the finish names it */
-    if (app) {
-        snprintf(content, sizeof content, "%s", rom);
-    } else if (!game_rom(rom, content, sizeof content)) {
-        fprintf(stderr, "covers: %s: nothing in it the emulator takes\n", rom);
+    /* what the core opens: a folder's .m3u or .cue; play time stays on rom, as the finish names it */
+    if (plat && !game_rom(rom, content, sizeof content)) {
+        fprintf(stderr, "covers: %s: nothing in it the core takes\n", rom);
         return 1;
     }
+    if (!app) snprintf(core, sizeof core, "%s", port ? port->core : plat->core);
+    if (plat) core_override(rom, core, sizeof core);
 
     if (getpgrp() != getpid()) setpgid(0, 0);
     if ((f = fopen("pgid", "w"))) {
@@ -443,10 +376,9 @@ int game_run(const char *name)
         fclose(f);
     }
 
-    ra_core = !app && retroarch_script(script) && core_override(rom, core, sizeof core);
-    if (ra_core) snprintf(cmd, sizeof cmd, "retroarch -v -L \"%s\" \"%s\"\n", core, content);
-    else if (app) snprintf(cmd, sizeof cmd, "\"%s\"\n", script);
-    else snprintf(cmd, sizeof cmd, "\"%s\" \"%s\"\n", script, content);
+    if (app) snprintf(cmd, sizeof cmd, "\"%s\"\n", rom);
+    else if (port) snprintf(cmd, sizeof cmd, "retroarch -v -L \"%s\"\n", core);
+    else snprintf(cmd, sizeof cmd, "retroarch -v -L \"%s\" \"%s\"\n", core, content);
     put(CMD_CARD, cmd);
 
     if (!app) {
@@ -471,14 +403,14 @@ int game_run(const char *name)
     if (chdir(RA_HOME)) fprintf(stderr, "covers: %s: %s\n", RA_HOME, strerror(errno));
     fprintf(stderr, "covers: playing %s", cmd);
 
-    if (ra_core) {
-        char *argv[] = { "retroarch", "-v", "-L", core, content, NULL };
-        execvp(argv[0], argv);
-    } else {
-        char *argv[] = { "/bin/sh", script, app ? NULL : content, NULL };
+    if (app) {
+        char *argv[] = { "/bin/sh", rom, NULL };
         execv(argv[0], argv);
+    } else {
+        char *argv[] = { "retroarch", "-v", "-L", core, port ? NULL : content, NULL };
+        execvp(argv[0], argv);
     }
-    fprintf(stderr, "covers: %s: %s\n", script, strerror(errno));
+    fprintf(stderr, "covers: %s: %s\n", app ? rom : "retroarch", strerror(errno));
     return 1;
 }
 

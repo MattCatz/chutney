@@ -1,11 +1,12 @@
 /* scraper: a cover for each game covers lists without one, found by hash.
  * A ROM in a .zip or .7z is hashed out of it, but for the arcade and DOS,
  * whose RetroAchievements hashes are of the archive.
- * RetroAchievements hash (rcheevos' rc_hash, for the console its platform
- * folder names). A ROM in a .zip or .7z is hashed out of it (7z), but for
- *     "retroachievements": { "apikey": "" } }
  *
  * stdout, a line each, for covers' Scrape covers page:
+ *   import N              the entries of Import/, then one per entry:
+ *   imported PLATFORM/NAME   moved in as NAME
+ *   unknown NAME          moved to Import/unknown/
+ *   importerror NAME      left where it was
  *   skipped N             the games with a cover already
  *   total N               the games without one
  *   S PLATFORM/NAME       then one per game, S screenscraper,
@@ -18,6 +19,7 @@
  *
  * usage: scraper [--invalidate] [ROOT]   (default /mnt/SDCARD/Roms) */
 #include "library.h"
+#include "plat.h"
 
 #include <cjson/cJSON.h>
 #include <curl/curl.h>
@@ -41,6 +43,7 @@
 #include <unistd.h>
 
 #define ROMS       "/mnt/SDCARD/Roms"
+#define IMPORT_DIR "Import"   /* beside ROOT */
 #define USER_AGENT "chutney-scraper/1.0"
 #define MAX_ROM    (64 << 20)   /* an archive's ROM, read whole into memory */
 #define MAX_BODY   (16 << 20)
@@ -65,6 +68,14 @@ typedef struct {
     size_t size;
 } rom_t;
 
+/* What a lookup knew of a game, for an import */
+typedef struct {
+    bool known, failed;      /* failed: a lookup could not be made, so the next run may know it */
+    int ss_sys, ss_parent;   /* ScreenScraper's system and its parent; 0: none */
+    uint32_t ra_console;
+    char name[256];          /* the database's, "" when it gave none */
+} ident_t;
+
 typedef struct {
     char *plat, *name, *stem;
     char *rom;   /* the file it is hashed by, under the platform: name, or a folder's disc; NULL: none */
@@ -87,73 +98,12 @@ static struct {
     char *apikey;
 } ra;
 
-/* Onion's platform folders */
-static const struct { const char *dir; uint32_t console; } consoles[] = {
-    { "AMIGA", RC_CONSOLE_AMIGA },
-    { "ARCADE", RC_CONSOLE_ARCADE }, { "ADVMAME", RC_CONSOLE_ARCADE }, { "CPS1", RC_CONSOLE_ARCADE },
-    { "CPS2", RC_CONSOLE_ARCADE }, { "CPS3", RC_CONSOLE_ARCADE }, { "FBA2012", RC_CONSOLE_ARCADE },
-    { "FBALPHA", RC_CONSOLE_ARCADE }, { "FBNEO", RC_CONSOLE_ARCADE }, { "MAME2000", RC_CONSOLE_ARCADE },
-    { "MAME2003", RC_CONSOLE_ARCADE }, { "MBA", RC_CONSOLE_ARCADE }, { "NEOGEO", RC_CONSOLE_ARCADE },
-    { "ARDUBOY", RC_CONSOLE_ARDUBOY },
-    { "ATARI", RC_CONSOLE_ATARI_2600 },
-    { "ATARIST", RC_CONSOLE_ATARI_ST },
-    { "COLECO", RC_CONSOLE_COLECOVISION },
-    { "COMMODORE", RC_CONSOLE_COMMODORE_64 },
-    { "CPC", RC_CONSOLE_AMSTRAD_PC },
-    { "DOS", RC_CONSOLE_MS_DOS },
-    { "FAIRCHILD", RC_CONSOLE_FAIRCHILD_CHANNEL_F },
-    { "FC", RC_CONSOLE_NINTENDO },
-    { "FDS", RC_CONSOLE_FAMICOM_DISK_SYSTEM },
-    { "FIFTYTWOHUNDRED", RC_CONSOLE_ATARI_5200 },
-    { "GB", RC_CONSOLE_GAMEBOY }, { "SGB", RC_CONSOLE_GAMEBOY },
-    { "GBA", RC_CONSOLE_GAMEBOY_ADVANCE },
-    { "GBC", RC_CONSOLE_GAMEBOY_COLOR },
-    { "GG", RC_CONSOLE_GAME_GEAR },
-    { "GW", RC_CONSOLE_GAME_AND_WATCH },
-    { "INTELLIVISION", RC_CONSOLE_INTELLIVISION },
-    { "JAGUAR", RC_CONSOLE_ATARI_JAGUAR },
-    { "LYNX", RC_CONSOLE_ATARI_LYNX },
-    { "MD", RC_CONSOLE_MEGA_DRIVE }, { "MDHACKS", RC_CONSOLE_MEGA_DRIVE },
-    { "MEGADUCK", RC_CONSOLE_MEGADUCK },
-    { "MS", RC_CONSOLE_MASTER_SYSTEM },
-    { "MSX", RC_CONSOLE_MSX },
-    { "NDS", RC_CONSOLE_NINTENDO_DS },
-    { "NEOCD", RC_CONSOLE_NEO_GEO_CD },
-    { "NGP", RC_CONSOLE_NEOGEO_POCKET },
-    { "ODYSSEY", RC_CONSOLE_MAGNAVOX_ODYSSEY2 }, { "VIDEOPAC", RC_CONSOLE_MAGNAVOX_ODYSSEY2 },
-    { "PANASONIC", RC_CONSOLE_3DO },
-    { "PCE", RC_CONSOLE_PC_ENGINE }, { "SGFX", RC_CONSOLE_PC_ENGINE },
-    { "PCECD", RC_CONSOLE_PC_ENGINE_CD },
-    { "PCEIGHTYEIGHT", RC_CONSOLE_PC8800 },
-    { "PCFX", RC_CONSOLE_PCFX },
-    { "PCNINETYEIGHT", RC_CONSOLE_PC9800 },
-    { "POKE", RC_CONSOLE_POKEMON_MINI },
-    { "PS", RC_CONSOLE_PLAYSTATION },
-    { "SATELLAVIEW", RC_CONSOLE_SUPER_NINTENDO }, { "SUFAMI", RC_CONSOLE_SUPER_NINTENDO },
-    { "SEGACD", RC_CONSOLE_SEGA_CD },
-    { "SEGASGONE", RC_CONSOLE_SG1000 },
-    { "SEVENTYEIGHTHUNDRED", RC_CONSOLE_ATARI_7800 },
-    { "SFC", RC_CONSOLE_SUPER_NINTENDO },
-    { "SUPERVISION", RC_CONSOLE_SUPERVISION },
-    { "THIRTYTWOX", RC_CONSOLE_SEGA_32X },
-    { "THOMSON", RC_CONSOLE_THOMSONTO8 },
-    { "TIC", RC_CONSOLE_TIC80 },
-    { "UZEBOX", RC_CONSOLE_UZEBOX },
-    { "VB", RC_CONSOLE_VIRTUAL_BOY },
-    { "VECTREX", RC_CONSOLE_VECTREX },
-    { "VIC20", RC_CONSOLE_VIC20 },
-    { "WS", RC_CONSOLE_WONDERSWAN },
-    { "X68000", RC_CONSOLE_X68K },
-    { "XONE", RC_CONSOLE_SHARPX1 },
-    { "ZXEIGHTYONE", RC_CONSOLE_ZX81 },
-    { "ZXS", RC_CONSOLE_ZX_SPECTRUM },
-};
+static bool unpack_all = true;   /* "import": { "extract" }: false keeps an archive its emulator takes */
 
 static uint32_t console_of(const char *plat)
 {
-    for (size_t i = 0; i < sizeof consoles / sizeof *consoles; i++)
-        if (!strcasecmp(plat, consoles[i].dir)) return consoles[i].console;
-    return RC_CONSOLE_UNKNOWN;
+    const plat_t *p = plat_find(plat);
+    return p ? p->ra : RC_CONSOLE_UNKNOWN;
 }
 
 static void on_signal(int sig)
@@ -213,6 +163,8 @@ static void load_config(void)
 
     ra.apikey = field(r, "apikey");
     ra.on = ra.apikey != NULL;
+    e = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "import"), "extract");
+    if (cJSON_IsBool(e)) unpack_all = cJSON_IsTrue(e);
     cJSON_Delete(root);
 }
 
@@ -398,7 +350,36 @@ static int ss_rank(const cJSON *m)
     return ss.nregions;
 }
 
-static int ss_lookup(const char *md5, buf_t *art)
+static int num(const cJSON *v)
+{
+    return cJSON_IsNumber(v) ? v->valueint : cJSON_IsString(v) ? atoi(v->valuestring) : 0;
+}
+
+/* The ROM's No-Intro name, its file's less its extension; else the game's
+ * name in the first region of the preference that has one */
+static void ss_name(const cJSON *jeu, char *out, size_t size)
+{
+    const cJSON *f = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(jeu, "rom"), "romfilename"),
+                *n, *best = NULL;
+    int best_rank = INT_MAX;
+    if (cJSON_IsString(f) && *f->valuestring) {
+        char *dot;
+        snprintf(out, size, "%s", f->valuestring);
+        if ((dot = strrchr(out, '.')) && dot != out) *dot = 0;
+        return;
+    }
+    cJSON_ArrayForEach(n, cJSON_GetObjectItemCaseSensitive(jeu, "noms")) {
+        if (!cJSON_IsString(cJSON_GetObjectItemCaseSensitive(n, "text"))) continue;
+        if (ss_rank(n) < best_rank) {
+            best = n;
+            best_rank = ss_rank(n);
+        }
+    }
+    if (best) snprintf(out, size, "%s", cJSON_GetObjectItemCaseSensitive(best, "text")->valuestring);
+}
+
+/* id, when not NULL, gets the game's system and name when it is known */
+static int ss_lookup(const char *md5, buf_t *art, ident_t *id)
 {
     char url[1024], *p[5];
     const char *v[5] = { ss.devid, ss.devpassword, ss.softname, ss.user, ss.password };
@@ -428,10 +409,16 @@ static int ss_lookup(const char *md5, buf_t *art)
         refuse(&ss.on, "ScreenScraper", why);
     } else if (code == 200) {
         cJSON *root = cJSON_Parse(body.data);
-        const cJSON *medias = cJSON_GetObjectItemCaseSensitive(
-            cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "response"), "jeu"), "medias");
+        const cJSON *jeu = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "response"), "jeu"),
+                    *medias = cJSON_GetObjectItemCaseSensitive(jeu, "medias"),
+                    *sys = cJSON_GetObjectItemCaseSensitive(jeu, "systeme");
         const cJSON *m, *best = NULL;
         int best_rank = INT_MAX;
+        if (id && jeu) {
+            id->ss_sys = num(cJSON_GetObjectItemCaseSensitive(sys, "id"));
+            id->ss_parent = num(cJSON_GetObjectItemCaseSensitive(sys, "parentid"));
+            ss_name(jeu, id->name, sizeof id->name);
+        }
         cJSON_ArrayForEach(m, medias) {
             const cJSON *t = cJSON_GetObjectItemCaseSensitive(m, "type");
             if (!cJSON_IsString(t) || strcmp(t->valuestring, "box-2D")) continue;
@@ -473,13 +460,14 @@ static long ra_get(const char *url, const char *post, buf_t *body)
     return code;
 }
 
-static int ra_lookup(const char *hash, buf_t *art)
+/* info, when not NULL, gets the game's console and title when it is known */
+static int ra_lookup(const char *hash, buf_t *art, ident_t *info)
 {
     char url[512], post[64], *key;
     buf_t body = { 0 };
     cJSON *root = NULL;
     const cJSON *v;
-    int result = ERROR, id;
+    int result = ERROR, gid;
     long code;
 
     snprintf(post, sizeof post, "r=gameid&m=%s", hash);
@@ -493,14 +481,14 @@ static int ra_lookup(const char *hash, buf_t *art)
         fprintf(stderr, "scraper: RetroAchievements gameid: %.200s\n", body.data ? body.data : "");
         goto out;
     }
-    if (!(id = v->valueint)) {
+    if (!(gid = v->valueint)) {
         result = NONE;
         goto out;
     }
     cJSON_Delete(root);
 
     key = curl_easy_escape(curl, ra.apikey, 0);
-    snprintf(url, sizeof url, RA_HOST "/API/API_GetGame.php?i=%d&y=%s", id, key);
+    snprintf(url, sizeof url, RA_HOST "/API/API_GetGame.php?i=%d&y=%s", gid, key);
     curl_free(key);
     code = ra_get(url, NULL, &body);
     if (code == 401 || code == 403) {
@@ -511,8 +499,13 @@ static int ra_lookup(const char *hash, buf_t *art)
     root = code == 200 ? cJSON_Parse(body.data) : NULL;
     v = cJSON_GetObjectItemCaseSensitive(root, "ImageBoxArt");
     if (!root) {
-        fprintf(stderr, "scraper: RetroAchievements game %d: HTTP %ld\n", id, code);
+        fprintf(stderr, "scraper: RetroAchievements game %d: HTTP %ld\n", gid, code);
         goto out;
+    }
+    if (info) {
+        const cJSON *t = cJSON_GetObjectItemCaseSensitive(root, "Title");
+        info->ra_console = num(cJSON_GetObjectItemCaseSensitive(root, "ConsoleID"));
+        if (cJSON_IsString(t)) snprintf(info->name, sizeof info->name, "%s", t->valuestring);
     }
     if (!cJSON_IsString(v) || *v->valuestring != '/' || !strcmp(v->valuestring, RA_NO_ART)) {
         result = NOART;
@@ -671,7 +664,7 @@ static const char *scrape(const char *root, const game_t *g, char used[33])
         md5_target(path, target, sizeof target);
         bool hashed = md5_of(rom.data || !strcmp(target, path) ? &rom : &track, md5);
         if (hashed) memcpy(used, md5, 33);
-        int r = hashed ? ss_lookup(md5, &art) : ERROR;
+        int r = hashed ? ss_lookup(md5, &art, NULL) : ERROR;
         if (r == FOUND) got = "screenscraper";
         noart |= r == NOART;
         err |= r == ERROR;
@@ -681,7 +674,7 @@ static const char *scrape(const char *root, const game_t *g, char used[33])
         rc_hash_initialize_iterator(&it, path, rom.data, rom.size);
         bool hashed = rc_hash_generate(hash, console, &it);
         if (hashed) memcpy(used, hash, 33);
-        int r = hashed ? ra_lookup(hash, &art) : ERROR;
+        int r = hashed ? ra_lookup(hash, &art, NULL) : ERROR;
         rc_hash_destroy_iterator(&it);
         if (r == FOUND) got = "retroachievements";
         noart |= r == NOART;
@@ -716,7 +709,8 @@ static int library(const char *root, game_t **out)
         struct stat st;
         const char *plat = plats[i]->d_name;
         snprintf(dir, sizeof dir, "%s/%s", root, plat);
-        int ne = plat[0] == '.' || stat(dir, &st) || !S_ISDIR(st.st_mode) ? -1 : scandir(dir, &ents, NULL, by_name);
+        int ne = plat[0] == '.' || !strcasecmp(plat, PORTS_DIR) || stat(dir, &st) || !S_ISDIR(st.st_mode)
+                 ? -1 : scandir(dir, &ents, NULL, by_name);
         for (int j = 0; j < ne; j++) {
             const char *name = ents[j]->d_name;
             snprintf(p, sizeof p, "%s/%s", dir, name);
@@ -738,6 +732,352 @@ static int library(const char *root, game_t **out)
     free(plats);
     *out = list;
     return n;
+}
+
+/* ---- importing: IMPORT_DIR's files and folders into their platforms ---- */
+
+static bool by_hand(uint32_t console)
+{
+    return console == RC_CONSOLE_ARCADE || console == RC_CONSOLE_MS_DOS;
+}
+
+static bool has_ss(const plat_t *p, int sys)
+{
+    for (int i = 0; i < p->nss; i++)
+        if (p->ss[i] == sys) return true;
+    return false;
+}
+
+/* The folder for ScreenScraper's system (else its parent's) or for
+ * RetroAchievements' console, never an alias's; NULL: none */
+static const char *folder_for(int sys, int parent, uint32_t console)
+{
+    int want[2] = { sys, parent }, n;
+    const plat_t *all = plat_all(&n);
+    for (int pass = 0; pass < (console ? 1 : 2); pass++) {
+        if (!console && !want[pass]) continue;
+        for (int i = 0; i < n; i++)
+            if (!by_hand(all[i].ra) && (console ? all[i].ra == console && !all[i].alias : has_ss(&all[i], want[pass])))
+                return all[i].dir;
+    }
+    return NULL;
+}
+
+/* The one platform that takes the extension (with its dot), for a game no
+ * database knows; NULL when none or several do, or it is one many
+ * platforms use */
+static const char *by_extension(const char *ext)
+{
+    static const char *generic[] = { "", ".bin", ".rom", ".img", ".iso", ".chd", ".cue", ".m3u", ".dsk", ".tap",
+                                     ".zip", ".7z", ".ccd", ".toc", ".mdf", ".cbn", ".exe", ".com", ".bat", ".hdf" };
+    const char *plat = NULL;
+    int n;
+    const plat_t *all = plat_all(&n);
+    for (size_t i = 0; i < sizeof generic / sizeof *generic; i++)
+        if (!strcasecmp(ext, generic[i])) return NULL;
+    for (int i = 0; i < n; i++) {
+        if (!plat_takes(&all[i], ext + 1) || by_hand(all[i].ra)) continue;
+        if (plat) return NULL;
+        plat = all[i].dir;
+    }
+    return plat;
+}
+
+static void rm_rf(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st)) return;
+    if (S_ISDIR(st.st_mode)) {
+        struct dirent *e;
+        DIR *d = opendir(path);
+        while (d && (e = readdir(d))) {
+            char p[PATH_MAX];
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            snprintf(p, sizeof p, "%s/%s", path, e->d_name);
+            rm_rf(p);
+        }
+        if (d) closedir(d);
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+/* The archive's files into dir, through 7z; a stop kills it */
+static bool unpack(const char *archive, const char *dir)
+{
+    char out[PATH_MAX + 2];
+    char *argv[] = { SEVENZIP, "x", "-y", "-bd", out, "--", (char *)archive, NULL };
+    posix_spawn_file_actions_t fa;
+    pid_t pid, r;
+    int st;
+    snprintf(out, sizeof out, "-o%s", dir);
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);   /* a password prompt fails */
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);   /* stdout is covers' */
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    if (posix_spawn(&pid, argv[0], &fa, NULL, argv, environ)) {
+        fprintf(stderr, "scraper: %s: %s\n", SEVENZIP, strerror(errno));
+        posix_spawn_file_actions_destroy(&fa);
+        return false;
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    while ((r = waitpid(pid, &st, WNOHANG)) == 0 || (r < 0 && errno == EINTR)) {
+        if (stop) kill(pid, SIGKILL);
+        usleep(100000);
+    }
+    return r == pid && WIFEXITED(st) && !WEXITSTATUS(st);
+}
+
+/* dir's entries but dotfiles and __MACOSX: their count, the first's name
+ * and whether it is a folder */
+static int visible(const char *dir, char *one, size_t size, bool *is_dir)
+{
+    struct dirent *e;
+    DIR *d = opendir(dir);
+    int n = 0;
+    while (d && (e = readdir(d))) {
+        char p[PATH_MAX];
+        struct stat st;
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "__MACOSX")) continue;
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        if (stat(p, &st)) continue;
+        if (!n++) {
+            snprintf(one, size, "%s", e->d_name);
+            *is_dir = S_ISDIR(st.st_mode);
+        }
+    }
+    if (d) closedir(d);
+    return n;
+}
+
+/* An unpacked archive's game: down through folders that hold only a folder,
+ * to a lone file (single) or a folder of them (content) */
+static void unpacked(char *content, size_t size, char *single, size_t ssize)
+{
+    for (int depth = 0; depth < 8; depth++) {
+        char one[256];
+        bool is_dir = false;
+        if (visible(content, one, sizeof one, &is_dir) != 1) return;
+        if (!is_dir) {
+            snprintf(single, ssize, "%s/%s", content, one);
+            return;
+        }
+        size_t n = strlen(content);
+        snprintf(content + n, size - n, "/%s", one);
+    }
+}
+
+/* The game's platform folder by its database entry, from ScreenScraper by
+ * MD5, else RetroAchievements by each hash its extension allows; NULL when
+ * neither knows it or it has no folder (id->known tells which) */
+static const char *identify(const char *path, ident_t *id, buf_t *art, bool *got_art, char used[33])
+{
+    char target[PATH_MAX], md5[33], hash[33], tried[12][33];
+    const char *plat;
+    int ntried = 0;
+    memset(id, 0, sizeof *id);
+    *used = 0;
+    *got_art = false;
+    if (ss.on && !stop) {
+        rom_t track = { .path = target };
+        md5_target(path, target, sizeof target);
+        int r = ERROR;
+        if (md5_of(&track, md5)) {
+            memcpy(used, md5, 33);
+            r = ss_lookup(md5, art, id);
+        }
+        id->failed |= r == ERROR;
+        if ((r == FOUND || r == NOART) && !id->ss_sys) {
+            fprintf(stderr, "scraper: ScreenScraper gave no system for it\n");
+        } else if (r == FOUND || r == NOART) {
+            id->known = true;
+            *got_art = r == FOUND;
+            if (!(plat = folder_for(id->ss_sys, id->ss_parent, 0)))
+                fprintf(stderr, "scraper: ScreenScraper's system %d has no platform folder to import to\n", id->ss_sys);
+            return plat;
+        }
+    }
+    if (ra.on && !stop) {
+        rc_hash_iterator_t it;
+        rc_hash_initialize_iterator(&it, path, NULL, 0);
+        while (!stop && ra.on && ntried < 12 && rc_hash_iterate(hash, &it)) {
+            bool again = false;
+            for (int i = 0; i < ntried; i++) again |= !strcmp(tried[i], hash);
+            if (again) continue;
+            memcpy(tried[ntried++], hash, 33);
+            memcpy(used, hash, 33);
+            int r = ra_lookup(hash, art, id);
+            id->failed |= r == ERROR;
+            if (r != FOUND && r != NOART) continue;
+            rc_hash_destroy_iterator(&it);
+            id->known = true;
+            *got_art = r == FOUND;
+            if (!(plat = folder_for(0, 0, id->ra_console)))
+                fprintf(stderr, "scraper: RetroAchievements' console %u has no platform folder to import to\n",
+                        (unsigned)id->ra_console);
+            return plat;
+        }
+        rc_hash_destroy_iterator(&it);
+    }
+    return NULL;
+}
+
+/* A database name as a file name: FAT's forbidden characters out, a colon
+ * a dash; for a folder game, less a trailing (Track N) or (Disc N) */
+static void file_name(const char *db, bool folder, char *out, size_t size)
+{
+    char s[256], *p;
+    size_t n = 0;
+    snprintf(s, sizeof s, "%s", db);
+    while (folder && (p = strrchr(s, '(')) && p > s && p[-1] == ' ' && strchr(p, ')') &&
+           (!strncmp(p, "(Track ", 7) || !strncmp(p, "(Disc ", 6)))
+        p[-1] = 0;
+    for (p = s + strspn(s, " ."); *p && n + 3 < size; p++) {
+        unsigned char c = *p;
+        if (c == ':') {
+            out[n++] = ' ';
+            out[n++] = '-';
+        } else if (c >= 0x20 && !strchr("/\\*?\"<>|", c)) {
+            out[n++] = c;
+        }
+    }
+    while (n && (out[n - 1] == ' ' || out[n - 1] == '.')) n--;
+    out[n] = 0;
+}
+
+/* dir/stem+ext, or with " (2)" and on after the stem when that is taken */
+static void free_path(const char *dir, const char *stem, const char *ext, char *out, size_t size)
+{
+    snprintf(out, size, "%s/%s%s", dir, stem, ext);
+    for (int n = 2; !access(out, F_OK) && n < 100; n++) snprintf(out, size, "%s/%s (%d)%s", dir, stem, n, ext);
+}
+
+/* entry, a file or folder of IMPORT_DIR, into ROOT/<platform>/ under its
+ * database name with its cover; else into IMPORT_DIR/unknown */
+static void import_one(const char *root, const char *idir, const char *entry)
+{
+    char src[PATH_MAX], work[PATH_MAX], content[PATH_MAX], single[PATH_MAX] = "", game[PATH_MAX * 2],
+         dir[PATH_MAX], dest[PATH_MAX * 2], stem[256], name[256] = "", used[33] = "", *disc = NULL, *slash;
+    const char *plat = NULL, *result = "unknown", *ext, *shown = entry;
+    ident_t id = { 0 };
+    buf_t art = { 0 };
+    bool got_art = false, packed, folder, keep;
+    struct stat st;
+
+    snprintf(src, sizeof src, "%s/%s", idir, entry);
+    snprintf(work, sizeof work, "%s/.work", idir);
+    if (stat(src, &st)) return;
+    packed = S_ISREG(st.st_mode) && archive(entry);
+    snprintf(stem, sizeof stem, "%s", entry);
+    if (S_ISREG(st.st_mode) && (slash = strrchr(stem, '.')) && slash != stem) *slash = 0;
+
+    if (packed) {
+        rm_rf(work);
+        snprintf(content, sizeof content, "%s", work);
+        if (mkdir(work, 0755) || !unpack(src, work)) {
+            if (stop) goto out;
+            fprintf(stderr, "scraper: %s: 7z could not extract it\n", entry);
+            goto unknown;
+        }
+        unpacked(content, sizeof content, single, sizeof single);
+    } else if (S_ISDIR(st.st_mode)) {
+        snprintf(content, sizeof content, "%s", src);
+    } else {
+        snprintf(single, sizeof single, "%s", src);
+    }
+    if ((folder = !*single)) {
+        slash = strrchr(content, '/');
+        *slash = 0;
+        disc = disc_in(content, slash + 1);
+        snprintf(game, sizeof game, "%s/%s", content, disc ? disc : "");
+        *slash = '/';
+        if (!disc) {
+            fprintf(stderr, "scraper: %s: no disc in it\n", entry);
+            goto unknown;
+        }
+    } else {
+        snprintf(game, sizeof game, "%s", single);
+    }
+
+    plat = identify(game, &id, &art, &got_art, used);
+    if (stop) goto out;
+    if (!plat && !id.known && id.failed) {
+        fprintf(stderr, "scraper: %s: left for the next run, a lookup failed\n", entry);
+        result = "importerror";
+        goto out;
+    }
+    if (!plat && !id.known && !(plat = by_extension(ext_of(game))))
+        fprintf(stderr, "scraper: %s: found nowhere, and its extension names no one platform\n", entry);
+    if (!plat) goto unknown;
+
+    if (*id.name) file_name(id.name, folder, name, sizeof name);
+    if (!*name) snprintf(name, sizeof name, "%s", stem);
+    snprintf(dir, sizeof dir, "%s/%s", root, plat);
+    mkdir(dir, 0755);
+    keep = packed && !folder && !unpack_all && plat_takes(plat_find(plat), ext_of(entry) + 1);
+    ext = folder ? "" : ext_of(keep ? entry : single);
+    free_path(dir, name, ext, dest, sizeof dest);
+    if (rename(folder ? content : keep ? src : single, dest)) {
+        fprintf(stderr, "scraper: %s: %s\n", dest, strerror(errno));
+        result = "importerror";
+        goto out;
+    }
+    if (packed && !keep) unlink(src);
+    shown = strrchr(dest, '/') + 1;
+    snprintf(stem, sizeof stem, "%s", shown);
+    if (!folder && (slash = strrchr(stem, '.')) && slash != stem) *slash = 0;
+    if (got_art) save(root, &(game_t){ .plat = (char *)plat, .name = (char *)shown, .stem = stem }, &art);
+    result = "imported";
+    goto out;
+
+unknown:
+    plat = NULL;
+    snprintf(dir, sizeof dir, "%s/unknown", idir);
+    mkdir(dir, 0755);
+    free_path(dir, stem, S_ISREG(st.st_mode) ? ext_of(entry) : "", dest, sizeof dest);
+    if (rename(src, dest)) {
+        fprintf(stderr, "scraper: %s: %s\n", dest, strerror(errno));
+        result = "importerror";
+    }
+out:
+    rm_rf(work);
+    if (!stop) {
+        bool in = !strcmp(result, "imported");
+        printf("%s %s%s%s\n", result, in ? plat : "", in ? "/" : "", shown);
+        fprintf(stderr, "%s  %s%s%s\n", in ? "Imported" : !strcmp(result, "unknown") ? "Unknown" : "Error",
+                in ? plat : "", in ? "/" : "", shown);
+        if (*used) fprintf(stderr, "  %s\n", used);
+    }
+    free(disc);
+    free(art.data);
+}
+
+/* IMPORT_DIR, beside ROOT, made when it is missing */
+static void import_all(const char *root)
+{
+    char idir[PATH_MAX], work[PATH_MAX + 8];
+    struct dirent **ents;
+    const char *slash = strrchr(root, '/');
+    int ne, n = 0;
+    snprintf(idir, sizeof idir, "%.*s" IMPORT_DIR, slash ? (int)(slash - root + 1) : 0, root);
+    mkdir(idir, 0755);
+    snprintf(work, sizeof work, "%s/.work", idir);
+    rm_rf(work);   /* a stopped run's */
+    if ((ne = scandir(idir, &ents, NULL, by_name)) < 0) {
+        fprintf(stderr, "scraper: %s: %s\n", idir, strerror(errno));
+        return;
+    }
+    for (int i = 0; i < ne; i++)
+        if (ents[i]->d_name[0] != '.' && strcmp(ents[i]->d_name, "unknown") && !library_skipped(ents[i]->d_name)) n++;
+    printf("import %d\n", n);
+    fprintf(stderr, "%d to import from %s\n", n, idir);
+    for (int i = 0; i < ne; i++) {
+        const char *e = ents[i]->d_name;
+        if (!stop && e[0] != '.' && strcmp(e, "unknown") && !library_skipped(e)) import_one(root, idir, e);
+        free(ents[i]);
+    }
+    free(ents);
 }
 
 static int invalidate(const char *root)
@@ -788,6 +1128,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "Failed: no credentials\n");
         return 2;
     }
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    curl = curl_easy_init();
+    rc_hash_init_error_message_callback(on_hash_error);
+
+    import_all(root);
+    if (stop) {
+        fprintf(stderr, "Stopped\n");
+        return 0;
+    }
     if ((n = library(root, &games)) < 0) {
         printf("fail Cannot read %s\n", root);
         fprintf(stderr, "Failed: cannot read %s\n", root);
@@ -796,10 +1145,6 @@ int main(int argc, char **argv)
     for (int i = 0; i < n; i++) skipped += games[i].covered;
     printf("skipped %d\ntotal %d\n", skipped, n - skipped);
     fprintf(stderr, "%d games to scrape, %d skipped with covers\n", n - skipped, skipped);
-
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-    curl = curl_easy_init();
-    rc_hash_init_error_message_callback(on_hash_error);
 
     for (int i = 0; i < n && !stop; i++) {
         if (games[i].covered) continue;

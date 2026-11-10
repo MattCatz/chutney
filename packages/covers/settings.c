@@ -307,6 +307,8 @@ static void scrape_texts(void);
 static void scrape_page(void);
 static void scrape_stop(void);
 static void scrape_choose(void);
+static bool extract_get(void);
+static void extract_set(bool on);
 static void creds_texts(void);
 static void creds_page(void);
 static void kb_open_cred(int i);
@@ -761,11 +763,11 @@ static void divider(lv_obj_t *parent, int32_t w)
     lv_obj_center(line);
 }
 
-/* ---- Scrape covers: Start, Invalidate all, Credentials and View Log, then the run's counts ---- */
+/* ---- Scrape covers ---- */
 
-#define SCRAPE_ROWS 4                  /* the rows A acts on, then a divider */
-#define SCRAPE_INFO (SCRAPE_ROWS + 1)  /* Progress, Found, Skipped, Not found */
-#define SCRAPE_NOW  (SCRAPE_INFO + 4)  /* the last game, or what went wrong */
+#define SCRAPE_ROWS 5                  /* the rows A acts on, then a divider */
+#define SCRAPE_INFO (SCRAPE_ROWS + 1)  /* Progress, Imported, Found, Skipped, Not found */
+#define SCRAPE_NOW  (SCRAPE_INFO + 5)  /* the last game, or what went wrong */
 #define LOG_TAIL    8192               /* the end of the log the page shows */
 
 enum { SC_IDLE, SC_WAITING, SC_RUNNING, SC_DONE };
@@ -775,6 +777,8 @@ static pid_t scraper = -1;
 static int scrape_fd = -1;    /* its stdout while SC_RUNNING */
 static bool scrape_wifi;      /* Wi-Fi was turned on for the run */
 static int scrape_total, scrape_seen, scrape_found, scrape_skipped, scrape_none;
+static int import_total, import_seen, scrape_imported;
+static bool importing;        /* the run is on Import/ yet: its import line came, its skipped line not */
 static char scrape_buf[1024]; /* a line not yet whole */
 static size_t scrape_len;
 static char scrape_now[160], scrape_fail[160];
@@ -835,11 +839,23 @@ static void scrape_line(const char *l)
 {
     const char *sp = strchr(l, ' '), *name;
     if (!sp) return;
+    if (!strncmp(l, "import ", 7)) {
+        import_total = atoi(sp + 1);
+        importing = import_total > 0;
+        return;
+    }
+    if (!strncmp(l, "imported ", 9) || !strncmp(l, "unknown ", 8) || !strncmp(l, "importerror ", 12)) {
+        import_seen++;
+        scrape_imported += !strncmp(l, "imported ", 9);
+        snprintf(scrape_now, sizeof scrape_now, "%s", sp + 1);
+        return;
+    }
     if (!strncmp(l, "total ", 6)) {
         scrape_total = atoi(sp + 1);
         return;
     }
     if (!strncmp(l, "skipped ", 8)) {
+        importing = false;
         scrape_skipped = atoi(sp + 1);
         return;
     }
@@ -893,19 +909,24 @@ static void scrape_texts(void)
 {
     static const char *status[] = { "", "Waiting for Wi-Fi...", "Scraping...", "Done" };
     char s[64];
-    set_row(0, 1, *scrape_fail ? "Failed" : status[scrape_state]);
-    set_row(1, 1, confirm ? "Are you sure?" : "");
-    set_row(2, 1, LV_SYMBOL_RIGHT);
+    bool in_import = importing && scrape_state == SC_RUNNING;
+    set_row(0, 1, *scrape_fail ? "Failed" : in_import ? "Importing..." : status[scrape_state]);
+    set_row(1, 1, extract_get() ? "On" : "Off");
+    set_row(2, 1, confirm ? "Are you sure?" : "");
     set_row(3, 1, LV_SYMBOL_RIGHT);
-    if (scrape_state >= SC_RUNNING) snprintf(s, sizeof s, "%d of %d", scrape_seen, scrape_total);
+    set_row(4, 1, LV_SYMBOL_RIGHT);
+    if (in_import) snprintf(s, sizeof s, "%d of %d", import_seen, import_total);
+    else if (scrape_state >= SC_RUNNING) snprintf(s, sizeof s, "%d of %d", scrape_seen, scrape_total);
     else *s = 0;
     set_row(SCRAPE_INFO, 1, s);
-    snprintf(s, sizeof s, "%d", scrape_found);
+    snprintf(s, sizeof s, "%d", scrape_imported);
     set_row(SCRAPE_INFO + 1, 1, s);
-    snprintf(s, sizeof s, "%d", scrape_skipped);
+    snprintf(s, sizeof s, "%d", scrape_found);
     set_row(SCRAPE_INFO + 2, 1, s);
-    snprintf(s, sizeof s, "%d", scrape_none);
+    snprintf(s, sizeof s, "%d", scrape_skipped);
     set_row(SCRAPE_INFO + 3, 1, s);
+    snprintf(s, sizeof s, "%d", scrape_none);
+    set_row(SCRAPE_INFO + 4, 1, s);
     char now[176];
     snprintf(now, sizeof now, "> %s", *scrape_fail ? scrape_fail : scrape_now);
     set_row(SCRAPE_NOW, 0, now);
@@ -914,8 +935,8 @@ static void scrape_texts(void)
 
 static void scrape_page(void)
 {
-    static const char *acts[SCRAPE_ROWS] = { "Start", "Invalidate all", "Credentials", "View Log" },
-                      *info[] = { "Progress", "Found", "Skipped", "Not found" };
+    static const char *acts[SCRAPE_ROWS] = { "Start", "Extract archives", "Invalidate all", "Credentials", "View Log" },
+                      *info[] = { "Progress", "Imported", "Found", "Skipped", "Not found" };
     lv_obj_t *now;
     for (int i = 0; i < SCRAPE_ROWS; i++) row_create(acts[i]);
     divider(panel, ROW_W);
@@ -940,6 +961,8 @@ static void scrape_begin(void)
 {
     if (scrape_state == SC_WAITING || scrape_state == SC_RUNNING) return;
     scrape_total = scrape_seen = scrape_found = scrape_skipped = scrape_none = 0;
+    import_total = import_seen = scrape_imported = 0;
+    importing = false;
     scrape_len = 0;
     *scrape_now = *scrape_fail = 0;
     load();
@@ -981,12 +1004,13 @@ static void scrape_choose(void)
 {
     switch (sel) {
     case 0: scrape_begin(); return;
-    case 1:
+    case 1: extract_set(!extract_get()); return;   /* the next run's */
+    case 2:
         if (scrape_state == SC_WAITING || scrape_state == SC_RUNNING) return;
         if (confirm) scrape_invalidate();
         confirm = !confirm;
         return;
-    case 2: show_page(PAGE_CREDS); return;
+    case 3: show_page(PAGE_CREDS); return;
     default: show_page(PAGE_LOG); return;
     }
 }
@@ -1002,7 +1026,7 @@ static void log_block(lv_obj_t *box, const char *text)
 static bool log_result(const char *line)
 {
     return !strncmp(line, "Found  ", 7) || !strncmp(line, "Not found  ", 11) || !strncmp(line, "No box art  ", 12) ||
-           !strncmp(line, "Error  ", 7);
+           !strncmp(line, "Error  ", 7) || !strncmp(line, "Imported  ", 10) || !strncmp(line, "Unknown  ", 9);
 }
 
 /* The log's end as it is, scrolled to its last line, a divider after each
@@ -1027,8 +1051,10 @@ static void log_page(void)
         if (from != text && strchr(from, '\n')) from = strchr(from, '\n') + 1;   /* from a whole line */
         for (block = from; *from; from = nl + 1) {
             if (!(nl = strchr(from, '\n'))) nl = from + strlen(from) - 1;
-            /* a block ends at a hash line, at a result with none after it, and after the run's first line */
-            bool ends = !strncmp(from, "  ", 2) || (log_result(from) && strncmp(nl + 1, "  ", 2)) || block == text;
+            /* a block ends at a hash line, at a result with none after it, and at a count: "N to import",
+             * "N games to scrape", or the run's first line */
+            bool ends = !strncmp(from, "  ", 2) || (log_result(from) && strncmp(nl + 1, "  ", 2)) || block == text ||
+                        (*from >= '0' && *from <= '9');
             if (!ends && nl[1]) continue;
             char keep = nl[1];
             if (*nl == '\n') *nl = 0;
@@ -1097,23 +1123,20 @@ static void cred_get(int i, char *out, size_t size)
     cJSON_Delete(root);
 }
 
-/* An empty value removes the field */
-static void cred_set(int i, const char *value)
+/* root's object key, made an object when it is not one */
+static cJSON *config_section(cJSON *root, const char *key)
 {
-    cJSON *root = creds_read(), *site;
-    char *text;
+    cJSON *o = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (cJSON_IsObject(o)) return o;
+    cJSON_DeleteItemFromObjectCaseSensitive(root, key);
+    return cJSON_AddObjectToObject(root, key);
+}
+
+/* root written over SCRAPER_CONFIG, and deleted */
+static void config_write(cJSON *root)
+{
+    char *text = cJSON_Print(root);
     FILE *f;
-    if (!root) {
-        snprintf(scrape_now, sizeof scrape_now, "%s is damaged; not saved", SCRAPER_CONFIG);
-        return;
-    }
-    if (!cJSON_IsObject(site = cJSON_GetObjectItemCaseSensitive(root, creds[i].site))) {
-        cJSON_DeleteItemFromObjectCaseSensitive(root, creds[i].site);
-        site = cJSON_AddObjectToObject(root, creds[i].site);
-    }
-    cJSON_DeleteItemFromObjectCaseSensitive(site, creds[i].key);
-    if (*value) cJSON_AddStringToObject(site, creds[i].key, value);
-    text = cJSON_Print(root);
     cJSON_Delete(root);
     mkdir(SCRAPER_DIR, 0755);
     if (!(f = fopen(SCRAPER_CONFIG ".new", "w"))) {
@@ -1128,6 +1151,43 @@ static void cred_set(int i, const char *value)
     free(text);
     if (rename(SCRAPER_CONFIG ".new", SCRAPER_CONFIG))
         fprintf(stderr, "covers: %s: %s\n", SCRAPER_CONFIG, strerror(errno));
+}
+
+/* An empty value removes the field */
+static void cred_set(int i, const char *value)
+{
+    cJSON *root = creds_read(), *site;
+    if (!root) {
+        snprintf(scrape_now, sizeof scrape_now, "%s is damaged; not saved", SCRAPER_CONFIG);
+        return;
+    }
+    site = config_section(root, creds[i].site);
+    cJSON_DeleteItemFromObjectCaseSensitive(site, creds[i].key);
+    if (*value) cJSON_AddStringToObject(site, creds[i].key, value);
+    config_write(root);
+}
+
+/* Extract archives: the scraper's "import": { "extract" }, true when unset */
+static bool extract_get(void)
+{
+    cJSON *root = creds_read();
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "import"), "extract");
+    bool on = !cJSON_IsFalse(v);
+    cJSON_Delete(root);
+    return on;
+}
+
+static void extract_set(bool on)
+{
+    cJSON *root = creds_read(), *imp;
+    if (!root) {
+        snprintf(scrape_now, sizeof scrape_now, "%s is damaged; not saved", SCRAPER_CONFIG);
+        return;
+    }
+    imp = config_section(root, "import");
+    cJSON_DeleteItemFromObjectCaseSensitive(imp, "extract");
+    cJSON_AddBoolToObject(imp, "extract", on);
+    config_write(root);
 }
 
 static void creds_texts(void)

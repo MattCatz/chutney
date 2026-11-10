@@ -65,6 +65,9 @@ void flag_set(const char *dir, const char *name, bool on);
 #define config_flag(n) flag_get(CONFIG_DIR, n)
 #define config_flag_set(n, v) flag_set(CONFIG_DIR, n, v)
 bool file_exists(const char *path);
+/* A recent-list game still there: its ROM, or a port, which has none
+ * (covers' Roms/PORTS/<name>) */
+bool sys_game_present(const char *rom);
 bool file_is_regular(const char *path);
 char *file_read(const char *path);   /* malloc'd, NUL-terminated; NULL if absent */
 bool file_write(const char *path, const char *text);   /* and fsync */

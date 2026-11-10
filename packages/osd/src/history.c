@@ -14,7 +14,6 @@
 #include "sys.h"
 
 #define HISTORY_PATH "/mnt/SDCARD/Saves/CurrentProfile/lists/content_history.lpl"
-#define EMU_DIR "/mnt/SDCARD/Emu"
 
 gs_game games[MAX_HISTORY];
 int game_count;
@@ -28,8 +27,8 @@ static void copy_string(cJSON *o, const char *key, char *out, size_t size)
     }
 }
 
-/* One line of the recent list; only games (type 5 and 17). A rompath of the
- * form launcher:rom is split. */
+/* One line of the recent list; only games (type 5 and 17). A rompath of
+ * MainUI's form launcher:rom is the rom. */
 static bool parse_entry(const char *line, gs_game *g, int line_no)
 {
     cJSON *o = cJSON_Parse(line);
@@ -40,21 +39,17 @@ static bool parse_entry(const char *line, gs_game *g, int line_no)
         cJSON_Delete(o);
         return false;
     }
-    g->label[0] = g->rompath[0] = g->imgpath[0] = g->launch[0] = '\0';
+    g->label[0] = g->rompath[0] = g->imgpath[0] = '\0';
     copy_string(o, "label", g->label, sizeof(g->label));
     copy_string(o, "rompath", g->rompath, sizeof(g->rompath));
     copy_string(o, "imgpath", g->imgpath, sizeof(g->imgpath));
-    copy_string(o, "launch", g->launch, sizeof(g->launch));
     g->type = type->valueint;
     g->line_no = line_no;
     cJSON_Delete(o);
 
     char *colon = strchr(g->rompath, ':');
-    if (colon) {
-        *colon = '\0';
-        strcpy(g->launch, g->rompath);
+    if (colon)
         memmove(g->rompath, colon + 1, strlen(colon + 1) + 1);
-    }
     return true;
 }
 
@@ -91,7 +86,6 @@ void history_read_first(void)
  * dropped from the file. Game 0 keeps what history_read_first gave it if it
  * is still the same game; every other slot starts over, since games[]
  * outlives a visit and the list's order changes between visits. */
- * whose rom or launcher is gone skipped. A duplicate is the same real path:
 void history_read(void)
 {
     const char *path = sys_recent_list();
@@ -123,7 +117,7 @@ void history_read(void)
             line_no--;
             continue;
         }
-        if (!file_exists(g->rompath) || !file_exists(g->launch))
+        if (!sys_game_present(g->rompath))
             continue;
         if (n == 0 && have_first && strcmp(first.rompath, g->rompath) == 0) {
             *g = first;
@@ -192,25 +186,33 @@ static void strip_extension(char *s)
         *dot = '\0';
 }
 
-/* The extlist of the Emu config the entry's launch script belongs to
- * (Emu/<platform>/launch.sh under the store's launch dir), "" if none */
-static void emu_extlist(const gs_game *g, char *out, size_t size)
+/* The extensions of the folder game's platform in PLATFORMS (the folder
+ * it is in), as "a|b|c"; "" if none */
+static void plat_extlist(const gs_game *g, char *out, size_t size)
 {
+    static cJSON *plats;
+    char dir[512];
     out[0] = '\0';
-    const char *emu = strstr(g->launch, "/Emu/");
-    if (!emu)
+    if (!plats) {
+        char *text = file_read(PLATFORMS);
+        plats = text ? cJSON_Parse(text) : NULL;
+        free(text);
+        if (!plats)
+            return;
+    }
+    snprintf(dir, sizeof(dir), "%s", g->rompath);
+    char *slash = strrchr(dir, '/');
+    if (!slash)
         return;
-    const char *end = strchr(emu + 5, '/');
-    char path[600];
-    snprintf(path, sizeof(path), EMU_DIR "/%.*s/config.json", (int)(end ? end - (emu + 5) : (long)strlen(emu + 5)), emu + 5);
-    char *text = file_read(path);
-    if (!text)
-        return;
-    cJSON *o = cJSON_Parse(text);
-    free(text);
-    if (o)
-        copy_string(o, "extlist", out, size);
-    cJSON_Delete(o);
+    *slash = '\0';
+    slash = strrchr(dir, '/');
+    cJSON *ext = cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetObjectItem(plats, "platforms"), slash ? slash + 1 : dir), "ext");
+    cJSON *e;
+    size_t n = 0;
+    cJSON_ArrayForEach(e, ext) {
+        if (cJSON_IsString(e) && n + strlen(e->valuestring) + 2 < size)
+            n += snprintf(out + n, size - n, "%s%s", n ? "|" : "", e->valuestring);
+    }
 }
 
 static bool in_list(const char *list, const char *x)
@@ -223,7 +225,7 @@ static bool in_list(const char *list, const char *x)
 }
 
 /* covers' game_rom: a folder's .m3u, else its .cue, else the first file
- * the platform's extlist takes; a file is itself */
+ * the platform takes; a file is itself */
 static void resolve_content(gs_game *g)
 {
     struct stat st;
@@ -231,7 +233,7 @@ static void resolve_content(gs_game *g)
     if (stat(g->rompath, &st) || !S_ISDIR(st.st_mode))
         return;
     char list[512], best[NAME_MAX + 1] = "";
-    emu_extlist(g, list, sizeof(list));
+    plat_extlist(g, list, sizeof(list));
     struct dirent **ents;
     int n = scandir(g->rompath, &ents, NULL, alphasort), rank = 3;
     if (n < 0)

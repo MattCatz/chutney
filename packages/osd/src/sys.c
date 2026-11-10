@@ -610,6 +610,11 @@ enum sys_state sys_state(pid_t *pid)
     return s;
 }
 
+bool sys_game_present(const char *rom)
+{
+    return file_exists(rom) || !strncmp(rom, SDCARD "/Roms/PORTS/", strlen(SDCARD "/Roms/PORTS/"));
+}
+
 void sys_end_launcher(pid_t pid)
 {
     if (pid <= 0)
@@ -811,17 +816,13 @@ bool sys_resume_game(int index)
             cJSON_Delete(o);
             continue;
         }
-        char rom[1024] = "", launch[1024] = "";
+        char rom[1024] = "";
         json_str(o, "rompath", rom, sizeof(rom));
-        json_str(o, "launch", launch, sizeof(launch));
         cJSON_Delete(o);
         char *colon = strchr(rom, ':');
-        if (colon) {
-            *colon = '\0';
-            snprintf(launch, sizeof(launch), "%s", rom);
+        if (colon)
             memmove(rom, colon + 1, strlen(colon + 1) + 1);
-        }
-        if (!file_exists(rom) || !file_exists(launch))
+        if (!sys_game_present(rom))
             continue;
         if (++games != index)
             continue;

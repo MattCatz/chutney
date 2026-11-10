@@ -33,6 +33,7 @@
 #include "gamemenu.h"
 #include "kb.h"
 #include "library.h"
+#include "plat.h"
 #include "settings.h"
 
 #define INPUT_DEV  "/dev/input/event0"
@@ -40,7 +41,6 @@
 #define FAV_DIR    "/mnt/SDCARD/Covers"
 #define FAV_PATH   FAV_DIR "/favourites"
 #define STATE_PATH FAV_DIR "/state"
-#define EMU_DIR    "/mnt/SDCARD/Emu"
 #define RECENT     "/mnt/SDCARD/Roms/recentlist.json"
 #define MAX_RECENT 100
 #define ZOOM       1.25f   /* the focused cover's scale */
@@ -244,7 +244,7 @@ static void scan(const char *root)
         struct stat st;
         const char *plat = plats[i]->d_name;
         snprintf(dir, sizeof dir, "%s/%s", root, plat);
-        if (plat[0] == '.' || stat(dir, &st) || !S_ISDIR(st.st_mode)) {
+        if (plat[0] == '.' || !strcasecmp(plat, PORTS_DIR) || stat(dir, &st) || !S_ISDIR(st.st_mode)) {
             free(plats[i]);
             continue;
         }
@@ -268,6 +268,13 @@ static void scan(const char *root)
         free(plats[i]);
     }
     free(plats);
+    int nports;
+    const plat_port_t *ports = plat_ports(&nports);
+    for (int i = 0; i < nports; i++) add_game(root, PORTS_DIR, nplatforms, ports[i].name, true);
+    if (nports) {
+        platforms = realloc(platforms, (nplatforms + 1) * sizeof *platforms);
+        platforms[nplatforms++] = strdup(PORTS_DIR);
+    }
 }
 
 static void fav_save(void)
@@ -1326,16 +1333,15 @@ static char *slurp(const char *path)
     return text;
 }
 
-static bool platform_launch(int pi, char *out, size_t size)
+/* A platform PLATFORMS has a core for, or the ports' */
+static bool platform_known(int pi)
 {
-    char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%s/%s", lib_root, platforms[pi]);
-    return game_emu_launch(dir, out, size);
+    return plat_find(platforms[pi]) || !strcmp(platforms[pi], PORTS_DIR);
 }
 
 /* MainUI names a ROM by way of Emu/<X>/../../Roms, so an older entry for
  * the same game is only found by its real path */
-static void recent_add(const game_t *g, const char *launch)
+static void recent_add(const game_t *g)
 {
     char real[PATH_MAX], other[PATH_MAX], *text = slurp(RECENT), *line, *next, *entry;
     cJSON *o = cJSON_CreateObject();
@@ -1343,7 +1349,6 @@ static void recent_add(const game_t *g, const char *launch)
     int n = 1;
 
     cJSON_AddStringToObject(o, "label", g->title);
-    cJSON_AddStringToObject(o, "launch", launch);
     cJSON_AddNumberToObject(o, "type", 5);
     cJSON_AddStringToObject(o, "imgpath", g->cover ? g->cover : "");
     cJSON_AddStringToObject(o, "rompath", g->path);
@@ -1393,36 +1398,32 @@ static void reset_flag(bool on)
 /* reset: without the game's auto save state */
 static void launch(bool reset)
 {
-    char script[PATH_MAX];
     int gi = focus_game();
     if (gi < 0) return;
     const game_t *g = &games[gi];
 
-    if (!platform_launch(g->platform, script, sizeof script)) {
-        fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", platforms[g->platform]);
+    if (!platform_known(g->platform)) {
+        fprintf(stderr, "covers: no platform in " PLATFORMS " for %s\n", platforms[g->platform]);
         return;
     }
     if (!game_name(g->path, pending, sizeof pending)) {
         fprintf(stderr, "covers: %s: no instance name for it\n", g->path);
         return;
     }
-    recent_add(g, script);
+    recent_add(g);
     reset_flag(reset);
     quit = 1;
 }
 
 static void game_menu(void)
 {
-    char script[PATH_MAX];
     int gi = focus_game();
     if (gi < 0) return;
     const game_t *g = &games[gi];
-    bool known = platform_launch(g->platform, script, sizeof script);
 
-    if (!known) fprintf(stderr, "covers: no " EMU_DIR "/*/config.json for %s\n", platforms[g->platform]);
     stop_camera();
     snap();
-    if (!gamemenu_open(g->title, g->path, known ? script : NULL, g->cover != NULL))
+    if (!gamemenu_open(g->title, g->path, g->cover != NULL))
         fprintf(stderr, "covers: %s: not RetroArch's and no cover, no game menu\n", g->path);
 }
 

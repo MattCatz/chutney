@@ -6,9 +6,9 @@
 #include <stdbool.h>
 
 void gamemenu_create(lv_obj_t *scr);
-/* launch: the game's launcher, NULL when unknown. false, and nothing
- * shown, when the launcher is not RetroArch's and there is no cover. */
-bool gamemenu_open(const char *title, const char *rom, const char *launch, bool cover);
+/* false, and nothing shown, when the game has no platform core and no
+ * cover */
+bool gamemenu_open(const char *title, const char *rom, bool cover);
 bool gamemenu_shown(void);
 
 enum { GAMEMENU_NONE, GAMEMENU_RESET, GAMEMENU_INVALIDATE };

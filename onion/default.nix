@@ -78,9 +78,8 @@ stdenv.mkDerivation {
     done
     sed "s#@out@#$out#g" ${./runtime/shutdown.sh} > $out/bin/shutdown
 
-    # covers' launchers, at their path on the card: every Emu package's
-    # scripts and RetroArch's app
-    for p in static/packages/Emu/*/ "static/packages/App/RetroArch (Shortcut)/"; do
+    # games launch by packages/platforms, not by Onion's Emu scripts
+    for p in "static/packages/App/RetroArch (Shortcut)/"; do
       if find "$p" -type f -print0 | xargs -0 file -b | grep ELF > /dev/null; then
         echo "left out (prebuilt binaries): $p"
         continue

@@ -25,7 +25,7 @@ stdenv.mkDerivation {
     CF="-O2 -Wall -Wextra -Wno-unused-parameter -std=gnu11 -I. $($PKG_CONFIG --cflags lvgl libcjson sqlite3 libpng)"
     CF="$CF -DFALLBACK_FONT_PATH=\"${deps}/share/miyoo/app/Exo-2-Bold-Italic.ttf\" -DLANG_FALLBACK_DIR=\"${deps}/share/miyoo/app/lang\""
     CF="$CF -DFA_DIR=\"$out/share/osd/fonts\" -DSCRIPT_DIR=\"${onion}/share/chutney/script\" -DS6_BIN=\"${s6}/bin\""
-    CF="$CF -DLIBRETRO_INFO_DIR=\"${deps}/share/retroarch/cores\""
+    CF="$CF -DLIBRETRO_INFO_DIR=\"${deps}/share/retroarch/cores\" -DPLATFORMS=\"${platforms}\""
     fail=0
     for f in *.c; do $CC $CF -c $f -o ''${f%.c}.o || fail=1; done
     [ $fail = 0 ]
