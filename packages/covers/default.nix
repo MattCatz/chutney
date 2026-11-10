@@ -26,7 +26,7 @@ stdenv.mkDerivation {
       -DCORE_INFO_DIR=\"${deps}/share/retroarch/cores\" -DSEVENZIP=\"${deps}/bin/7z\" \
       -DRETROARCH_APP=\"${onion}/share/chutney/launch/App/RetroArch/launch.sh\" \
       -DSCRAPER=\"$out/bin/scraper\" \
-      -o covers covers.c game.c gamemenu.c settings.c tweaks.c wifi.c $($PKG_CONFIG --cflags --libs lvgl libpng libcjson) -lm -pthread
+      -o covers covers.c game.c gamemenu.c kb.c settings.c tweaks.c wifi.c $($PKG_CONFIG --cflags --libs lvgl libpng libcjson) -lm -pthread
 
     # rcheevos' own warnings are not ours
     for f in ${rc}/src/rhash/{hash,hash_rom,hash_disc,hash_zip,cdreader}.c ${rc}/src/rc_compat.c ${lrc}/utils/md5.c; do

@@ -5,6 +5,7 @@
  * applies Display's four values. httpd outlives covers if covers dies with
  * File Server open. */
 #include "settings.h"
+#include "kb.h"
 #include "library.h"
 #include "tweaks.h"
 #include "wifi.h"
@@ -74,6 +75,7 @@ static lv_obj_t *panel;
 static int page = -1;         /* -1: closed */
 static int sel;
 static int kinds[32], nkinds;   /* a kind from S_COUNT on is Tweaks section kind - S_COUNT */
+#define TROW (S_COUNT + 32)     /* a kind from here is a Tweaks row: TROW + section * 16 + row */
 static int val[S_COUNT];
 static bool confirm;          /* Shutdown has had its first A */
 static int tsec;              /* PAGE_TWEAK's section */
@@ -310,6 +312,20 @@ static void creds_page(void);
 static void kb_open_cred(int i);
 static void log_page(void);
 
+/* The Tweaks row on row i of the page, if it is one */
+static bool tweak_at(int i, int *s, int *r)
+{
+    if (page == PAGE_TWEAK) {
+        *s = tsec;
+        *r = i;
+        return true;
+    }
+    if (kinds[i] < TROW) return false;
+    *s = (kinds[i] - TROW) / 16;
+    *r = (kinds[i] - TROW) % 16;
+    return true;
+}
+
 static bool scraping_page(int p)
 {
     return p == PAGE_SCRAPE || p == PAGE_CREDS || p == PAGE_LOG;
@@ -374,8 +390,9 @@ static void refresh(void)
         lv_obj_t *r = lv_obj_get_child(panel, i);
         char v[96], s[128];
         bool arrows;
-        if (page == PAGE_TWEAK) {
-            tweaks_text(tsec, i, tweaks_get(tsec, i), v, sizeof v);
+        int ts, tr;
+        if (tweak_at(i, &ts, &tr)) {
+            tweaks_text(ts, tr, tweaks_get(ts, tr), v, sizeof v);
             arrows = true;
         } else {
             value_text(kinds[i], v, sizeof v);
@@ -423,7 +440,13 @@ static void show_page(int p)
             kinds[nkinds++] = k;
             row_create(defs[k].label);
         }
-        for (int t = 0; p == PAGE_TWEAKS && t < tweaks_sections(); t++) {
+        for (int t = 0; p == PAGE_DISPLAY && t < tweaks_sections(); t++)
+            for (int r = 0; tweaks_place(t) == DISPLAY_ROWS && r < tweaks_rows(t); r++) {
+                kinds[nkinds++] = TROW + t * 16 + r;
+                row_create(tweaks_label(t, r));
+            }
+        for (int t = 0; p != PAGE_MAIN && t < tweaks_sections(); t++) {
+            if (tweaks_place(t) != (p == PAGE_TWEAKS ? TWEAKS_LINK : DISPLAY_LINK)) continue;
             kinds[nkinds++] = S_COUNT + t;
             row_create(tweaks_section(t));
         }
@@ -444,7 +467,6 @@ static bool renewed;          /* udhcpc was asked for this association's lease *
 static char note[96];         /* shown as the status a while */
 static uint32_t note_until;
 static unsigned ticks;
-static lv_obj_t *kbox, *kb, *ta, *ktitle;
 static wifi_net_t joining;
 
 static void say(const char *msg)
@@ -552,7 +574,7 @@ static void scrape_tick(void);
 static void wifi_tick(lv_timer_t *t)
 {
     (void)t;
-    if (page == PAGE_WIFI && lv_obj_is_hidden(kbox)) wifi_poll();
+    if (page == PAGE_WIFI && !kb_shown()) wifi_poll();
     if (page == PAGE_SHARE) share_texts();
     if (scraping_page(page)) scrape_tick();
 }
@@ -576,23 +598,18 @@ static void wifi_toggle(void)
 
 static int kb_cred = -1;      /* the credential being typed, or -1: a Wi-Fi password */
 
-static void kb_close(void)
+static void kb_closed(void)
 {
     kb_cred = -1;
-    lv_obj_set_hidden(kbox, true);
     lv_obj_set_hidden(panel, false);
 }
 
-static void kb_show(const char *title, const char *text)
+static bool kb_done(const char *text);
+
+static void kb_open_text(const char *title, const char *text)
 {
-    lv_label_set_text(ktitle, title);
-    lv_textarea_set_text(ta, text);
-    lv_keyboard_set_textarea(kb, ta);   /* its close key drops the text area */
-    lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
-    lv_buttonmatrix_set_selected_button(kb, 0);
     lv_obj_set_hidden(panel, true);
-    lv_obj_move_to_index(kbox, -1);
-    lv_obj_set_hidden(kbox, false);
+    kb_show(title, text, kb_done, kb_closed);
 }
 
 static void kb_open(const wifi_net_t *n)
@@ -600,7 +617,7 @@ static void kb_open(const wifi_net_t *n)
     char title[160];
     joining = *n;
     snprintf(title, sizeof title, "Password for %s", n->ssid);
-    kb_show(title, "");
+    kb_open_text(title, "");
 }
 
 static void cred_get(int i, char *out, size_t size);
@@ -611,7 +628,7 @@ static void kb_open_cred(int i)
 {
     char v[256];
     cred_get(i, v, sizeof v);
-    kb_show(cred_label(i), v);
+    kb_open_text(cred_label(i), v);
     kb_cred = i;
 }
 
@@ -627,78 +644,22 @@ static void join(const wifi_net_t *n, const char *password)
 
 static void refresh(void);
 
-static void kb_done(void)
+/* runs before kb_closed, which clears kb_cred */
+static bool kb_done(const char *pw)
 {
-    const char *pw = lv_textarea_get_text(ta);
     size_t len = strlen(pw);
     if (kb_cred >= 0) {
         cred_set(kb_cred, pw);
-        kb_close();
         refresh();
-        return;
+        return true;
     }
     if (len < 8 || len > 64 || (len == 64 && strspn(pw, "0123456789abcdefABCDEF") != 64)) {
-        lv_label_set_text(ktitle, "A password is 8 to 63 characters");
-        return;
+        kb_title("A password is 8 to 63 characters");
+        return false;
     }
-    kb_close();
     join(&joining, pw);
     wifi_poll();
-}
-
-static void kb_event(lv_event_t *e)
-{
-    if (lv_event_get_code(e) == LV_EVENT_READY) kb_done();
-    else kb_close();
-}
-
-static void kb_create(lv_obj_t *scr)
-{
-    int32_t w = lv_display_get_horizontal_resolution(lv_display_get_default()),
-            h = lv_display_get_vertical_resolution(lv_display_get_default());
-    kbox = lv_obj_create(scr);
-    lv_obj_remove_style_all(kbox);
-    lv_obj_set_size(kbox, w, h);
-    lv_obj_set_style_bg_color(kbox, lv_color_hex(0x0c0c10), 0);
-    lv_obj_set_style_bg_opa(kbox, LV_OPA_COVER, 0);
-    lv_obj_set_scrollable(kbox, false);
-    lv_obj_set_hidden(kbox, true);
-
-    ktitle = lv_label_create(kbox);
-    lv_obj_set_style_text_font(ktitle, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(ktitle, lv_color_white(), 0);
-    lv_obj_align(ktitle, LV_ALIGN_TOP_MID, 0, 16);
-
-    ta = lv_textarea_create(kbox);
-    lv_textarea_set_one_line(ta, true);
-    lv_obj_set_style_text_font(ta, &lv_font_montserrat_20, 0);
-    lv_obj_set_width(ta, w - 40);
-    lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 52);
-
-    kb = lv_keyboard_create(kbox);
-    lv_obj_set_size(kb, w, h * 6 / 10);
-    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_text_font(kb, &lv_font_montserrat_20, 0);
-    /* the selected key shows only on a focused matrix; nothing else takes focus here */
-    lv_obj_add_state(kb, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
-    lv_obj_add_event_cb(kb, kb_event, LV_EVENT_READY, NULL);
-    lv_obj_add_event_cb(kb, kb_event, LV_EVENT_CANCEL, NULL);
-}
-
-static void kb_key(uint32_t k, bool fresh)
-{
-    switch (k) {
-    case LV_KEY_UP:
-    case LV_KEY_DOWN:
-    case LV_KEY_LEFT:
-    case LV_KEY_RIGHT: lv_obj_send_event(kb, LV_EVENT_KEY, &k); break;
-    case 'a': lv_obj_send_event(kb, LV_EVENT_VALUE_CHANGED, NULL); break;   /* the selected key, as a tap */
-    case 'y': lv_textarea_delete_char(ta); break;
-    case 's': if (fresh) kb_done(); break;
-    case 'b':
-    case 'e': if (fresh) kb_close(); break;
-    default: break;
-    }
+    return true;
 }
 
 static void wifi_key(uint32_t k, bool fresh)
@@ -1193,13 +1154,14 @@ static void creds_page(void)
 static void adjust(int d)
 {
     if (scraping_page(page)) return;
-    if (page == PAGE_TWEAK) {
-        int n = tweaks_choices(tsec, sel), t = tweaks_get(tsec, sel) + d;
-        if (n == 2) t = !tweaks_get(tsec, sel);
-        if (t >= 0 && t < n) tweaks_set(tsec, sel, t);
+    int kind, v, ts, tr;
+    if (tweak_at(sel, &ts, &tr)) {
+        int n = tweaks_choices(ts, tr), t = tweaks_get(ts, tr) + d;
+        if (n == 2) t = !tweaks_get(ts, tr);
+        if (t >= 0 && t < n) tweaks_set(ts, tr, t);
         return;
     }
-    int kind = kinds[sel], v;
+    kind = kinds[sel];
     if (kind >= S_COUNT) return;
     v = val[kind];
     if (kind == S_LANGUAGE) {
@@ -1241,8 +1203,9 @@ static void choose(void)
         kb_open_cred(sel);
         return;
     }
-    if (page == PAGE_TWEAK) {
-        if (tweaks_choices(tsec, sel) == 2) adjust(1);
+    int ts, tr;
+    if (tweak_at(sel, &ts, &tr)) {
+        if (tweaks_choices(ts, tr) == 2) adjust(1);
         return;
     }
     int kind = kinds[sel];
@@ -1298,7 +1261,6 @@ void settings_create(lv_obj_t *scr, void (*on_cover)(const char *rel))
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, LV_PART_SCROLLBAR);
     lv_obj_set_style_pad_right(panel, 2, LV_PART_SCROLLBAR);
     lv_obj_set_hidden(panel, true);
-    kb_create(scr);
     lv_timer_create(wifi_tick, 1000, NULL);
 }
 
@@ -1319,7 +1281,7 @@ static void key(uint32_t k, bool fresh)
 {
     int was = sel;
     bool still = page == PAGE_ABOUT || page == PAGE_SHARE;   /* no rows to move to */
-    if (!lv_obj_is_hidden(kbox)) {
+    if (kb_shown()) {
         kb_key(k, fresh);
         return;
     }
@@ -1370,7 +1332,8 @@ static void key(uint32_t k, bool fresh)
         int from = page == PAGE_TWEAK ? S_COUNT + tsec : page == PAGE_DISPLAY ? S_DISPLAY
                  : page == PAGE_WIFI ? S_WIFI : page == PAGE_TWEAKS ? S_TWEAKS
                  : page == PAGE_SHARE ? S_FILESERVER : page == PAGE_SCRAPE ? S_SCRAPE : S_ABOUT;
-        show_page(page == PAGE_TWEAK || page == PAGE_DISPLAY ? PAGE_TWEAKS : PAGE_MAIN);
+        show_page(page == PAGE_TWEAK && tweaks_place(tsec) == DISPLAY_LINK ? PAGE_DISPLAY
+                  : page == PAGE_TWEAK || page == PAGE_DISPLAY ? PAGE_TWEAKS : PAGE_MAIN);
         for (int i = 0; i < nkinds; i++)
             if (kinds[i] == from) sel = i;
         refresh();

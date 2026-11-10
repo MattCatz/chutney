@@ -5,8 +5,13 @@
 
 #include <stddef.h>
 
+/* where a section shows: a row of Tweaks, a row of Settings' Display page,
+ * or its rows on the Display page itself */
+enum { TWEAKS_LINK, DISPLAY_LINK, DISPLAY_ROWS };
+
 int tweaks_sections(void);
 const char *tweaks_section(int s);
+int tweaks_place(int s);
 int tweaks_rows(int s);
 const char *tweaks_label(int s, int r);
 int tweaks_choices(int s, int r);   /* 2 for a toggle */

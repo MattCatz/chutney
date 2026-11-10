@@ -105,7 +105,6 @@ static void lcd_apply(int v)
     sh(cmd);
 }
 
-static const char *const apps[] = { "MainUI", "GameSwitcher", "RetroArch", "AdvanceMENU" };
 static const char *const warn[] = { "Off", "< 5%", "< 10%", "< 15%", "< 20%", "< 25%" };
 static const char *const save_exit[] = { "Off", "< 1%", "< 2%", "< 3%", "< 4%", "< 5%" };
 static const char *const strength[] = { "Off", "Low", "Normal", "High" };
@@ -119,7 +118,6 @@ static const char *const lcd[] = { "Off", "-0.1 V", "-0.2 V", "-0.3 V", "-0.4 V"
 static const tweak_t sys_rows[] = {
     { "Auto-resume last game", FLAG, ".noAutoStart", 2, NULL, 1, 0, true },
     { "Load save state at launch", FLAG, ".noAutoLoad", 2, NULL, 1, 0, true },
-    { "Start application", NUM, "startup/app", 4, apps, 0, 1 },
     { "Low battery warning", NUM, "battery/warnAt", 6, warn, 2, 5 },
     { "Low battery: save & exit", NUM, "battery/exitAt", 6, save_exit, 4, 1 },
     { "Vibration", NUM, "vibration", 4, strength, 2, 1 },
@@ -146,18 +144,17 @@ static const tweak_t blue_rows[] = {
     { "On at", TIME, "display/blueLightTime", 96, NULL, 80 },
     { "Off at", TIME, "display/blueLightTimeOff", 96, NULL, 32 },
 };
-static const tweak_t adv_rows[] = {
+static const tweak_t display_rows[] = {
     { "PWM frequency", NUM, ".pwmfrequency", 10, pwm, 7, 1, false, pwm_apply },
     { "LCD undervolt", LCD, ".lcdvolt", 5, lcd, 0, 0, false, lcd_apply },
-    { "Logging", FLAG, ".logging", 2, NULL, 0 },
 };
 
-static const struct { const char *name; const tweak_t *rows; int n; } sections[] = {
+static const struct { const char *name; const tweak_t *rows; int n; int place; } sections[] = {
     { "System", sys_rows, sizeof sys_rows / sizeof *sys_rows },
     { "Buttons", button_rows, sizeof button_rows / sizeof *button_rows },
     { "Network", net_rows, sizeof net_rows / sizeof *net_rows },
-    { "Blue light filter", blue_rows, sizeof blue_rows / sizeof *blue_rows },
-    { "Advanced", adv_rows, sizeof adv_rows / sizeof *adv_rows },
+    { "Display", display_rows, sizeof display_rows / sizeof *display_rows, DISPLAY_ROWS },
+    { "Blue light filter", blue_rows, sizeof blue_rows / sizeof *blue_rows, DISPLAY_LINK },
 };
 
 /* ---- the files ---- */
@@ -267,6 +264,11 @@ int tweaks_sections(void)
 const char *tweaks_section(int s)
 {
     return sections[s].name;
+}
+
+int tweaks_place(int s)
+{
+    return sections[s].place;
 }
 
 int tweaks_rows(int s)

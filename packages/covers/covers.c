@@ -5,11 +5,6 @@
  * both ways and nothing shows twice on screen. Title tiles draw text, which
  * only LVGL's thread may do, so they are baked there as they first come on
  * screen. Menu is osd's: its actions end covers with SIGTERM.
- * Start's filter (a platform or all, and favourites only or not) leaves only
- * its games, laid out in a random order. Y makes the focused game a
- * Y favourites, Start opens the filter list (A flips favourites only, or
- * picks a platform and closes it; B or Start closes it; it applies on
- * closing), Select opens the settings (settings.c), X the game's menu
  *
  * usage: covers [ROOT]   (default /mnt/SDCARD/Roms)
  *        covers --run NAME, covers --ended NAME CODE SIGNAL   (game.c) */
@@ -36,6 +31,7 @@
 
 #include "game.h"
 #include "gamemenu.h"
+#include "kb.h"
 #include "library.h"
 #include "settings.h"
 
@@ -117,12 +113,18 @@ static lv_obj_t *frame;
 static lv_obj_t *canvas;       /* title tiles draw on it */
 static lv_draw_buf_t *waiting;
 
-static int filter = -1;        /* the platform shown, or -1: all */
+#define SEARCH_MAX 64
+
+static bool *filter_on;        /* the platforms shown; none checked is all */
 static bool filter_fav;
-static lv_obj_t *menu;         /* the filter list: favourites only, All, then each platform */
+static char filter_text[SEARCH_MAX];   /* what a title must contain; empty is any */
+static lv_obj_t *menu;         /* the filter list: Search, Favourites, All, then each platform */
 static int menu_sel = -1;      /* its highlighted row while it is open, else -1 */
-static int menu_plat;          /* the list's choices, applied when it closes */
+static bool *menu_on;          /* the list's choices, applied when it closes */
 static bool menu_fav;
+static char menu_text[SEARCH_MAX];
+
+enum { MENU_SEARCH, MENU_FAV, MENU_ALL, MENU_PLAT };   /* its rows; platform p is MENU_PLAT + p */
 
 static int32_t cam_x, cam_y;   /* plane pixels: row r is centred on y = r * pitch, lap k starts at x = k * L */
 static int32_t from_x, from_y;
@@ -338,8 +340,10 @@ static void state_save(int focus)
         fprintf(stderr, "covers: %s: %s\n", STATE_PATH ".new", strerror(errno));
         return;
     }
-    fprintf(f, "focus %s\nplatform %s\nfavourites %d\n", focus >= 0 ? games[focus].path : "",
-            filter >= 0 ? platforms[filter] : "", filter_fav);
+    fprintf(f, "focus %s\nfavourites %d\nsearch %s\n", focus >= 0 ? games[focus].path : "", filter_fav,
+            filter_text);
+    for (int p = 0; p < nplatforms; p++)
+        if (filter_on[p]) fprintf(f, "platform %s\n", platforms[p]);
     fflush(f);
     fsync(fileno(f));
     fclose(f);
@@ -384,9 +388,11 @@ static int state_load(void)
                 if (!strcmp(games[g].path, line + 6)) focus = g;
         } else if (!strncmp(line, "platform ", 9)) {
             for (int p = 0; p < nplatforms; p++)
-                if (!strcmp(platforms[p], line + 9)) filter = p;
+                if (!strcmp(platforms[p], line + 9)) filter_on[p] = true;
         } else if (!strncmp(line, "favourites ", 11)) {
             filter_fav = atoi(line + 11) != 0;
+        } else if (!strncmp(line, "search ", 7)) {
+            snprintf(filter_text, sizeof filter_text, "%.*s", SEARCH_MAX - 1, line + 7);
         }
     }
     fclose(f);
@@ -1030,11 +1036,29 @@ static int by_near(const void *a, const void *b)
     return (x->rnd > y->rnd) - (x->rnd < y->rnd);
 }
 
+static bool any_on(const bool *on)
+{
+    for (int p = 0; p < nplatforms; p++)
+        if (on[p]) return true;
+    return false;
+}
+
+static bool title_has(const char *title, const char *text)
+{
+    size_t n = strlen(text);
+    if (!n) return true;
+    for (; *title; title++)
+        if (!strncasecmp(title, text, n)) return true;
+    return false;
+}
+
 static int shown_games(int *order)
 {
     int n = 0;
+    bool all = !any_on(filter_on);
     for (int g = 0; g < ngames; g++)
-        if ((filter < 0 || games[g].platform == filter) && (!filter_fav || games[g].fav))
+        if ((all || filter_on[games[g].platform]) && (!filter_fav || games[g].fav)
+            && title_has(games[g].title, filter_text))
             order[n++] = g;
     return n;
 }
@@ -1091,16 +1115,17 @@ static void menu_highlight(int row, bool on)
     lv_obj_set_style_bg_color(r, on ? lv_palette_main(LV_PALETTE_BLUE) : lv_color_hex(0x202028), 0);
 }
 
-/* Row 0 is favourites only, row 1 All, row 2 on the platforms */
 static void menu_refresh(void)
 {
     int favs = 0;
     for (int g = 0; g < ngames; g++) favs += games[g].fav;
-    lv_label_set_text_fmt(lv_obj_get_child(menu, 0), "Favourites only: %s (%d)", menu_fav ? "On" : "Off", favs);
+    if (*menu_text) lv_label_set_text_fmt(lv_obj_get_child(menu, MENU_SEARCH), LV_SYMBOL_OK " Search: %s", menu_text);
+    else lv_label_set_text(lv_obj_get_child(menu, MENU_SEARCH), "     Search");
+    lv_label_set_text_fmt(lv_obj_get_child(menu, MENU_FAV), "%s Favourites (%d)", menu_fav ? LV_SYMBOL_OK : "    ", favs);
     for (int i = -1; i < nplatforms; i++) {
-        lv_obj_t *r = lv_obj_get_child(menu, i + 2);
-        lv_label_set_text_fmt(r, "%s %s", i == menu_plat ? LV_SYMBOL_OK : "    ",
-                              (const char *)lv_obj_get_user_data(r));
+        lv_obj_t *r = lv_obj_get_child(menu, MENU_PLAT + i);
+        bool on = i < 0 ? !any_on(menu_on) : menu_on[i];
+        lv_label_set_text_fmt(r, "%s %s", on ? LV_SYMBOL_OK : "    ", (const char *)lv_obj_get_user_data(r));
     }
 }
 
@@ -1108,10 +1133,13 @@ static void menu_open(void)
 {
     stop_camera();
     snap();
-    menu_plat = filter;
+    memcpy(menu_on, filter_on, nplatforms * sizeof *menu_on);
     menu_fav = filter_fav;
+    snprintf(menu_text, sizeof menu_text, "%s", filter_text);
     menu_refresh();
-    menu_sel = filter + 2;
+    menu_sel = MENU_ALL;
+    for (int p = nplatforms - 1; p >= 0; p--)
+        if (menu_on[p]) menu_sel = MENU_PLAT + p;
     menu_highlight(menu_sel, true);
     lv_obj_move_to_index(menu, -1);
     lv_obj_set_hidden(menu, false);
@@ -1122,14 +1150,20 @@ static void menu_close(void)
     menu_highlight(menu_sel, false);
     menu_sel = -1;
     lv_obj_set_hidden(menu, true);
-    if (menu_plat != filter || menu_fav != filter_fav) {
-        int was = filter, order[ngames];
-        bool was_fav = filter_fav;
-        filter = menu_plat;
+    if (memcmp(menu_on, filter_on, nplatforms * sizeof *menu_on) || menu_fav != filter_fav
+        || strcmp(menu_text, filter_text)) {
+        int order[ngames];
+        bool was[nplatforms + 1], was_fav = filter_fav;
+        char was_text[SEARCH_MAX];
+        memcpy(was, filter_on, nplatforms * sizeof *was);
+        memcpy(was_text, filter_text, sizeof was_text);
+        memcpy(filter_on, menu_on, nplatforms * sizeof *filter_on);
         filter_fav = menu_fav;
+        memcpy(filter_text, menu_text, sizeof filter_text);
         if (!shown_games(order)) {
-            filter = was;
+            memcpy(filter_on, was, nplatforms * sizeof *filter_on);
             filter_fav = was_fav;
+            memcpy(filter_text, was_text, sizeof filter_text);
             return;
         }
         shuffle();
@@ -1138,21 +1172,36 @@ static void menu_close(void)
 
 static void menu_move(int d)
 {
-    int rows = nplatforms + 2;
+    int rows = MENU_PLAT + nplatforms;
     menu_highlight(menu_sel, false);
     menu_sel = mod(menu_sel + d, rows);
     menu_highlight(menu_sel, true);
 }
 
+static bool search_done(const char *text)
+{
+    snprintf(menu_text, sizeof menu_text, "%s", text);
+    menu_refresh();
+    return true;
+}
+
 static void menu_choose(void)
 {
-    if (menu_sel == 0) {
+    int p = menu_sel - MENU_PLAT;
+    if (menu_sel == MENU_SEARCH) {
+        kb_show("Search titles", menu_text, search_done, NULL);
+        return;
+    } else if (menu_sel == MENU_FAV) {
         menu_fav = !menu_fav;
-        menu_refresh();
+    } else if (p < 0) {
+        memset(menu_on, 0, nplatforms * sizeof *menu_on);
     } else {
-        menu_plat = menu_sel - 2;
-        menu_close();
+        bool every = true;
+        menu_on[p] = !menu_on[p];
+        for (int q = 0; q < nplatforms; q++) every &= menu_on[q];
+        if (every) memset(menu_on, 0, nplatforms * sizeof *menu_on);   /* every platform is All */
     }
+    menu_refresh();
 }
 
 static void menu_create(lv_obj_t *scr)
@@ -1175,7 +1224,7 @@ static void menu_create(lv_obj_t *scr)
     lv_obj_center(menu);
     lv_obj_set_hidden(menu, true);
 
-    for (int i = -2; i < nplatforms; i++) {
+    for (int i = -MENU_PLAT; i < nplatforms; i++) {
         lv_obj_t *r = lv_label_create(menu);
         char name[NAME_MAX + 16];
         /* a platform row's name; menu_refresh() writes the text */
@@ -1188,7 +1237,7 @@ static void menu_create(lv_obj_t *scr)
         lv_obj_set_style_pad_hor(r, 12, 0);
         lv_obj_set_style_pad_ver(r, 6, 0);
         lv_obj_set_style_min_width(r, 220, 0);
-        menu_highlight(i + 2, false);
+        menu_highlight(MENU_PLAT + i, false);
     }
 }
 
@@ -1527,6 +1576,10 @@ static void on_key(lv_event_t *e)
         }
         return;
     }
+    if (kb_shown()) {
+        kb_key(k, fresh);
+        return;
+    }
     if (menu_sel >= 0) {
         switch (k) {
         case LV_KEY_UP: menu_move(-1); break;
@@ -1672,6 +1725,8 @@ int main(int argc, char **argv)
     if (game_resume()) return 0;
 
     scan(root);
+    filter_on = calloc(nplatforms + 1, sizeof *filter_on);
+    menu_on = calloc(nplatforms + 1, sizeof *menu_on);
     if (!ngames) {
         fprintf(stderr, "covers: no games under %s\n", root);
         return 1;
@@ -1736,8 +1791,9 @@ int main(int argc, char **argv)
         int nr, f0, order[ngames], n, keep = state_load();
         int32_t len;
         if (!(n = shown_games(order))) {   /* the filter's games are gone */
-            filter = -1;
+            memset(filter_on, 0, nplatforms * sizeof *filter_on);
             filter_fav = false;
+            *filter_text = 0;
             n = shown_games(order);
         }
         shuffle_ints(order, n);
@@ -1760,6 +1816,7 @@ int main(int argc, char **argv)
     menu_create(scr);
     settings_create(scr, cover_changed);
     gamemenu_create(scr);
+    kb_create(scr);
 
     grp = lv_group_create();
     lv_group_add_obj(grp, frame);
