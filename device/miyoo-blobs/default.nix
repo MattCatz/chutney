@@ -15,8 +15,8 @@
 #   riu_r                    mi_sys's error dumps run it
 # The GPL modules are this kernel's, ehci-hcd with its ehci-monitor-work
 # patch; the others match stock's code (ntfs differs only by USER_NS).
-# Dropped from stock: the display stack chutney_drm replaced (mhal.ko, whose
-# patched copy the rootfs carries, mi_disp, mi_panel, fbdev.ko, fbdev.ini,
+# Dropped from stock: the display stack chutney_drm replaced (mhal.ko,
+# mi_disp, mi_panel, fbdev.ko, fbdev.ini,
 # LCM/), the video blocks nothing opens (mi_divp, mi_vdec and its vdec_fw/,
 # mi_ipu, mi_venc), modules the kernel builds in (fat, vfat, mmc_core,
 # mmc_block, kdrv_sdmmc), the SSW101B Wi-Fi stack (wifi/, a chip the MM+ does not have),

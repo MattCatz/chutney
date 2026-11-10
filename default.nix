@@ -188,9 +188,7 @@ let
   perf = crossPkgs.pkgsStatic.callPackage ./packages/perf { linuxSrc = nativePkgs.linux_6_12; };   # not in the profile
   strace = crossPkgs.pkgsStatic.callPackage ./packages/strace { };   # not in the profile
   mhal = nativePkgs.callPackage ./device/mhal {};
-  chutneyDrm = nativePkgs.callPackage ./device/chutney-drm { inherit kernel mhal; };
-  # the line out as ALSA card 0, on mhal's audio calls, in place of mi_ao
-  # and mi_alsa; load-modules (onion/services) loads it
+  chutneyDrm = nativePkgs.callPackage ./device/chutney-drm { inherit kernel; };
   chutneySnd = nativePkgs.callPackage ./device/chutney-snd { inherit kernel; };
 
   # The repacked rootfs (s6 init) and a QEMU vexpress-a15 that boots it:

@@ -6,16 +6,11 @@
  * reprogrammed at every tick to the level the ring holds when the DMA
  * reaches the next period boundary. The DAC and the speaker amp stay powered
  * from probe on, so stream start and stop are DMA-only, with no pop.
- * and flags. This driver programs those registers itself; mhal.ko is used
- * for its one-time init (clocks, pad mux, the analog block's defaults) and
- * for the DAC's digital gain. mhal's own DMA layer is a push model, a
- * blocking write sleeping on that interrupt, and its handler takes the
- * interrupt over; not opening its PCM device keeps it off the line.
- * Needs mhal.ko (device/mhal) loaded first; binds the "sstar,audio" node
- * for its interrupt and amp-gpio.
  */
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/gpio.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -31,11 +26,14 @@
 #include <sound/tlv.h>
 
 #define MIU_BASE	0x20000000	/* CPU physical address of MIU address 0 */
-#define AO_DEV		0		/* mhal's line-out device, for the gain */
 
-/* Bach banks (mhal's HalBachWriteReg): 16-bit register N at +N*2 */
-#define BACH0_PHYS	0x1F2A0400	/* DMA, rates, mux */
+/* RIU banks (mhal's HalBachWriteReg): 16-bit register N at +N*2, its
+ * high byte at +N*2+1 */
+#define BACH0_PHYS	0x1F2A0400	/* DMA, rates, mux, DPGA */
+#define BACH1_PHYS	0x1F2A0600
+#define BACH2_PHYS	0x1F2A0800
 #define ATOP_PHYS	0x1F206800	/* the analog block's power bits */
+#define CHIPTOP_PHYS	0x1F203C00	/* pad mux */
 #define BANK_SIZE	0x200
 
 #define REG_RATE	0x02		/* [7:4] the reader's rate, 0 = 8 kHz .. 8 = 48 kHz */
@@ -61,6 +59,10 @@
 #define  RD_BELOW_THRESHOLD 0x0004
 #define REG_RD_MONO	0xee
 #define  RD_MONO	0xa000
+#define REG_DPGA_CTRL	0x40
+#define  DPGA_FADING	0x0032		/* cleared for a gain change without fading */
+#define REG_DPGA_GAIN	0x42		/* [7:0] left, [15:8] right: -2 * dB, 0x7f mutes */
+#define  DPGA_MUTE	0x7f
 
 #define REG_ATOP_PD	0x06		/* power-down bits, 1 = off */
 #define  ATOP_PD_DAC	0x0652
@@ -69,24 +71,160 @@
 #define RING_ALIGN	8
 #define RING_MAX	(256 * 1024)	/* 16-bit size register in 8-byte units allows 512 KiB */
 
-/* mhal.ko, as Miyoo's 0628 build takes them (the SDK's DWARF) */
-s32 MHAL_AUDIO_Init(void *);
-s32 MHAL_AUDIO_SetGainOut(unsigned short dev, s16 db, s8 channel, u32 fading);
 struct gpio_chip;
 /* the kernel's own (drivers/sstar): the amp pad, and the MIU write pipe */
+int MDrv_GPIO_PadVal_Set(u8 gpio, u32 mode);
 int camdriver_gpio_direction_output(struct gpio_chip *chip, unsigned offset, int value);
 void CamOsMiuPipeFlush(void);
 
 #define GAIN_MIN	-60		/* dB, MI_AO_SetVolume's range; the control's floor is mute */
 #define GAIN_MAX	30
-#define GAIN_MUTE	-64		/* below mhal's -63 clamp: the DPGA's mute code, 0x7f */
+
+enum { BACH0, BACH1, BACH2, ATOP, CHIPTOP, NBANKS };
+
+static const phys_addr_t bank_phys[NBANKS] = {
+	[BACH0] = BACH0_PHYS, [BACH1] = BACH1_PHYS, [BACH2] = BACH2_PHYS,
+	[ATOP] = ATOP_PHYS, [CHIPTOP] = CHIPTOP_PHYS,
+};
+
+/* A read-modify-write at a byte offset into a bank, 8 or 16 bits wide */
+struct bach_write {
+	u8 bank;
+	u16 off;
+	u8 width;
+	u16 mask;
+	u16 val;
+};
+
+/*
+ * mhal's MHAL_AUDIO_Init with this board's "sstar,audio" node, every write
+ * in order; the amp goes off between the two. A register written more than
+ * once carries in its mask the bits earlier writes set, at the values they set.
+ */
+static const struct bach_write bach_init_before_amp[] = {
+	{ ATOP, 0x000, 8, 0x00ff, 0x0014 },
+	{ ATOP, 0x001, 8, 0x00ff, 0x000a },
+	{ ATOP, 0x004, 8, 0x00ff, 0x0030 },
+	{ ATOP, 0x005, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x008, 8, 0x00ff, 0x0080 },
+	{ ATOP, 0x009, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x00c, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x00d, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x010, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x011, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x014, 8, 0x00ff, 0x0077 },
+	{ ATOP, 0x015, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x018, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x019, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x01c, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x01d, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x020, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x021, 8, 0x00ff, 0x0030 },
+	{ ATOP, 0x048, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x049, 8, 0x00ff, 0x0000 },
+	{ ATOP, 0x00c, 16, 0xffff, 0x0025 },
+	{ ATOP, 0x00c, 16, 0xffff, 0x0025 },
+	{ ATOP, 0x00c, 16, 0xffff, 0x01a5 },
+};
+
+static const struct bach_write bach_init_after_amp[] = {
+	{ ATOP, 0x00c, 16, 0xffff, 0x07f7 },
+	{ ATOP, 0x014, 16, 0xffff, 0x0000 },
+	{ BACH0, 0x000, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x001, 8, 0x00ff, 0x0040 },
+	{ BACH0, 0x000, 8, 0x00ff, 0x00ff },
+	{ BACH0, 0x001, 8, 0x00ff, 0x0089 },
+	{ BACH0, 0x004, 8, 0x00ff, 0x0088 },
+	{ BACH0, 0x005, 8, 0x00ff, 0x00ff },
+	{ BACH0, 0x008, 8, 0x00ff, 0x0003 },
+	{ BACH0, 0x009, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x00c, 8, 0x00ff, 0x00b4 },
+	{ BACH0, 0x00d, 8, 0x00ff, 0x0019 },
+	{ BACH0, 0x010, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x011, 8, 0x00ff, 0x00f0 },
+	{ BACH0, 0x014, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x015, 8, 0x00ff, 0x0080 },
+	{ BACH0, 0x018, 8, 0x00ff, 0x009a },
+	{ BACH0, 0x019, 8, 0x00ff, 0x00c0 },
+	{ BACH0, 0x01c, 8, 0x00ff, 0x005a },
+	{ BACH0, 0x01d, 8, 0x00ff, 0x0055 },
+	{ BACH0, 0x024, 8, 0x00ff, 0x0009 },
+	{ BACH0, 0x025, 8, 0x00ff, 0x0002 },
+	{ BACH0, 0x028, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x029, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x02c, 8, 0x00ff, 0x007d },
+	{ BACH0, 0x02d, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x074, 8, 0x00ff, 0x001d },
+	{ BACH0, 0x075, 8, 0x00ff, 0x0002 },
+	{ BACH0, 0x074, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x075, 8, 0x00ff, 0x0000 },
+	{ BACH1, 0x038, 8, 0x00ff, 0x0003 },
+	{ BACH1, 0x039, 8, 0x00ff, 0x0000 },
+	{ BACH1, 0x058, 8, 0x00ff, 0x0003 },
+	{ BACH1, 0x039, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x04c, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x04d, 8, 0x00ff, 0x00d4 },
+	{ BACH0, 0x090, 8, 0x00ff, 0x0007 },
+	{ BACH0, 0x091, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x0a0, 8, 0x00ff, 0x0007 },
+	{ BACH0, 0x100, 8, 0x0080, 0x0080 },
+	{ BACH0, 0x1dc, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x018, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x019, 8, 0x00ff, 0x0080 },
+	{ BACH2, 0x018, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x019, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x004, 8, 0x00ff, 0x0021 },
+	{ BACH2, 0x005, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x00c, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x00d, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x010, 8, 0x00ff, 0x000a },
+	{ BACH2, 0x011, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x018, 8, 0x00ff, 0x001f },
+	{ BACH2, 0x019, 8, 0x00ff, 0x0001 },
+	{ BACH2, 0x040, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x041, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x044, 8, 0x00ff, 0x0001 },
+	{ BACH2, 0x045, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x048, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x049, 8, 0x00ff, 0x0080 },
+	{ BACH2, 0x04c, 8, 0x00ff, 0x0001 },
+	{ BACH2, 0x04d, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x050, 8, 0x00ff, 0x0000 },
+	{ BACH2, 0x051, 8, 0x00ff, 0x0080 },
+	{ BACH2, 0x080, 8, 0x00ff, 0x0001 },
+	{ BACH2, 0x081, 8, 0x00ff, 0x0000 },
+	{ BACH1, 0x13c, 8, 0x00ff, 0x0000 },
+	{ BACH1, 0x13d, 8, 0x00ff, 0x0000 },
+	{ BACH0, 0x110, 16, 0xffff, 0x0000 },
+	{ BACH0, 0x130, 16, 0xffff, 0x0000 },
+	{ BACH0, 0x100, 16, 0x0081, 0x0081 },
+	{ BACH0, 0x100, 16, 0x0081, 0x0080 },
+	{ BACH0, 0x100, 16, 0x0095, 0x0094 },
+	{ BACH1, 0x12c, 16, 0x8000, 0x0000 },
+	{ BACH1, 0x12c, 16, 0x8010, 0x0000 },
+	{ BACH1, 0x12c, 16, 0x8011, 0x0001 },
+	{ BACH0, 0x080, 16, 0x0007, 0x0007 },
+	{ BACH0, 0x080, 16, 0x003f, 0x0037 },
+	{ BACH0, 0x090, 16, 0xffff, 0x0007 },
+	{ BACH0, 0x090, 16, 0xffff, 0x0037 },
+	{ BACH0, 0x0a0, 16, 0x00ff, 0x0007 },
+	{ BACH0, 0x0a0, 16, 0x00ff, 0x0037 },
+	{ BACH0, 0x0c0, 16, 0x0007, 0x0007 },
+	{ BACH0, 0x0c0, 16, 0x003f, 0x0037 },
+	{ CHIPTOP, 0x03c, 16, 0x0200, 0x0000 },
+	{ CHIPTOP, 0x03c, 16, 0x3200, 0x0000 },
+	{ CHIPTOP, 0x03c, 16, 0x3200, 0x0000 },
+	{ BACH1, 0x01c, 16, 0x0002, 0x0002 },
+};
 
 struct chutney_snd {
 	struct device *dev;
 	struct snd_card *card;
 	struct snd_pcm_substream *substream;
+	void __iomem *bank[NBANKS];
 	void __iomem *bach;
 	void __iomem *atop;
+	u32 amp[2];			/* amp-gpio: the pad, and its level for on */
 	spinlock_t lock;		/* the registers and the stream state below */
 	int irq;
 	void *ring;
@@ -120,6 +258,18 @@ static void atop_rmw(struct chutney_snd *c, unsigned reg, u16 mask, u16 val)
 	u16 v = readw(c->atop + reg * 2);
 
 	writew((v & ~mask) | (val & mask), c->atop + reg * 2);
+}
+
+static void bach_apply(struct chutney_snd *c, const struct bach_write *w, size_t n)
+{
+	for (; n--; w++) {
+		void __iomem *a = c->bank[w->bank] + w->off;
+
+		if (w->width == 8)
+			writeb((readb(a) & ~w->mask) | w->val, a);
+		else
+			writew((readw(a) & ~w->mask) | w->val, a);
+	}
 }
 
 /* caller holds c->lock */
@@ -461,11 +611,13 @@ static const struct snd_pcm_ops chutney_snd_ops = {
 
 static int set_gain(struct chutney_snd *c, int db)
 {
-	int hw = db <= GAIN_MIN ? GAIN_MUTE : db;
+	u16 code = db <= GAIN_MIN ? DPGA_MUTE : (u8)(-2 * db);
+	unsigned long flags;
 
-	if (MHAL_AUDIO_SetGainOut(AO_DEV, hw, 0, 0) != 0 ||
-	    MHAL_AUDIO_SetGainOut(AO_DEV, hw, 1, 0) != 0)
-		return -EIO;
+	spin_lock_irqsave(&c->lock, flags);
+	bach_rmw(c, REG_DPGA_CTRL, DPGA_FADING, 0);
+	bach_rmw(c, REG_DPGA_GAIN, 0xffff, code | code << 8);
+	spin_unlock_irqrestore(&c->lock, flags);
 	c->gain_db = db;
 	return 0;
 }
@@ -511,18 +663,47 @@ static const struct snd_kcontrol_new gain_control = {
 	.tlv.p = gain_tlv,
 };
 
+static void clk_off(void *clk)
+{
+	clk_disable_unprepare(clk);
+}
+
+/* mhal's DrvAudInit, in its order. */
+static int block_init(struct chutney_snd *c)
+{
+	struct clk *clk;
+	int ret;
+
+	if (of_property_read_u32_array(c->dev->of_node, "amp-gpio", c->amp, 2)) {
+		dev_err(c->dev, "no amp-gpio in the sound node\n");
+		return -EINVAL;
+	}
+	ret = devm_gpio_request(c->dev, c->amp[0], "amp-gpio");
+	if (ret)
+		return ret;
+	clk = devm_clk_get(c->dev, NULL);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	ret = clk_prepare_enable(clk);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(c->dev, clk_off, clk);
+	if (ret)
+		return ret;
+	MDrv_GPIO_PadVal_Set(c->amp[0], 0);
+	bach_apply(c, bach_init_before_amp, ARRAY_SIZE(bach_init_before_amp));
+	camdriver_gpio_direction_output(NULL, c->amp[0], !c->amp[1]);
+	bach_apply(c, bach_init_after_amp, ARRAY_SIZE(bach_init_after_amp));
+	return 0;
+}
+
 /* The DAC's reference and output on, then the amp; left on for good. */
 static void analog_on(struct chutney_snd *c)
 {
-	u32 amp[2];
-
 	atop_rmw(c, REG_ATOP_PD, ATOP_PD_REF, 0);
 	atop_rmw(c, REG_ATOP_PD, ATOP_PD_DAC, 0);
 	msleep(10);
-	if (of_property_read_u32_array(c->dev->of_node, "amp-gpio", amp, 2) == 0)
-		camdriver_gpio_direction_output(NULL, amp[0], amp[1]);
-	else
-		dev_warn(c->dev, "no amp-gpio in the sound node\n");
+	camdriver_gpio_direction_output(NULL, c->amp[0], c->amp[1]);
 }
 
 static int chutney_snd_probe(struct platform_device *pdev)
@@ -530,22 +711,26 @@ static int chutney_snd_probe(struct platform_device *pdev)
 	struct chutney_snd *c;
 	struct snd_pcm *pcm;
 	unsigned long flags;
-	int ret;
+	int i, ret;
 
 	c = devm_kzalloc(&pdev->dev, sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
 	c->dev = &pdev->dev;
 	spin_lock_init(&c->lock);
-	c->bach = devm_ioremap(&pdev->dev, BACH0_PHYS, BANK_SIZE);
-	c->atop = devm_ioremap(&pdev->dev, ATOP_PHYS, BANK_SIZE);
-	if (!c->bach || !c->atop)
-		return -ENOMEM;
+	for (i = 0; i < NBANKS; i++) {
+		c->bank[i] = devm_ioremap(&pdev->dev, bank_phys[i], BANK_SIZE);
+		if (!c->bank[i])
+			return -ENOMEM;
+	}
+	c->bach = c->bank[BACH0];
+	c->atop = c->bank[ATOP];
 	c->irq = platform_get_irq(pdev, 0);
 	if (c->irq < 0)
 		return c->irq;
-	if (MHAL_AUDIO_Init(NULL) != 0)
-		return -ENODEV;
+	ret = block_init(c);
+	if (ret)
+		return ret;
 	spin_lock_irqsave(&c->lock, flags);
 	dma_stop(c);
 	bach_rmw(c, REG_MUX, MUX_DMA_TO_DAC, MUX_DMA_TO_DAC);

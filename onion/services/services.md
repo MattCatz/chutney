@@ -3,7 +3,7 @@
 The s6-rc services the store carries (`default.nix`, scripts in `scripts/`).
 The rootfs boots its own database (`device/rootfs/services.nix`): mounts,
 `mdevd`, the console shell, the display (`mount-config`, then `display`:
-`mhal.ko` and the KMS modules, `chutney_drm` bringing up the panel) and the
+the KMS modules, `chutney_drm` bringing up the panel) and the
 card's store (`mount-card`, `store-seed`, `mount-store`). Once the store is up, `mdev.conf` switches to this database,
 which holds those services too, and brings up its `default` bundle.
 
@@ -23,7 +23,7 @@ and down with `s6-rc -u|-d change`.
 | `load-nls` | oneshot | `mount-config` | `nls_utf8.ko`, which the FAT's `iocharset=utf8` wants |
 | `mount-sdcard` | oneshot | `load-nls` | the FAT on `/mnt/SDCARD`, before the modules so `boot-log` watches them go in |
 | `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display` | `demo.sh`'s GPL insmods from `/config/modules`; no MI module (`mi_common`, `mi_sys`, `mi_gfx`, the audio and video blocks), and nothing past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`). Not a UI dependency; `wifi` waits for its `ehci-hcd` |
-| `sound` | oneshot | `display` | `chutney_snd` (device/chutney-snd), on the `mhal` the display loaded | `rmmod`, once what plays through it is down |
+| `sound` | oneshot | `display` | `chutney_snd` (device/chutney-snd) | `rmmod`, once what plays through it is down |
 | `stock-tweaks` | oneshot | | printk level, GPIO 12 released |
 | `axp-poweron` | oneshot | `mdevd-coldplug` | `axp_test poweron` |
 | `wifi-module` | oneshot | `mount-sdcard` | `8188fu.ko` from the card |

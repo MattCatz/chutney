@@ -158,7 +158,7 @@ store.
 flowchart TB
   init["s6-linux-init (PID 1)"] --> rdb["rootfs s6-rc db<br/>device/rootfs/services.nix"]
   rdb --> base["mount-proc, mount-sys, mount-tmp,<br/>mount-devpts, console-shell"]
-  rdb --> display["mount-config, display:<br/>mhal.ko, drm, chutney_drm (shows the logo)"]
+  rdb --> display["mount-config, display:<br/>drm, chutney_drm (shows the logo)"]
   rdb --> mdevd["mdevd + coldplug"]
   mdevd -- "mmcblk0p2 appears<br/>(device/rootfs/mdev.conf)" --> mcard["mount-card:<br/>f2fs on /mnt/store"]
   mcard --> seed["store-seed:<br/>new seed from the FAT, if any"]
@@ -221,7 +221,7 @@ device/                what boots the unit
   toolchain/           Arm GCC 8.2-2018.08, Miyoo's compiler
   kernel/              vendor 4.9.84, patches, DTS, config fragment
   chutney-drm/         KMS driver for the panel and the 2D engine: the display device, the boot logo
-  chutney-snd/         ALSA driver for the line out, on mhal's audio calls
+  chutney-snd/         ALSA driver for the line out
   logo/                U-Boot's LOGO partition (panel table, boot and upgrade screens), the kernel's logo
   fwimg/               U-Boot SD upgrade image (miyoo354_fw.img, with the rootfs, miservice and LOGO)
   rootfs/              s6 rootfs squashfs, its s6-rc database, mdev rules, the KMS modules

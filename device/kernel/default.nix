@@ -63,7 +63,7 @@ stdenv.mkDerivation {
     cp ${./axp223-poweroff.c} drivers/misc/axp223-poweroff.c
     echo 'obj-y += axp223-poweroff.o' >> drivers/misc/Makefile
     mkdir -p drivers/gpu/drm/chutney
-    for f in chutney_drm.c chutney_drm.h panel_k101.h Kconfig Makefile; do
+    for f in chutney_drm.c chutney_drm.h chutney_ge.c chutney_ge.h chutney_gop.c chutney_gop.h chutney_disp.c chutney_disp.h chutney_pnl.c chutney_pnl.h panel_k101.h Kconfig Makefile; do
       cp ${../chutney-drm}/$f drivers/gpu/drm/chutney/$f
     done
     # Kconfig only: the driver is built after the tree, as an external module
@@ -104,12 +104,8 @@ stdenv.mkDerivation {
     mk -j$NIX_BUILD_CORES Image
     mk -j$NIX_BUILD_CORES zImage
     mk -j$NIX_BUILD_CORES modules
-    # chutney_drm calls into Miyoo's mhal.ko and mi_sys.ko, which this tree
-    # does not build; their exports go to this modpost pass alone (in the
-    # tree's own, they would turn it external and drop vmlinux's exports from
-    # Module.symvers).
-    mk -j$NIX_BUILD_CORES M=drivers/gpu/drm/chutney KBUILD_EXTRA_SYMBOLS=${../chutney-drm/blobs.symvers} modules
-    mk -j$NIX_BUILD_CORES M=sound/chutney KBUILD_EXTRA_SYMBOLS=${../chutney-snd/blobs.symvers} modules
+    mk -j$NIX_BUILD_CORES M=drivers/gpu/drm/chutney modules
+    mk -j$NIX_BUILD_CORES M=sound/chutney modules
     # uImage.xz is flashed into the KERNEL partition (mtd1), 2 MiB (0x200000)
     # including the 64-byte uImage header. Every built-in option counts
     # against that, so drivers the unit can load later are better as modules.

@@ -99,13 +99,10 @@ let
   # demo.sh's module loading. mmc_core, mmc_block, kdrv_sdmmc, fat and vfat
   # are built in (the rootfs reads the card before this runs); demo.sh's
   # insmods of modules /config does not carry are left out. The rootfs's
-  # display loaded mhal and chutney_drm, which drives the display, the panel
+  # display loaded chutney_drm, which drives the display, the panel
   # and the 2D engine in place of mi_disp, mi_panel, mi_gfx, fbdev.ko and
-  # /dev/l. Sound is chutney_snd, on mhal too, in place of mi_ao, mi_ai and
-  # mi_alsa: ALSA card 0, which RetroArch (tinyalsa) and SDL (alsa-lib) open
-  # directly. No MI module loads: nothing allocates from MMA, so mi_common
-  # and mi_sys would serve only their own allocations. mi_gfx must not
-  # load: its first open takes the 2D engine back from chutney_drm.
+  # /dev/l. Sound is chutney_snd, in place of mi_ao, mi_ai and mi_alsa: ALSA
+  # card 0, which RetroArch (tinyalsa) and SDL (alsa-lib) open directly. No
   # mi_gfx must not load: its first open takes the 2D engine back from chutney_drm.
   # A profile switch reruns oneshots without a down, so each must tolerate
   # what is already loaded or mounted.
@@ -128,8 +125,7 @@ let
 
   # chutney_snd, apart from load-modules so that a new build of it is
   # unloaded and loaded again: down waits for nothing holding the card, so
-  # what plays through it (onion, osd's mixer) depends on sound. It needs
-  # only mhal, which the rootfs's display loaded.
+  # what plays through it (onion, osd's mixer) depends on sound.
   loadSound = writeScript "load-sound" ''
     #!${bb}/sh
     exec ${bb}/insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko

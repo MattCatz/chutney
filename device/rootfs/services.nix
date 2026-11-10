@@ -84,13 +84,12 @@ let
         sh -l'';
     };
 
-    # The display before the store: mhal.ko (device/mhal), DRM and
-    # chutney_drm from /lib/modules, which bring up the panel and register
+    # The display before the store: DRM and chutney_drm from /lib/modules, which bring up the panel and register
     # /dev/dri/card0 (mdevd makes the node).
     display = {
       type = "oneshot";
       up = ''
-        /bin/sh -c "for m in mhal i2c-algo-bit drm drm_kms_helper chutney_drm; do insmod /lib/modules/4.9.84/$m.ko || break; done; exit 0"'';
+        /bin/sh -c "for m in i2c-algo-bit drm drm_kms_helper chutney_drm; do insmod /lib/modules/4.9.84/$m.ko || break; done; exit 0"'';
       dependencies = [ "mount-config" "mdevd" ];
     };
     # The store's database (mdev.conf switches to it) also holds the store in

@@ -4,25 +4,16 @@
  * display device and KMS, in place of Miyoo's /dev/l, mi_disp.ko,
  * mi_panel.ko and fbdev.ko.
  *
- * At load it brings the display device up through mhal.ko, as mi_disp did
- * on /dev/l's behalf, with the panel's timing (panel_k101.h), and owns the
- * device's interrupt (vsync), which mi_disp acknowledged before. The panel
- * itself is left as U-Boot brought it up: its table (device/logo) carries
- * this driver's timing, and reprogramming the DSI host would roll the
- * picture. Only a panel U-Boot left off gets the parameters, the DSI setup
- * and the init commands from here.
  *
  * Scan-out is one GOP graphics window (GOP 1, GWIN 0: fbdev.ini's layer) at
  * the panel's mode, programmed with the arguments Miyoo's 0628 fbdev.ko
- * passes. Buffers come from CMA, and so does the display device's own memory
- * (mhal's allocation callbacks). U-Boot's bootlogo shows its logo on video
  * layer 0, below the GOP; at load the rootfs's logo goes up on the GOP over
  * it, and that layer is taken down and its memory given back to the kernel
  * a vsync later. The rootfs's logo is a buffer only the plane holds: the
  * first client's frame replaces it, and that frees it.
  *
  * The other GOP (GOP 0, also one window, no scaling) is an overlay plane,
- * ARGB1555 with pixel alpha (mhal takes no 565 or 32-bit source on it, and
+ * ARGB1555 with pixel alpha (it takes no 565 or 32-bit source, and
  * this kernel's DRM core knows no 4444), placed in panel-timing pixels. The
  * master sets it with the legacy setplane ioctl; any other client (batmon,
  * under whatever owns the screen) through DRM_IOCTL_CHUTNEY_OVERLAY, the
@@ -32,21 +23,21 @@
  * /sys/devices/platform/chutney-drm/timing reports the panel size and
  * .../colortemp takes the blue light's B G R gains (128 = 1.0).
  *
- * queue comes from CMA, its interrupt is ours, and clients blit and fill
- * between their own buffers (DRM_IOCTL_CHUTNEY_GE_*) in the order mi_gfx
- * drove mhal. A queued operation holds its buffers until the engine is
- * done with them. Buffers the CPU reads back are cached
  *
- * Needs only mhal.ko (and DRM), with device/mhal's exports. mi_gfx must not
- * load beside it: its first MI_GFX_Open re-initialises the engine, moves
- * the queue and asks for the same interrupt.
+ * Needs DRM. mi_gfx must not load beside it:
+ * its first MI_GFX_Open re-initialises the engine, moves the queue and asks
+ * for the same interrupt.
  */
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/sizes.h>
 #include <linux/uaccess.h>
@@ -62,142 +53,28 @@
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 #include "chutney_drm.h"
+#include "chutney_ge.c"
+#include "chutney_gop.c"
+#include "chutney_disp.c"
+#include "chutney_pnl.c"
 #include "panel_k101.h"
 
 #define MIU_BASE	0x20000000	/* CPU physical address of MIU address 0 */
 #define GOP		1		/* fbdev.ini FB_HWLAYER_ID */
-#define GWIN		0
 #define OVERLAY_GOP	0		/* one window, cannot scale */
 #define FB_W		640		/* fbdev.ini FB_WIDTH, FB_HEIGHT */
 #define FB_H		480
 #define MAX_W		752		/* the newer panel */
 #define MAX_H		560
 
-/* mhal.ko, as Miyoo's 0628 build takes them; the MS_BOOL calls return 1. */
-enum { RGN_ARGB1555 = 0, RGN_ARGB4444 = 1, RGN_RGB565 = 5, RGN_ARGB8888 = 6 };
-enum { RGN_ALPHA_CONSTANT = 0, RGN_ALPHA_PIXEL = 1 };
-struct rgn_window { u32 x, y, width, height; };
-struct disp_alloc {			/* MHAL_DISP_AllocPhyMem_t */
-	s32 (*alloc)(u8 *name, u32 size, u64 *miu);
-	s32 (*free)(u64 miu);
-};
-struct disp_panel_config {		/* MHAL_DISP_PanelConfig_t */
-	u8 attr[96];
-	u32 timing, output_dev;
-	u8 valid;
-};
-struct disp_sync {			/* MHAL_DISP_SyncInfo_t */
-	u8 bSynm, bIop, u8Intfb;
-	u16 u16Vact, u16Vbb, u16Vfb, u16Hact, u16Hbb, u16Hfb, u16Hmid;
-	u16 u16Bvact, u16Bvbb, u16Bvfb, u16Hpw, u16Vpw;
-	u8 bIdv, bIhs, bIvs;
-	u32 u32FrameRate;
-};
-struct disp_timing { u32 timing; struct disp_sync *sync; };
-struct disp_irq_flag { u32 mask, flag; };
-struct disp_colortemp { u16 r_off, g_off, b_off, r, g, b; };
-extern u8 MHAL_DISP_InitPanelConfig(struct disp_panel_config *cfg, u8 n);
-extern u8 MHAL_DISP_DeviceCreateInstance(const struct disp_alloc *alloc, u32 id, void **ctx);
-extern u8 MHAL_DISP_DeviceDestroyInstance(void *ctx);
-extern u8 MHAL_DISP_GetDevIrq(void *ctx, u32 *irq);
-extern u8 MHAL_DISP_EnableDevIrq(void *ctx, u32 irq, u8 en);
-extern u8 MHAL_DISP_GetDevIrqFlag(void *ctx, struct disp_irq_flag *flag);
-extern u8 MHAL_DISP_ClearDevInterrupt(void *ctx, void *flag);
-extern u8 MHAL_DISP_DeviceSetBackGroundColor(void *ctx, u32 color);
-extern u8 MHAL_DISP_DeviceAddOutInterface(void *ctx, u32 intf);
-extern u8 MHAL_DISP_DeviceSetOutputTiming(void *ctx, u32 intf, const struct disp_timing *t);
-extern u8 MHAL_DISP_DeviceSetTimeZoneConfig(void *ctx, u16 *zone);
-extern u8 MHAL_DISP_DeviceEnable(void *ctx, u8 en);
-extern u8 MHAL_DISP_DeviceSetColorTempeture(void *ctx, const struct disp_colortemp *ct);
-extern u8 MHAL_DISP_VideoLayerCreateInstance(const struct disp_alloc *alloc, u32 id, void **ctx);
-extern u8 MHAL_DISP_VideoLayerDestoryInstance(void *ctx);
-extern u8 MHAL_DISP_VideoLayerBind(void *ctx, void *dev);
-extern u8 MHAL_DISP_VideoLayerUnBind(void *ctx, void *dev);
-extern u8 MHAL_DISP_VideoLayerEnable(void *ctx, u8 en);
-extern u8 MHAL_DISP_InputPortCreateInstance(const struct disp_alloc *alloc, void *layer, u32 port,
-					    void **ctx);
-extern u8 MHAL_DISP_InputPortDestroyInstance(void *ctx);
-extern u8 MHAL_DISP_InputPortEnable(void *ctx, u8 en);
-extern bool MhalPnlCreateInstance(void **ctx, u32 link);
-extern bool MhalPnlDestroyInstance(void *ctx);
-extern bool MhalPnlSetParamConfig(void *ctx, struct pnl_param *param);
-extern bool MhalPnlSetMipiDsiConfig(void *ctx, struct pnl_dsi *dsi);
-extern s32 MHAL_RGN_GopInit(void);
-extern s32 MHAL_RGN_GopSetBaseWindow(u32 gop, struct rgn_window *src, struct rgn_window *dst);
-extern s32 MHAL_RGN_GopSetColorkey(u32 gop, u8 en, u8 r, u8 g, u8 b, u32 fmt, u8 en2);
-extern s32 MHAL_RGN_GopSetAlphaType(u32 gop, u32 gwin, u32 type, u8 val);
-/* ARGB1555's alpha for A=0 (level 0) and A=1 (level 1) pixels; GOP 0 only */
-extern s32 MHAL_RGN_GopSetArgb1555AlphaVal(u32 gop, u32 gwin, u32 level, u8 val);
-extern s32 MHAL_RGN_GopSetAlphaZeroOpaque(u32 gop, u8 en, u8 const_alpha, u32 fmt);
-extern s32 MHAL_RGN_GopGwinSetPixelFormat(u32 gop, u32 gwin, u32 fmt);
-extern s32 MHAL_RGN_GopGwinSetWindow(u32 gop, u32 gwin, u32 w, u32 h, u32 stride, u32 x, u32 y);
-extern s32 MHAL_RGN_GopGwinSetBuffer(u32 gop, u32 gwin, u64 miu_addr);
-extern s32 MHAL_RGN_GopGwinEnable(u32 gop, u32 gwin);
-extern s32 MHAL_RGN_GopGwinDisable(u32 gop, u32 gwin);
-extern int MApi_GFX_SetNearestMode(u8 enable);	/* exported by device/mhal */
-
-/* mhal.ko's GFX API (apiGFX.c), as Miyoo's 0628 build takes it; the
- * GFX_Result calls return GFX_SUCCESS, and GFX_INIT_FAIL before
- * MApi_GFX_Init. */
-#define GFX_SUCCESS	1
-#define GFX_VCMD_128K	5		/* GFX_VcmqBufSize */
-#define GFX_CKEY_ARGB_EQ 4		/* GFX_ColorKeyMode, what mi_gfx passes with a key off */
 #define GE_QUEUE_SIZE	0x20000		/* mi_gfx's */
 #define GE_PHYS		0x1F281200
 #define RIU_PHYS	0x1F000000
-struct gfx_config {			/* GFX_Config */
-	u8 miu, dither;
-	u32 vcmdq_size;
-	u64 vcmdq_addr;			/* MIU */
-	u8 is_hk, is_compt;
-} __packed;
-struct gfx_buffer_info {		/* GFX_BufferInfo */
-	u64 addr;			/* MIU */
-	u32 width, height, pitch, fmt;
-};
-struct gfx_block { u16 x, y, width, height; };
-union gfx_dst_block {			/* a GFX_Block, or the unused GFX_Trapezoid */
-	struct gfx_block blk;
-	u8 trapezoid[12];
-};
-struct gfx_draw_rect {			/* GFX_DrawRect */
-	struct gfx_block src;
-	union gfx_dst_block dst;
-};
-struct gfx_rgb { u8 b, g, r, a; };	/* GFX_RgbColor */
-struct gfx_rect_fill {			/* GFX_RectFillInfo */
-	union gfx_dst_block dst;
-	u32 fmt;
-	struct gfx_rgb start, end;
-	u32 flag;
-};
-struct gfx_point { u16 x, y; };
-extern void MApi_GFX_Init(struct gfx_config *cfg);
-extern u32 MApi_GFX_SetVCmdBuffer(u64 addr, u32 size);
-extern u32 MApi_GFX_EnableVCmdQueue(u16 enable);
-extern u32 MApi_GFX_EnableAlphaBlending(u8 enable);
-extern u32 MApi_GFX_EnableDFBBlending(u8 enable);
-extern u32 MApi_GFX_SetDFBBldOP(u32 src, u32 dst);
-extern u32 MApi_GFX_SetDFBBldConstColor(struct gfx_rgb color);
-extern u32 MApi_GFX_SetDFBBldFlags(u16 flags);
-extern u32 MApi_GFX_SetSrcColorKey(u8 enable, u32 mode, u32 fmt, void *start, void *end);
-extern u32 MApi_GFX_SetDstColorKey(u8 enable, u32 mode, u32 fmt, void *start, void *end);
-extern u32 MApi_GFX_SetRotate(u32 quarter_turns);
-extern u32 MApi_GFX_SetMirror(u8 x, u8 y);
-extern u32 MApi_GFX_SetSrcBufferInfo(struct gfx_buffer_info *info, u32 offset);
-extern u32 MApi_GFX_SetDstBufferInfo(struct gfx_buffer_info *info, u32 offset);
-extern u32 MApi_GFX_SetClip(struct gfx_point *v0, struct gfx_point *v1);
-extern u32 MApi_GFX_BeginDraw(void);
-extern u32 MApi_GFX_EndDraw(void);
-extern u32 MApi_GFX_BitBlt(struct gfx_draw_rect *rect, u32 drawflag);
-extern u32 MApi_GFX_RectFill(struct gfx_rect_fill *fill);
-extern u16 MApi_GFX_SetNextTAGID(void);
-extern u8 MApi_GE_TagIsFinish(u16 tag);
-extern u8 MApi_GE_SupportInterrupt(void);
-extern u32 MAPI_GE_GetIrqNum(u32 *irq);
-extern u32 MApi_GE_EnableInterrupt(void);
-extern u32 MApi_GE_DisableInterrupt(void);
-extern u32 MApi_GE_ClearInterrupt(void);
+#define RIU_PHYS	0x1F000000	/* every register bank; the kernel maps it statically */
+#define RIU_SIZE	0x400000
+#define GOP_OFF		0x246200	/* RIU 0x123100: both planes' banks */
+#define GE_CLKGEN_PHYS	0x1F001720
+#define GE_MIU_CTRL_PHYS 0x1F000DF4
 
 /* The kernel's mmap_reserved= areas (drivers/sstar/mma_heap): the boot logo
  * is "fb". The same table mi_sys's FreeMMAPReservedArea walks. */
@@ -223,13 +100,16 @@ struct chutney {
 	struct drm_simple_display_pipe pipe;
 	struct drm_plane overlay;
 	struct drm_connector connector;
-	void *disp, *pnl;		/* mhal's display device and panel */
-	void *logo_layer, *logo_port;	/* video layer 0 and its port 0 (from the first frame) */
+	void __iomem *riu;
+	struct chutney_disp disp;
+	struct chutney_pnl pnl;
+	bool disp_made, pnl_made;	/* disp_create, pnl_create tried / succeeded */
 	bool panel_up;			/* U-Boot left the panel on (dsi_streaming) */
 	u32 irq;
 	u16 timing_w, timing_h;		/* the panel's */
 	/* hardware state last programmed, under hw_lock */
 	struct mutex hw_lock;
+	struct chutney_gop gop;
 	u32 fmt, drm_format, width, height, pitch;
 	bool gwin_on;
 	u32 ov_fmt, ov_w, ov_h, ov_pitch, ov_x, ov_y;
@@ -237,8 +117,10 @@ struct chutney {
 	/* the boot logo's reserved area: 0 shown, 1 our buffer set, 2 freed */
 	int logo;
 	struct work_struct logo_work;
-	/* the GE: every mhal GFX call under ge_lock */
+	/* the GE: every chutney_ge call under ge_lock but ge_irq_clear */
 	struct mutex ge_lock;
+	struct chutney_ge ge;
+	struct clk *ge_clk;
 	bool ge_nearest;
 	void *ge_queue;
 	dma_addr_t ge_queue_dma;
@@ -269,24 +151,22 @@ struct chutney_file {
 	bool ge_nearest;		/* the GE filter it asked for */
 };
 
-static const struct disp_alloc disp_alloc_ops;	/* mhal's memory, from CMA (below) */
-
 static u32 gop_format(u32 drm_format)
 {
 	switch (drm_format) {
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_XRGB8888:
-		return RGN_ARGB8888;
+		return GOP_ARGB8888;
 	case DRM_FORMAT_RGB565:
-		return RGN_RGB565;
+		return GOP_RGB565;
 	case DRM_FORMAT_ARGB1555:
 	case DRM_FORMAT_XRGB1555:
-		return RGN_ARGB1555;
+		return GOP_ARGB1555;
 	case DRM_FORMAT_ARGB4444:
 	case DRM_FORMAT_XRGB4444:
-		return RGN_ARGB4444;
+		return GOP_ARGB4444;
 	}
-	return RGN_ARGB8888;
+	return GOP_ARGB8888;
 }
 
 static const u32 formats[] = {
@@ -498,10 +378,10 @@ static const struct drm_connector_funcs chutney_connector_funcs = {
 /* The window over the whole panel: stretched when the timing is larger. */
 static void set_base_window(struct chutney *c)
 {
-	struct rgn_window src = { 0, 0, c->width, c->height };
-	struct rgn_window dst = { 0, 0, c->timing_w ?: c->width, c->timing_h ?: c->height };
+	struct gop_rect src = { 0, 0, c->width, c->height };
+	struct gop_rect dst = { 0, 0, c->timing_w ?: c->width, c->timing_h ?: c->height };
 
-	MHAL_RGN_GopSetBaseWindow(GOP, &src, &dst);
+	gop_set_base_window(&c->gop, GOP, &src, &dst);
 }
 
 static int chutney_check(struct drm_simple_display_pipe *pipe,
@@ -523,7 +403,7 @@ static void chutney_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc
 	struct chutney *c = pipe->crtc.dev->dev_private;
 
 	mutex_lock(&c->hw_lock);
-	MHAL_RGN_GopSetColorkey(GOP, 0, 0, 0, 0, 0, 0);
+	gop_set_colorkey(&c->gop, GOP, false, 0, 0, 0);
 	c->fmt = ~0U;
 	c->drm_format = 0;
 	c->width = 0;
@@ -537,7 +417,7 @@ static void chutney_disable(struct drm_simple_display_pipe *pipe)
 
 	drm_crtc_vblank_off(&pipe->crtc);
 	mutex_lock(&c->hw_lock);
-	MHAL_RGN_GopGwinDisable(GOP, GWIN);
+	gop_enable(&c->gop, GOP, false);
 	c->gwin_on = false;
 	mutex_unlock(&c->hw_lock);
 }
@@ -564,25 +444,25 @@ static void chutney_update(struct drm_simple_display_pipe *pipe, struct drm_plan
 		mutex_lock(&c->hw_lock);
 		if (fb->pixel_format != c->drm_format) {
 			if (fmt != c->fmt) {
-				MHAL_RGN_GopSetAlphaZeroOpaque(GOP, 0, 0, fmt);
-				MHAL_RGN_GopGwinSetPixelFormat(GOP, GWIN, fmt);
+				gop_set_alpha_zero_opaque(&c->gop, GOP, false, false, fmt);
+				gop_set_format(&c->gop, GOP, fmt);
 				c->fmt = fmt;
 				c->width = 0;
 			}
 			/* opaque, the pixels' alpha ignored */
-			MHAL_RGN_GopSetAlphaType(GOP, GWIN, RGN_ALPHA_CONSTANT, 0xff);
+			gop_set_alpha_type(&c->gop, GOP, GOP_ALPHA_CONSTANT, 0xff);
 			c->drm_format = fb->pixel_format;
 		}
 		if (w != c->width || h != c->height || fb->pitches[0] != c->pitch) {
-			MHAL_RGN_GopGwinSetWindow(GOP, GWIN, w, h, fb->pitches[0], 0, 0);
+			gop_set_window(&c->gop, GOP, w, h, fb->pitches[0], 0, 0);
 			c->width = w;
 			c->height = h;
 			c->pitch = fb->pitches[0];
 			set_base_window(c);
 		}
-		MHAL_RGN_GopGwinSetBuffer(GOP, GWIN, miu);
+		gop_set_buffer(&c->gop, GOP, miu);
 		if (!c->gwin_on) {
-			MHAL_RGN_GopGwinEnable(GOP, GWIN);
+			gop_enable(&c->gop, GOP, true);
 			c->gwin_on = true;
 		}
 		if (!READ_ONCE(c->logo)) {
@@ -641,7 +521,7 @@ static void overlay_off(struct chutney *c)
 {
 	mutex_lock(&c->hw_lock);
 	if (c->ov_on)
-		MHAL_RGN_GopGwinDisable(OVERLAY_GOP, 0);
+		gop_enable(&c->gop, OVERLAY_GOP, false);
 	c->ov_on = false;
 	c->ov_fmt = ~0U;
 	c->ov_w = 0;
@@ -677,33 +557,33 @@ static void overlay_update(struct drm_plane *plane, struct drm_plane_state *old)
 
 	mutex_lock(&c->hw_lock);
 	if (!c->ov_on) {
-		struct rgn_window full = { 0, 0, c->timing_w ?: mw, c->timing_h ?: mh };
+		struct gop_rect full = { 0, 0, c->timing_w ?: mw, c->timing_h ?: mh };
 
-		MHAL_RGN_GopSetColorkey(OVERLAY_GOP, 0, 0, 0, 0, 0, 0);
-		MHAL_RGN_GopSetBaseWindow(OVERLAY_GOP, &full, &full);
+		gop_set_colorkey(&c->gop, OVERLAY_GOP, false, 0, 0, 0);
+		gop_set_base_window(&c->gop, OVERLAY_GOP, &full, &full);
 	}
 	if (fmt != c->ov_fmt) {
-		MHAL_RGN_GopSetAlphaZeroOpaque(OVERLAY_GOP, 0, 0, fmt);
-		MHAL_RGN_GopGwinSetPixelFormat(OVERLAY_GOP, 0, fmt);
-		MHAL_RGN_GopSetAlphaType(OVERLAY_GOP, 0, RGN_ALPHA_PIXEL, 0xff);
+		gop_set_alpha_zero_opaque(&c->gop, OVERLAY_GOP, false, false, fmt);
+		gop_set_format(&c->gop, OVERLAY_GOP, fmt);
+		gop_set_alpha_type(&c->gop, OVERLAY_GOP, GOP_ALPHA_PIXEL, 0xff);
 		/* both levels come up opaque: A=0 pixels showed black */
-		MHAL_RGN_GopSetArgb1555AlphaVal(OVERLAY_GOP, 0, 0, 0x00);
-		MHAL_RGN_GopSetArgb1555AlphaVal(OVERLAY_GOP, 0, 1, 0xff);
+		gop_set_argb1555_alpha(&c->gop, OVERLAY_GOP, 0, 0x00);
+		gop_set_argb1555_alpha(&c->gop, OVERLAY_GOP, 1, 0xff);
 		c->ov_fmt = fmt;
 		c->ov_w = 0;
 	}
 	if (w != c->ov_w || h != c->ov_h || fb->pitches[0] != c->ov_pitch || x != c->ov_x ||
 	    y != c->ov_y) {
-		MHAL_RGN_GopGwinSetWindow(OVERLAY_GOP, 0, w, h, fb->pitches[0], x, y);
+		gop_set_window(&c->gop, OVERLAY_GOP, w, h, fb->pitches[0], x, y);
 		c->ov_w = w;
 		c->ov_h = h;
 		c->ov_pitch = fb->pitches[0];
 		c->ov_x = x;
 		c->ov_y = y;
 	}
-	MHAL_RGN_GopGwinSetBuffer(OVERLAY_GOP, 0, miu);
+	gop_set_buffer(&c->gop, OVERLAY_GOP, miu);
 	if (!c->ov_on) {
-		MHAL_RGN_GopGwinEnable(OVERLAY_GOP, 0);
+		gop_enable(&c->gop, OVERLAY_GOP, true);
 		c->ov_on = true;
 	}
 	mutex_unlock(&c->hw_lock);
@@ -732,10 +612,8 @@ static const struct drm_plane_helper_funcs overlay_helper_funcs = {
 static irqreturn_t chutney_vsync(int irq, void *arg)
 {
 	struct chutney *c = arg;
-	struct disp_irq_flag flag = { 0 };
 
-	MHAL_DISP_GetDevIrqFlag(c->disp, &flag);
-	MHAL_DISP_ClearDevInterrupt(c->disp, &flag);
+	disp_vsync_clear(&c->disp, disp_vsync_flag(&c->disp));
 	/* the GOP's buffer latches at vsync: the logo is hidden now */
 	if (READ_ONCE(c->logo) == 1) {
 		WRITE_ONCE(c->logo, 2);
@@ -759,10 +637,8 @@ static void logo_work(struct work_struct *work)
 
 	BUILD_BUG_ON(sizeof(struct mmap_reserved) != 52);
 	mutex_lock(&c->hw_lock);
-	if (MHAL_DISP_InputPortCreateInstance(&disp_alloc_ops, c->logo_layer, 0, &c->logo_port) == 1 &&
-	    c->logo_port)
-		MHAL_DISP_InputPortEnable(c->logo_port, 0);
-	MHAL_DISP_VideoLayerEnable(c->logo_layer, 0);
+	disp_port_create(&c->disp);
+	disp_port_disable(&c->disp);
 	mutex_unlock(&c->hw_lock);
 	for (i = 0; i < mstar_driver_boot_mmap_reserved_buffer_num; i++) {
 		struct mmap_reserved *r = &mmap_reserved_config[i];
@@ -1045,12 +921,11 @@ static struct dma_buf *chutney_prime_export(struct drm_device *drm, struct drm_g
 	return drm_gem_prime_export(drm, gem, flags);
 }
 
-/* ---- the GE: mi_gfx's calls into mhal, in its order ---- */
 static irqreturn_t ge_isr(int irq, void *arg)
 {
 	struct chutney *c = arg;
 
-	MApi_GE_ClearInterrupt();
+	ge_irq_clear(&c->ge);
 	atomic_inc(&c->ge_irqs);
 	wake_up_all(&c->ge_wq);
 	return IRQ_HANDLED;
@@ -1061,7 +936,7 @@ static bool ge_done(struct chutney *c, u16 tag)
 	bool done;
 
 	mutex_lock(&c->ge_lock);
-	done = MApi_GE_TagIsFinish(tag);
+	done = ge_tag_done(&c->ge, tag);
 	mutex_unlock(&c->ge_lock);
 	return done;
 }
@@ -1095,7 +970,7 @@ static void ge_reap(struct chutney *c)
 
 	mutex_lock(&c->ge_lock);
 	list_for_each_entry_safe(op, n, &c->ge_ops, node) {
-		if (!MApi_GE_TagIsFinish(op->tag))
+		if (!ge_tag_done(&c->ge, op->tag))
 			break;
 		list_move_tail(&op->node, &done);
 	}
@@ -1114,12 +989,11 @@ static void ge_reap_work(struct work_struct *work)
 	ge_reap(container_of(to_delayed_work(work), struct chutney, ge_reap));
 }
 
-/* The filter is mhal state every operation shares. */
+/* The filter is engine state every operation shares. */
 static void ge_filter(struct chutney *c, bool nearest)
 {
 	mutex_lock(&c->ge_lock);
-	if (c->ge_nearest != nearest && MApi_GFX_SetNearestMode(nearest) == GFX_SUCCESS)
-		c->ge_nearest = nearest;
+	c->ge_nearest = c->ge.nearest = nearest;
 	mutex_unlock(&c->ge_lock);
 }
 
@@ -1151,7 +1025,7 @@ static u32 ge_format(u32 drm_format, bool dst, u32 *cpp)
 
 /* A client's buffer as the engine's operand; the reference is the caller's. */
 static int ge_operand(struct drm_file *file, const struct drm_chutney_ge_surface *s, bool dst,
-		      struct drm_gem_object **gem, struct gfx_buffer_info *info)
+		      struct drm_gem_object **gem, struct ge_surface *info)
 {
 	u32 cpp, fmt = ge_format(s->format, dst, &cpp);
 
@@ -1166,7 +1040,7 @@ static int ge_operand(struct drm_file *file, const struct drm_chutney_ge_surface
 		*gem = NULL;
 		return -EINVAL;
 	}
-	*info = (struct gfx_buffer_info){
+	*info = (struct ge_surface){
 		.addr = to_drm_gem_cma_obj(*gem)->paddr - MIU_BASE,
 		.width = s->width,
 		.height = s->height,
@@ -1210,12 +1084,7 @@ static int chutney_ge_blit(struct drm_device *drm, void *data, struct drm_file *
 	struct drm_chutney_ge_blit *a = data;
 	struct drm_chutney_ge_rect sr = a->src_rect;
 	const struct drm_chutney_ge_rect *dr = &a->dst_rect;
-	struct gfx_buffer_info s, d;
-	struct gfx_rgb zero = { 0 };
-	struct gfx_rgb cc = { a->const_color, a->const_color >> 8, a->const_color >> 16,
-			      a->const_color >> 24 };
-	struct gfx_point v0 = { 0, 0 }, v1;
-	struct gfx_draw_rect rect;
+	struct ge_blit_args g;
 	struct ge_op *op;
 	u16 flags, tag = 0;
 	bool ok;
@@ -1229,10 +1098,10 @@ static int chutney_ge_blit(struct drm_device *drm, void *data, struct drm_file *
 	op = kzalloc(sizeof(*op), GFP_KERNEL);
 	if (!op)
 		return -ENOMEM;
-	ret = ge_operand(file, &a->src, false, &op->gem[0], &s);
+	ret = ge_operand(file, &a->src, false, &op->gem[0], &g.src);
 	if (!ret)
-		ret = ge_operand(file, &a->dst, true, &op->gem[1], &d);
-	if (!ret && !ge_rect_in(&sr, s.width, s.height))
+		ret = ge_operand(file, &a->dst, true, &op->gem[1], &g.dst);
+	if (!ret && !ge_rect_in(&sr, g.src.width, g.src.height))
 		ret = -EINVAL;
 	if (ret) {
 		drm_gem_object_unreference_unlocked(op->gem[0]);
@@ -1249,46 +1118,34 @@ static int chutney_ge_blit(struct drm_device *drm, void *data, struct drm_file *
 		sr.x += sr.w - 1;
 	if (a->mirror & CHUTNEY_GE_MIRROR_Y)
 		sr.y += sr.h - 1;
-	rect.src = (struct gfx_block){ sr.x, sr.y, sr.w, sr.h };
-	memset(&rect.dst, 0, sizeof(rect.dst));
-	rect.dst.blk = (struct gfx_block){ dr->x, dr->y, dr->w, dr->h };
-	v1 = (struct gfx_point){ d.width - 1, d.height - 1 };
+	g.sx = sr.x;
+	g.sy = sr.y;
+	g.sw = sr.w;
+	g.sh = sr.h;
+	g.dx = dr->x;
+	g.dy = dr->y;
+	g.dw = dr->w;
+	g.dh = dr->h;
+	g.src_blend = a->src_blend;
+	g.dst_blend = a->dst_blend;
+	g.blend_flags = flags;
+	g.const_color = a->const_color;
+	g.rotate = a->rotate;
+	g.mirror_x = a->mirror & CHUTNEY_GE_MIRROR_X;
+	g.mirror_y = a->mirror & CHUTNEY_GE_MIRROR_Y;
 
 	mutex_lock(&c->ge_lock);
-	MApi_GFX_BeginDraw();
-	MApi_GFX_SetSrcColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
-	MApi_GFX_SetDstColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
-	MApi_GFX_EnableAlphaBlending(1);
-	MApi_GFX_SetDFBBldOP(a->src_blend, a->dst_blend);
-	MApi_GFX_EnableDFBBlending(1);
-	MApi_GFX_SetDFBBldConstColor(cc);
-	MApi_GFX_SetDFBBldFlags(flags);
-	MApi_GFX_SetRotate(a->rotate);
-	MApi_GFX_SetMirror(!!(a->mirror & CHUTNEY_GE_MIRROR_X), !!(a->mirror & CHUTNEY_GE_MIRROR_Y));
-	MApi_GFX_SetSrcBufferInfo(&s, 0);
-	MApi_GFX_SetDstBufferInfo(&d, 0);
-	MApi_GFX_SetClip(&v0, &v1);
-	/* drawflag 1: scale, the only bit mi_gfx sets */
-	ok = MApi_GFX_BitBlt(&rect, sr.w != dr->w || sr.h != dr->h) == GFX_SUCCESS;
-	if (ok)
-		tag = MApi_GFX_SetNextTAGID();
-	MApi_GFX_EndDraw();
+	ok = !ge_blit(&c->ge, &g, &tag);
 	ret = ge_queued(c, op, ok, tag);
 	a->fence = tag;
 	return ret;
 }
 
-/* mi_gfx's QuickFill: a plain ONE, ZERO fill, colour keys off. The turn and
- * mirror the last blit left are reset (mi_gfx left them). */
 static int chutney_ge_fill(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct chutney *c = drm->dev_private;
 	struct drm_chutney_ge_fill *a = data;
-	struct gfx_rgb zero = { 0 };
-	struct gfx_rgb color = { a->color, a->color >> 8, a->color >> 16, a->color >> 24 };
-	struct gfx_point v0 = { 0, 0 }, v1;
-	struct gfx_buffer_info d;
-	struct gfx_rect_fill fill;
+	struct ge_fill_args g;
 	struct ge_op *op;
 	u16 tag = 0;
 	bool ok;
@@ -1297,36 +1154,22 @@ static int chutney_ge_fill(struct drm_device *drm, void *data, struct drm_file *
 	op = kzalloc(sizeof(*op), GFP_KERNEL);
 	if (!op)
 		return -ENOMEM;
-	ret = ge_operand(file, &a->dst, true, &op->gem[0], &d);
-	if (!ret && !ge_rect_in(&a->rect, d.width, d.height))
+	ret = ge_operand(file, &a->dst, true, &op->gem[0], &g.dst);
+	if (!ret && !ge_rect_in(&a->rect, g.dst.width, g.dst.height))
 		ret = -EINVAL;
 	if (ret) {
 		drm_gem_object_unreference_unlocked(op->gem[0]);
 		kfree(op);
 		return ret;
 	}
-	memset(&fill, 0, sizeof(fill));
-	fill.dst.blk = (struct gfx_block){ a->rect.x, a->rect.y, a->rect.w, a->rect.h };
-	fill.fmt = d.fmt;
-	fill.start = fill.end = color;
-	v1 = (struct gfx_point){ d.width - 1, d.height - 1 };
+	g.x = a->rect.x;
+	g.y = a->rect.y;
+	g.w = a->rect.w;
+	g.h = a->rect.h;
+	g.color = a->color;
 
 	mutex_lock(&c->ge_lock);
-	MApi_GFX_EnableAlphaBlending(1);
-	MApi_GFX_SetDFBBldOP(CHUTNEY_GE_BLD_ONE, CHUTNEY_GE_BLD_ZERO);
-	MApi_GFX_SetDFBBldFlags(0);
-	MApi_GFX_EnableDFBBlending(1);
-	MApi_GFX_SetSrcColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
-	MApi_GFX_SetDstColorKey(0, GFX_CKEY_ARGB_EQ, 0xf, &zero, &zero);
-	MApi_GFX_BeginDraw();
-	MApi_GFX_SetRotate(0);
-	MApi_GFX_SetMirror(0, 0);
-	MApi_GFX_SetClip(&v0, &v1);
-	MApi_GFX_SetDstBufferInfo(&d, 0);
-	ok = MApi_GFX_RectFill(&fill) == GFX_SUCCESS;
-	if (ok)
-		tag = MApi_GFX_SetNextTAGID();
-	MApi_GFX_EndDraw();
+	ok = !ge_fill(&c->ge, &g, &tag);
 	ret = ge_queued(c, op, ok, tag);
 	a->fence = tag;
 	return ret;
@@ -1341,7 +1184,7 @@ static int chutney_ge_wait(struct drm_device *drm, void *data, struct drm_file *
 
 	if (a->all) {
 		mutex_lock(&c->ge_lock);
-		tag = MApi_GFX_SetNextTAGID();
+		tag = ge_next_tag(&c->ge);
 		mutex_unlock(&c->ge_lock);
 	}
 	ret = ge_wait(c, tag);
@@ -1349,41 +1192,61 @@ static int chutney_ge_wait(struct drm_device *drm, void *data, struct drm_file *
 	return ret;
 }
 
-/* mi_gfx's Open, the queue from CMA in place of MMA: the GE answers
- * GFX_INIT_FAIL until this. */
+/* mi_gfx's Open, the queue from CMA in place of MMA. The "sstar,ge" node's
+ * clock goes onto its first parent before it is enabled, as mhal's
+ * DrvGeOsSetClkOn has it. */
 static int ge_init(struct chutney *c)
 {
-	struct gfx_config cfg = { .vcmdq_size = GE_QUEUE_SIZE, .is_hk = 1, .is_compt = 1 };
-	u32 irq = 0;
+	struct device *dev = &c->pdev->dev;
+	struct device_node *np;
+	struct clk_hw *parent;
+	u32 irq;
 	int ret;
 
-	BUILD_BUG_ON(sizeof(struct gfx_config) != 0x10);
-	BUILD_BUG_ON(sizeof(struct gfx_buffer_info) != 0x18);
-	BUILD_BUG_ON(sizeof(struct gfx_draw_rect) != 0x14);
-	BUILD_BUG_ON(sizeof(struct gfx_rect_fill) != 0x1c);
-	c->ge_queue = dma_alloc_coherent(&c->pdev->dev, GE_QUEUE_SIZE, &c->ge_queue_dma, GFP_KERNEL);
-	if (!c->ge_queue)
-		return -ENOMEM;
-	cfg.vcmdq_addr = c->ge_queue_dma - MIU_BASE;
-	MApi_GFX_Init(&cfg);
-	MApi_GFX_EnableVCmdQueue(MApi_GFX_SetVCmdBuffer(cfg.vcmdq_addr, GFX_VCMD_128K) == GFX_SUCCESS);
-	/* mi_gfx's state after Open; every operation sets its own */
-	MApi_GFX_EnableAlphaBlending(0);
-	MApi_GFX_SetDFBBldOP(0xb, CHUTNEY_GE_BLD_DESTALPHA);
-	MApi_GFX_EnableDFBBlending(1);
-	if (MApi_GE_SupportInterrupt()) {
-		MAPI_GE_GetIrqNum(&irq);
-		if (irq) {
-			ret = request_irq(irq, ge_isr, 0, "chutney-ge", c);
-			if (ret)
-				pr_warn("chutney_drm: GE irq %u: %d, polling\n", irq, ret);
-			else
-				c->ge_irq = irq;
-		}
+	np = of_find_compatible_node(NULL, NULL, "sstar,ge");
+	if (!np)
+		return -ENODEV;
+	c->ge_clk = of_clk_get(np, 0);
+	irq = irq_of_parse_and_map(np, 0);
+	of_node_put(np);
+	if (IS_ERR(c->ge_clk)) {
+		ret = PTR_ERR(c->ge_clk);
+		c->ge_clk = NULL;
+		return ret;
+	}
+	c->ge.regs = devm_ioremap(dev, GE_PHYS, GE_NREGS * 4);
+	c->ge.clkgen = devm_ioremap(dev, GE_CLKGEN_PHYS, 2);
+	c->ge.miu_ctrl = devm_ioremap(dev, GE_MIU_CTRL_PHYS, 2);
+	c->ge_queue = dma_alloc_coherent(dev, GE_QUEUE_SIZE, &c->ge_queue_dma, GFP_KERNEL);
+	if (!c->ge.regs || !c->ge.clkgen || !c->ge.miu_ctrl || !c->ge_queue) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	parent = clk_hw_get_parent_by_index(__clk_get_hw(c->ge_clk), 0);
+	if (parent)
+		clk_set_parent(c->ge_clk, parent->clk);
+	ret = clk_prepare_enable(c->ge_clk);
+	if (ret)
+		goto err;
+
+	ge_hw_init(&c->ge, c->ge_queue_dma - MIU_BASE);
+	if (irq) {
+		ret = request_irq(irq, ge_isr, 0, "chutney-ge", c);
+		if (ret)
+			pr_warn("chutney_drm: GE irq %u: %d, polling\n", irq, ret);
+		else
+			c->ge_irq = irq;
 	}
 	if (c->ge_irq)
-		MApi_GE_EnableInterrupt();
+		ge_irq_enable(&c->ge);
 	return 0;
+err:
+	if (c->ge_queue)
+		dma_free_coherent(dev, GE_QUEUE_SIZE, c->ge_queue, c->ge_queue_dma);
+	c->ge_queue = NULL;
+	clk_put(c->ge_clk);
+	c->ge_clk = NULL;
+	return ret;
 }
 
 static void ge_fini(struct chutney *c)
@@ -1394,7 +1257,7 @@ static void ge_fini(struct chutney *c)
 	if (!c->ge_queue)
 		return;
 	mutex_lock(&c->ge_lock);
-	tag = MApi_GFX_SetNextTAGID();
+	tag = ge_next_tag(&c->ge);
 	mutex_unlock(&c->ge_lock);
 	ge_wait(c, tag);
 	cancel_delayed_work_sync(&c->ge_reap);
@@ -1406,11 +1269,15 @@ static void ge_fini(struct chutney *c)
 		kfree(op);
 	}
 	if (c->ge_irq) {
-		MApi_GE_DisableInterrupt();
+		ge_irq_disable(&c->ge);
 		free_irq(c->ge_irq, c);
+		c->ge_irq = 0;
 	}
 	dma_free_coherent(&c->pdev->dev, GE_QUEUE_SIZE, c->ge_queue, c->ge_queue_dma);
 	c->ge_queue = NULL;
+	clk_disable_unprepare(c->ge_clk);
+	clk_put(c->ge_clk);
+	c->ge_clk = NULL;
 }
 
 static int chutney_open(struct drm_device *drm, struct drm_file *file)
@@ -1507,149 +1374,43 @@ static struct drm_driver chutney_driver = {
 	.minor = 0,
 };
 
-/* ---- mhal's memory: CMA, as MIU addresses (mi_disp gave it MMA) ---- */
-
-struct cma_buf {
-	struct list_head node;
-	void *vaddr;
-	dma_addr_t dma;
-	size_t size;
-};
-static struct device *cma_dev;
-static LIST_HEAD(cma_bufs);
-static DEFINE_MUTEX(cma_lock);
-
-static s32 disp_alloc(u8 *name, u32 size, u64 *miu)
-{
-	struct cma_buf *b = kzalloc(sizeof(*b), GFP_KERNEL);
-
-	if (!b)
-		return -ENOMEM;
-	b->size = PAGE_ALIGN(size);
-	b->vaddr = dma_alloc_coherent(cma_dev, b->size, &b->dma, GFP_KERNEL);
-	if (!b->vaddr) {
-		kfree(b);
-		return -ENOMEM;
-	}
-	mutex_lock(&cma_lock);
-	list_add(&b->node, &cma_bufs);
-	mutex_unlock(&cma_lock);
-	*miu = b->dma - MIU_BASE;
-	return 0;
-}
-
-static s32 disp_free(u64 miu)
-{
-	struct cma_buf *b;
-
-	mutex_lock(&cma_lock);
-	list_for_each_entry(b, &cma_bufs, node) {
-		if (b->dma - MIU_BASE == miu) {
-			list_del(&b->node);
-			mutex_unlock(&cma_lock);
-			dma_free_coherent(cma_dev, b->size, b->vaddr, b->dma);
-			kfree(b);
-			return 0;
-		}
-	}
-	mutex_unlock(&cma_lock);
-	return -EINVAL;
-}
-
-static const struct disp_alloc disp_alloc_ops = { disp_alloc, disp_free };
-
-#define DISP_INTF_LCD	16	/* mi_disp's map of /dev/l's E_MI_DISP_INTF_LCD */
-#define DISP_TIMING_USER 30	/* ... and of E_MI_DISP_OUTPUT_USER */
-
-/*
- * mi_disp's table of the 31 standard timings, with no panel info on this
- * unit: each entry invalid, holding only its timing and output device.
- */
-static void init_panel_configs(void)
-{
-	static const u8 dev[31] = {
-		2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4,
-		4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 1, 1, 0,
-	};
-	struct disp_panel_config *cfg = kcalloc(31, sizeof(*cfg), GFP_KERNEL);
-	int i;
-
-	BUILD_BUG_ON(sizeof(*cfg) != 108);
-	if (!cfg)
-		return;
-	for (i = 0; i < 31; i++) {
-		cfg[i].timing = i;
-		cfg[i].output_dev = dev[i];
-	}
-	MHAL_DISP_InitPanelConfig(cfg, 31);
-	kfree(cfg);
-}
-
-/* The device and its timing: mi_disp's Init, /dev/l's SetPubAttr, Enable. */
 static int display_init(struct chutney *c)
 {
-	const struct pnl_param *p = &k101_param;
-	struct disp_sync sync = {
-		.u16Vact = p->u16Height,
-		.u16Vbb = p->u16VSyncBackPorch,
-		.u16Vfb = p->u16VTotal - (p->u16VSyncWidth + p->u16Height + p->u16VSyncBackPorch),
-		.u16Hact = p->u16Width,
-		.u16Hbb = p->u16HSyncBackPorch,
-		.u16Hfb = p->u16HTotal - (p->u16HSyncWidth + p->u16Width + p->u16HSyncBackPorch),
-		.u16Hpw = p->u16HSyncWidth,
-		.u16Vpw = p->u16VSyncWidth,
-		.u32FrameRate = p->u16DCLK * 1000000 / (p->u16HTotal * p->u16VTotal),
-	};
-	struct disp_timing timing = { DISP_TIMING_USER, &sync };
-	u16 zone[5] = { 0 };
 	int ret;
 
-	BUILD_BUG_ON(sizeof(struct disp_sync) != 36);
-	BUILD_BUG_ON(offsetof(struct disp_sync, u16Vact) != 4);
-	BUILD_BUG_ON(offsetof(struct disp_sync, bIdv) != 28);
-	BUILD_BUG_ON(offsetof(struct disp_sync, u32FrameRate) != 32);
-	init_panel_configs();
-	if (MHAL_DISP_DeviceCreateInstance(&disp_alloc_ops, 0, &c->disp) != 1 || !c->disp)
-		return -ENODEV;
-	if (MHAL_DISP_GetDevIrq(c->disp, &c->irq) != 1)
-		return -ENODEV;
-	ret = request_irq(c->irq, chutney_vsync, IRQF_SHARED | IRQF_ONESHOT, "chutney-drm", c);
+	c->riu = devm_ioremap(&c->pdev->dev, RIU_PHYS, RIU_SIZE);
+	if (!c->riu)
+		return -ENOMEM;
+	c->disp.riu = c->riu;
+	c->pnl.riu = c->riu;
+	c->disp_made = true;
+	ret = disp_create(&c->disp);
 	if (ret)
 		return ret;
-	if (MHAL_DISP_EnableDevIrq(c->disp, c->irq, 1) != 1 ||
-	    MHAL_DISP_DeviceSetBackGroundColor(c->disp, 0x800080) != 1 ||   /* YUV black */
-	    MHAL_DISP_DeviceAddOutInterface(c->disp, DISP_INTF_LCD) != 1 ||
-	    MHAL_DISP_DeviceSetOutputTiming(c->disp, DISP_INTF_LCD, &timing) != 1)
-		return -EIO;
-	MHAL_DISP_DeviceSetTimeZoneConfig(c->disp, zone);
-	if (MHAL_DISP_DeviceEnable(c->disp, 1) != 1)
-		return -EIO;
-	/* U-Boot's logo layer, as mi_disp creates and binds it; left showing.
-	 * Its input port comes with the first frame (chutney_update): creating
-	 * the port turns it off. */
-	if (MHAL_DISP_VideoLayerCreateInstance(&disp_alloc_ops, 0, &c->logo_layer) != 1 ||
-	    !c->logo_layer)
-		return -ENODEV;
-	if (MHAL_DISP_VideoLayerBind(c->logo_layer, c->disp) != 1)
-		return -EIO;
-	c->timing_w = p->u16Width;
-	c->timing_h = p->u16Height;
+	ret = request_irq(c->disp.vsync_irq, chutney_vsync, IRQF_SHARED | IRQF_ONESHOT, "chutney-drm", c);
+	if (ret)
+		return ret;
+	c->irq = c->disp.vsync_irq;
+	disp_vsync_enable(&c->disp, true);
+	disp_set_background(&c->disp, 0x800080);	/* YUV black */
+	disp_enable(&c->disp, true);
+	c->timing_w = k101_param.u16Width;
+	c->timing_h = k101_param.u16Height;
 	return 0;
 }
 
-#define DSI_BASE	0x1f345200	/* the DSI host (mhal maps it at 0xfd345200) */
-#define DSI_CLK		0x00		/* bit 0: lane clock on */
-#define DSI_CTRL	0x14		/* bits 1:0: 0 command mode, else a video mode */
-/* Whether the DSI host is streaming video: U-Boot's bootlogo left the panel
- * on, initialised with the same commands (its LOGO partition's DISP table). */
+/*
+ * Whether U-Boot's bootlogo left the DSI host streaming video. DSI_CLK bit 0
+ * is the lane clock; DSI_CTRL bits 1:0 are 0 in command mode, else a video mode.
+ */
 static bool dsi_streaming(void)
 {
-	void __iomem *r = ioremap(DSI_BASE, 0x20);
+	void __iomem *r = ioremap(DSI_CLK, 0x20);
 	bool on;
 
 	if (!r)
 		return false;
-	on = (readl(r + DSI_CLK) & 1) && (readl(r + DSI_CTRL) & 3);
+	on = (readl(r) & 1) && (readl(r + (DSI_CTRL - DSI_CLK)) & 3);
 	iounmap(r);
 	return on;
 }
@@ -1661,38 +1422,36 @@ static bool dsi_streaming(void)
  */
 static int panel_init(struct chutney *c)
 {
+	int ret;
+
 	panel_check_layouts();
 	if (!c->panel_up) {
 		k101_dsi.pu8CmdBuf = k101_dsi_cmds;
 		k101_dsi.u32CmdBufSize = sizeof(k101_dsi_cmds);
 	}
-	if (!MhalPnlCreateInstance(&c->pnl, k101_param.eLinkType) || !c->pnl)
-		return -ENODEV;
+	ret = pnl_create(&c->pnl, k101_param.eLinkType);
+	if (ret)
+		return ret;
+	c->pnl_made = true;
 	if (c->panel_up)
 		return 0;
-	if (!MhalPnlSetParamConfig(c->pnl, &k101_param) ||
-	    !MhalPnlSetMipiDsiConfig(c->pnl, &k101_dsi))
-		return -EIO;
-	return 0;
+	ret = pnl_set_param(&c->pnl, &k101_param);
+	if (!ret)
+		ret = pnl_set_dsi(&c->pnl, &k101_dsi);
+	return ret;
 }
 
 static void display_fini(struct chutney *c)
 {
-	if (c->pnl)
-		MhalPnlDestroyInstance(c->pnl);
-	if (c->logo_port)
-		MHAL_DISP_InputPortDestroyInstance(c->logo_port);
-	if (c->logo_layer) {
-		MHAL_DISP_VideoLayerUnBind(c->logo_layer, c->disp);
-		MHAL_DISP_VideoLayerDestoryInstance(c->logo_layer);
+	if (c->pnl_made)
+		pnl_destroy(&c->pnl);
+	if (c->irq) {
+		disp_vsync_enable(&c->disp, false);
+		free_irq(c->irq, c);
+		disp_enable(&c->disp, false);
 	}
-	if (c->disp) {
-		MHAL_DISP_EnableDevIrq(c->disp, c->irq, 0);
-		if (c->irq)
-			free_irq(c->irq, c);
-		MHAL_DISP_DeviceEnable(c->disp, 0);
-		MHAL_DISP_DeviceDestroyInstance(c->disp);
-	}
+	if (c->disp_made)
+		disp_destroy(&c->disp);
 }
 
 static ssize_t timing_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1708,16 +1467,12 @@ static ssize_t colortemp_store(struct device *dev, struct device_attribute *attr
 			       const char *buf, size_t len)
 {
 	struct chutney *c = dev_get_drvdata(dev);
-	struct disp_colortemp ct = { 0 };
 	unsigned int b, g, r;
 
 	if (sscanf(buf, "%u %u %u", &b, &g, &r) != 3 || b > 255 || g > 255 || r > 255)
 		return -EINVAL;
-	ct.b = b;
-	ct.g = g;
-	ct.r = r;
 	mutex_lock(&c->hw_lock);
-	MHAL_DISP_DeviceSetColorTempeture(c->disp, &ct);
+	disp_set_colortemp(&c->disp, r, g, b);
 	mutex_unlock(&c->hw_lock);
 	return len;
 }
@@ -1749,7 +1504,6 @@ static int __init chutney_init(void)
 		goto free;
 	}
 	c->pdev = pdev;
-	cma_dev = &pdev->dev;
 	platform_set_drvdata(pdev, c);
 	ret = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
@@ -1800,7 +1554,8 @@ static int __init chutney_init(void)
 		pr_err("chutney_drm: display bring-up failed: %d\n", ret);
 		goto display;
 	}
-	MHAL_RGN_GopInit();
+	c->gop.regs = c->riu + GOP_OFF;
+	gop_init(&c->gop);
 	ret = ge_init(c);
 	if (ret)
 		goto display;
