@@ -837,6 +837,7 @@ bool sys_resume_game(int index)
             }
         }
         sync();
+        file_write(GAME_LOAD, "");
         done = sys_play(rom);
         break;
     }

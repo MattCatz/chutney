@@ -13,6 +13,9 @@
 #define CONFIG_DIR SYSDIR "/config/"
 #define CMD_TO_RUN SYSDIR "/cmd_to_run.sh"
 #define SWITCHER_FLAG SYSDIR "/.runGameSwitcher"
+/* covers --run (packages/covers/game.h) loads the auto save state of the
+ * launch this marks, whatever Tweaks says: the switcher resumes its game */
+#define GAME_LOAD "/tmp/load_game"
 #define SYSTEM_JSON SDCARD "/system.json"
 #define RETROARCH_CFG SDCARD "/RetroArch/.retroarch/retroarch.cfg"
 

@@ -10,7 +10,6 @@
  * stopped by s6, and covers --ended leaves covers as it is. */
  * a process group of its own, recorded in ./pgid for the finish, since
  * launch.sh runs RetroArch as a child and s6 signals run alone; the
- * GAME_RESET taken, the game then starting without its auto save state;
  * then the Emu launch script, or RetroArch with the game's core override.
 #include "game.h"
 
@@ -455,11 +454,12 @@ int game_run(const char *name)
         spawn(play, false);
     }
     /* the retroarch wrapper appends RA_APPENDCONFIG, whichever way it is run */
-    if (!app && exists(GAME_RESET)) {
+    if (!app && (exists(GAME_RESET) || (exists(CONFIG ".noAutoLoad") && !exists(GAME_LOAD)))) {
         put("/tmp/reset.cfg", "savestate_auto_load = \"false\"\nconfig_save_on_exit = \"false\"\n");
         setenv("RA_APPENDCONFIG", "/tmp/reset.cfg", 1);
     }
     unlink(GAME_RESET);
+    unlink(GAME_LOAD);
 
     *tz = 0;
     if ((f = fopen(CONFIG ".tz", "r"))) {

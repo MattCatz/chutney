@@ -118,6 +118,7 @@ static const char *const lcd[] = { "Off", "-0.1 V", "-0.2 V", "-0.3 V", "-0.4 V"
 
 static const tweak_t sys_rows[] = {
     { "Auto-resume last game", FLAG, ".noAutoStart", 2, NULL, 1, 0, true },
+    { "Load save state at launch", FLAG, ".noAutoLoad", 2, NULL, 1, 0, true },
     { "Start application", NUM, "startup/app", 4, apps, 0, 1 },
     { "Low battery warning", NUM, "battery/warnAt", 6, warn, 2, 5 },
     { "Low battery: save & exit", NUM, "battery/exitAt", 6, save_exit, 4, 1 },

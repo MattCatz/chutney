@@ -9,6 +9,9 @@
 
 /* The next launch starts the game without loading its auto save state */
 #define GAME_RESET "/tmp/reset_game"
+/* The next launch loads it whatever Tweaks' Load save state at launch says:
+ * the switcher's (packages/osd) */
+#define GAME_LOAD "/tmp/load_game"
 
 /* The store's copy of the launch script of the Emu config whose rompath
  * is dir */
