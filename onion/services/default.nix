@@ -98,19 +98,17 @@ let
 
   # demo.sh's module loading. mmc_core, mmc_block, kdrv_sdmmc, fat and vfat
   # are built in (the rootfs reads the card before this runs); demo.sh's
-  # insmods of modules /config does not carry are left out. /dev/mi_* get
-  # minors in load order, as demo.sh does. The rootfs's display loaded mhal
-  # and chutney_drm, which drives the display and the panel in place of
-  # mi_disp, mi_panel, fbdev.ko and /dev/l. Sound is chutney_snd, on mhal
-  # too, in place of mi_ao, mi_ai and mi_alsa: ALSA card 0, which RetroArch
-  # (tinyalsa) and SDL (alsa-lib) open directly.
+  # insmods of modules /config does not carry are left out. The rootfs's
+  # display loaded mhal and chutney_drm, which drives the display, the panel
+  # and the 2D engine in place of mi_disp, mi_panel, mi_gfx, fbdev.ko and
+  # /dev/l. Sound is chutney_snd, on mhal too, in place of mi_ao, mi_ai and
+  # mi_alsa: ALSA card 0, which RetroArch (tinyalsa) and SDL (alsa-lib) open
+  # directly. No MI module loads: nothing allocates from MMA, so mi_common
+  # and mi_sys would serve only their own allocations. mi_gfx must not
+  # load: its first open takes the 2D engine back from chutney_drm.
   # mi_gfx must not load: its first open takes the 2D engine back from chutney_drm.
   # A profile switch reruns oneshots without a down, so each must tolerate
   # what is already loaded or mounted.
-  # nothing opens them, and loaded they hold ~1.4 MB (mi_vdec's channel table
-  # alone is 960 KB); mi_ipu's accelerator is not on this chip. Screen
-  # recording will want mi_venc back, and playback mi_vdec, its vdec_fw/
-  # and mi_divp, which it imports.
   # does, for ehci-hcd (the RTL8188FU is a USB chip).
   loadNls = writeScript "load-nls" ''
     #!${bb}/sh
@@ -121,23 +119,11 @@ let
     #!${bb}/sh
     PATH=${bb}
     M=/config/modules/4.9.84
-    rc=0
-    load() {
-      m=$1; shift
-      grep -q "^$(echo $m | tr - _) " /proc/modules && return 0
-      insmod $M/$m.ko "$@" || { echo "load-modules: $m failed" >&2; return 1; }
-    }
-    for m in msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do load $m; done
-    # no mi_gfx: chutney_drm drives the 2D engine, and mi_gfx's first open
-    # would take it back
-    load mi_common || rc=1
-    if load mi_sys cmdQBufSize=128 logBufSize=0; then
-      [ -e /dev/mi_sys ] || mknod /dev/mi_sys c $(awk '$2 == "mi" { print $1 }' /proc/devices) 0
-    else
-      rc=1
-    fi
-    [ -e /dev/mi_poll ] || mknod /dev/mi_poll c $(awk '$2 == "mi_poll" { print $1 }' /proc/devices) 0
-    exit $rc
+    for m in msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do
+      grep -q "^$(echo $m | tr - _) " /proc/modules && continue
+      insmod $M/$m.ko || echo "load-modules: $m failed" >&2
+    done
+    exit 0
   '';
 
   # chutney_snd, apart from load-modules so that a new build of it is

@@ -22,7 +22,7 @@ and down with `s6-rc -u|-d change`.
 | `mount-appconfigs` | oneshot | | `/appconfigs` (NOR, jffs2) |
 | `load-nls` | oneshot | `mount-config` | `nls_utf8.ko`, which the FAT's `iocharset=utf8` wants |
 | `mount-sdcard` | oneshot | `load-nls` | the FAT on `/mnt/SDCARD`, before the modules so `boot-log` watches them go in |
-| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display` | `demo.sh`'s insmods from `/config/modules`, `/dev/mi_*`, past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`) and without the unused video blocks (`mi_divp`, `mi_vdec`, `mi_ipu`, `mi_venc`). Not a UI dependency; `wifi` waits for its `ehci-hcd` |
+| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display` | `demo.sh`'s GPL insmods from `/config/modules`; no MI module (`mi_common`, `mi_sys`, `mi_gfx`, the audio and video blocks), and nothing past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`). Not a UI dependency; `wifi` waits for its `ehci-hcd` |
 | `sound` | oneshot | `display` | `chutney_snd` (device/chutney-snd), on the `mhal` the display loaded | `rmmod`, once what plays through it is down |
 | `stock-tweaks` | oneshot | | printk level, GPIO 12 released |
 | `axp-poweron` | oneshot | `mdevd-coldplug` | `axp_test poweron` |

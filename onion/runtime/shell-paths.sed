@@ -11,15 +11,11 @@ s#LD_PRELOAD=("[^"]*libpadsp[^"]*"|[^ "]*libpadsp\.so)( |$)##g
 
 s#(\$miyoodir|/mnt/SDCARD/miyoo|/customer)/app/(audioserver|wpa_supplicant|wpa_cli|jsonval|axp_test)#@bin@/\2#g
 s#(\$miyoodir|/mnt/SDCARD/miyoo)/lib#@deps@/lib/miyoo#g
-s#PATH="\$miyoodir/app:#PATH="#g
-s#:/config:/customer/app"#"#g
 
 s#(\$sysdir|/mnt/SDCARD/\.tmp_update)/bin/#@bin@/#g
 s#(\$sysdir|/mnt/SDCARD/\.tmp_update)/bin([:"]|$)#@path@\2#g
 s#(\$sysdir|/mnt/SDCARD/\.tmp_update)/(script|res|onionVersion)#@onion@/share/chutney/\2#g
 s#(\$sysdir|/mnt/SDCARD/\.tmp_update)/lib#@deps@/lib#g
-s#(^|[ ;"(])\./bin/#\1@bin@/#g
-s#(^|[ ;"(])\./script/#\1@onion@/share/chutney/script/#g
 
 s#\$progdir/\.\./\.\./RetroArch/\.retroarch/cores/#@deps@/lib/retroarch/cores/#g
 s#/mnt/SDCARD/RetroArch/\.retroarch/cores([/"])#@deps@/lib/retroarch/cores\1#g

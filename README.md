@@ -214,7 +214,7 @@ onion/                 Onion in the store
   default.nix          Onion's applets and shell side as one output, paths pinned (pin.py)
   applets/             the applets' path rewrite (c-paths.sed) and patch
   runtime/             power, shutdown and network scripts, patches, the shell path rewrite (shell-paths.sed)
-  miyoo-blobs/         wpa_supplicant, axp_test, riu_r, tinymix, freemma
+  miyoo-blobs/         wpa_supplicant, axp_test, riu_r, tinymix
   services/            the store's s6-rc database: stock boot, the UI and games supervised (services.md)
   *.sh                 store-program wrappers
 device/                what boots the unit

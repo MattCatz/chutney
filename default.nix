@@ -39,7 +39,7 @@ let
   inherit (crossPkgs.callPackage ./packages/retroarch { }) retroarch cores;   # Plus
   retroarchMini = crossPkgs.callPackage ./packages/retroarch/retroarch.nix { miyoo354 = false; };
   miyooBlobs = crossPkgs.callPackage ./onion/miyoo-blobs {
-    inherit libmi; onionSrc = resolvedOnionSrc;
+    onionSrc = resolvedOnionSrc;
   };
   onion = crossPkgs.callPackage ./onion {
     inherit libmi; onionSrc = resolvedOnionSrc; deps = onionDeps;
