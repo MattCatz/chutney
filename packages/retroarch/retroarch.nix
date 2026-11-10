@@ -60,10 +60,10 @@
     "--disable-systemd" "--disable-v4l2" "--disable-videoprocessor" "--disable-cdrom"
     "--disable-crtswitchres" "--disable-sixel" "--disable-parport" "--disable-imageviewer"
     "--disable-discord" "--disable-translate" "--disable-accessibility" "--disable-test_drivers"
-    "--disable-online_updater" "--disable-update_cores" "--disable-update_core_info"
-    "--disable-update_assets"
+    # the online updater stays for Update Cheats
+    "--disable-update_cores" "--disable-update_core_info" "--disable-update_assets"
   ] ++ lib.optionals (!miyoo354) [
-    "--disable-cheevos" "--disable-netplaydiscovery"
+    "--disable-cheevos" "--disable-netplaydiscovery" "--disable-online_updater"
   ];
 
   # the Makefile's default is -O3; the cores build at -O2
