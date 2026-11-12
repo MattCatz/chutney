@@ -557,7 +557,7 @@ static int msc313_i2c_xfer(struct i2c_adapter *i2c_adap, struct i2c_msg msgs[],
 	ret = txed;
 
 abort:
-	pm_runtime_put(bus->dev);
+	pm_runtime_put_autosuspend(bus->dev);
 
 	return ret;
 }
@@ -720,6 +720,12 @@ static int msc313e_i2c_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, msc313ei2c);
 
+	/*
+	 * A resume and suspend pair spins 30 ms in mdelay: without the delay,
+	 * every transfer pays it.
+	 */
+	pm_runtime_set_autosuspend_delay(dev, 1000);
+	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
 
 	adap = &msc313ei2c->i2c;
@@ -740,6 +746,7 @@ static void msc313e_i2c_remove(struct platform_device *pdev)
 	struct msc313e_i2c *bus = platform_get_drvdata(pdev);
 
 	i2c_del_adapter(&bus->i2c);
+	pm_runtime_dont_use_autosuspend(bus->dev);
 	pm_runtime_force_suspend(bus->dev);
 }
 
