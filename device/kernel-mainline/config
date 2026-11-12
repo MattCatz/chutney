@@ -41,8 +41,9 @@ CONFIG_GPIO_CDEV=y
 CONFIG_GPIO_SYSFS=y
 CONFIG_GPIO_SYSFS_LEGACY=y
 
-# SoC; Thumb-2 as the vendor kernel was, for its size
-CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+# SoC; Thumb-2 for its size. -O2, not -Os: lib/zstd
+# decodes the compressed store about 1.5x faster, at 313 KB more kernel.
+CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
 CONFIG_THUMB2_KERNEL=y
 CONFIG_MMU=y
 CONFIG_ARCH_MULTIPLATFORM=y

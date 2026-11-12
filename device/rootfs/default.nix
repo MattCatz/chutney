@@ -18,8 +18,6 @@
 # The rootfs's /nix/store is the lower store of the card's Nix: a card program
 # built from the same pkgsMusl uses the rootfs's copy of a path, musl's libc.so
 # above all, so every path is kept whole.
-# the display's (kms, device/chutney-drm) and the card's (fs) sit in
-# /lib/modules and load before the store; the rest are on the miservice
 let
   db = callPackage ./services.nix { inherit console kms fs; };
 
@@ -116,12 +114,13 @@ runCommand "chutney-rootfs"
     for f in $p/bin/*; do ln -sfn $f $R/bin/$(basename $f); done
   done
 
-  # rc.init loads the display's modules before any service exists: the
-  # panel comes up whatever the card and its services do.
+  # rc.init mounts /config and loads the display's modules from it before
+  # any service exists: the panel comes up whatever the card and its
+  # services do.
   cp -r ${./skel} skel
   chmod -R u+w skel
   ${lib.optionalString (kms != null) ''
-    sed -i 's|^if { s6-rc-init|foreground { /bin/sh -c "for m in ${toString kms.loadOrder}; do insmod /lib/modules/${kms.version}/\$m.ko \|\| break; done" }\n&|' skel/rc.init
+    sed -i 's|^if { s6-rc-init|foreground { /bin/sh -c "mount -t squashfs -o ro /dev/mtdblock5 /config \&\& for m in '"$(echo $(cat ${kms}/load-paths))"'; do insmod /config/lib/modules/${kms.version}/\$m \|\| break; done" }\n&|' skel/rc.init
     grep -q insmod skel/rc.init
   ''}
   s6-linux-init-maker -c /etc/s6-linux-init/current -p /nix/profile/bin:/bin -m 0022 -1 -D default \
@@ -132,10 +131,6 @@ runCommand "chutney-rootfs"
   ln -s /mnt/store/profile $R/nix/profile   # the card's Nix profile (store-seed)
   cp ${./mdev.conf} $R/etc/mdev.conf
   install -D -m 755 ${./input-link.sh} $R/etc/mdev/input-link
-  ${lib.optionalString (kms != null) ''
-    mkdir -p $R/lib/modules/${kms.version}
-    cp ${kms}/modules/${kms.version}/*.ko $R/lib/modules/${kms.version}/
-  ''}
   ${lib.optionalString (fs != null) ''
     mkdir -p $R/lib/modules/${fs.version}
     cp ${fs}/modules/${fs.version}/*.ko $R/lib/modules/${fs.version}/

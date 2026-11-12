@@ -7,11 +7,6 @@
 # The miservice partition (mtd5, mounted at /config): this kernel's modules
 # and their firmware. The upgrade image flashes it with the kernel, so a module
 # never meets a kernel of another build.
-# kernel's module tree and the firmware its modules load, for what the
-# store's services load (USB, Wi-Fi, sound, what the kernel asks for on
-# demand). The upgrade image flashes it with the kernel, so a module never
-# meets a kernel of another build. The display's and the card's modules are
-# the rootfs's own (device/chutney-drm, fs-modules.nix).
 let
   rtl8188fu = fetchurl {
     name = "rtl8188fufw.bin";

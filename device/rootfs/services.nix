@@ -2,7 +2,8 @@
 , runCommand
 , buildPackages
 , console ? "ttyS0"   # the unit's UART; QEMU's vexpress has ttyAMA0
-, kms ? null          # device/chutney-drm: its modules are in /lib/modules
+, kms ? null
+, fs ? null
 , extra ? { }         # the store's services: given, this is the store's database;
                       # boot = false keeps one out of default (started on demand)
 }:
@@ -52,7 +53,8 @@ let
       up = "mount -t f2fs -o noatime /dev/mmcblk0p2 /mnt/store";
       dependencies = lib.optional (fs != null) "load-fs";
     };
-    mount-config = { type = "oneshot"; up = "mount -t squashfs -o ro /dev/mtdblock5 /config"; };
+    # rc.init has it mounted already when the display's modules are there.
+    mount-config = { type = "oneshot"; up = "/bin/sh -c \"[ -d /config/lib ] || mount -t squashfs -o ro /dev/mtdblock5 /config\""; };
     store-seed = {
       type = "oneshot";
       up = "${seed}/bin/store-seed";
