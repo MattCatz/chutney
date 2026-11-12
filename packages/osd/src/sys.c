@@ -348,6 +348,7 @@ void sys_settings_load(void)
         cfg.vibration = 0;
     config_int("vibration", &cfg.vibration);
     config_int("battery/warnAt", &cfg.warn_at);
+    config_int("battery/exitAt", &cfg.exit_at);
     if (config_flag(".noBatteryWarning"))
         cfg.warn_at = 0;
     if (config_flag(".menuInverted")) {

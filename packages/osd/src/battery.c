@@ -248,6 +248,12 @@ static void check(void)
     if (level != published) {
         dbg("battery %d%s", l, charging ? " charging" : "");
         publish();
+        /* covers sees .lowBat when the game ends and powers off */
+        if (!charging && cfg.exit_at > 0 && l > 0 && l <= cfg.exit_at &&
+            sys_pid("retroarch") && ra_autosave_enabled()) {
+            file_write("/tmp/.lowBat", "");
+            ra_cmd("QUIT");
+        }
     }
     screen_warning(!charging && cfg.warn_at > 0 && level < cfg.warn_at);
 }

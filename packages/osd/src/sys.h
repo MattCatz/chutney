@@ -29,6 +29,7 @@ typedef struct {
     bool disable_standby;     /* power press powers off instead of sleeping */
     bool rec_hotkey;
     int warn_at;              /* battery/warnAt */
+    int exit_at;              /* battery/exitAt: RetroArch saves and quits; 0 off */
     char language[64];
     /* Menu button actions (Onion's numbering: 0 none; in the launcher 1
      * switcher, 2 resume; in-game 1 switcher, 2 exit to menu, 3 quick switch,

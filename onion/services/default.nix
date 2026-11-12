@@ -75,26 +75,6 @@ let
     done
     exit 0
   '';
-  # Low battery: on every write of /tmp/percBat (osd's), RetroArch is asked
-  # to save and quit once the level is at or below battery/exitAt
-  lowBattery = writeScript "low-battery" ''
-    #!${bb}/sh
-    export PATH=${path}:${bb}
-    check() {
-      level=$(cat /tmp/percBat 2>/dev/null) || return 0
-      exit_at=$(cat /mnt/SDCARD/.tmp_update/config/battery/exitAt 2>/dev/null) || return 0
-      [ "$level" -gt 0 ] && [ "$exit_at" -gt 0 ] && [ "$level" -le "$exit_at" ] || return 0
-      pidof retroarch > /dev/null || return 0
-      grep -q '^savestate_auto_save = "true"' /mnt/SDCARD/RetroArch/retroarch.cfg || return 0
-      touch /tmp/.lowBat
-      printf QUIT | nc -u -w1 127.0.0.1 55355
-    }
-    while :; do
-      [ -f /tmp/percBat ] && check
-      inotifyd - /tmp/percBat:cw 2>/dev/null | head -1 > /dev/null || sleep 30
-    done
-  '';
-
   # mi_gfx must not load: its first open takes the 2D engine back from chutney_drm.
   # A profile switch reruns oneshots without a down, so each must tolerate
   # what is already loaded or mounted.
@@ -321,11 +301,6 @@ let
           ${el}/foreground { ${el}/if -n { ${bb}/test -f /mnt/SDCARD/.tmp_update/config/.blf } ${bb}/sh ${onion}/share/chutney/script/blue_light.sh check }
           ${bb}/sleep 15'';
         dependencies = [ "blue-light" "settings" ];
-      };
-      low-battery = {
-        type = "longrun";
-        run = "${lowBattery}";
-        dependencies = [ "osd" ];
       };
       achivmentsd = {
         type = "longrun";
