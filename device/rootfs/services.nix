@@ -3,7 +3,6 @@
 , buildPackages
 , console ? "ttyS0"   # the unit's UART; QEMU's vexpress has ttyAMA0
 , kms ? null          # device/chutney-drm: its modules are in /lib/modules
-, fs ? null           # device/kernel-mainline/fs-modules.nix: likewise
 , extra ? { }         # the store's services: given, this is the store's database;
                       # boot = false keeps one out of default (started on demand)
 }:
