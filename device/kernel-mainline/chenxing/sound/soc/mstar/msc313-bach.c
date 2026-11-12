@@ -364,8 +364,14 @@ static const struct snd_soc_dai_driver msc313_bach_cpu_dai_drv = {
 	},
 };
 
+/*
+ * module_get_upon_open on all three components: without it, ASoC takes a
+ * module reference per component when the card binds, and the module can
+ * never be unloaded.
+ */
 static const struct snd_soc_component_driver msc313_bach_cpu_component = {
 	.name = "msc313-bach",
+	.module_get_upon_open = 1,
 };
 /* cpu dai */
 
@@ -600,6 +606,7 @@ static const struct snd_soc_component_driver msc313_bach_codec_drv = {
 	.num_dapm_widgets	= ARRAY_SIZE(infinity_dapm_widgets),
 	.dapm_routes		= infinity_codec_routes,
 	.num_dapm_routes	= ARRAY_SIZE(infinity_codec_routes),
+	.module_get_upon_open	= 1,
 };
 /* codec */
 
@@ -1125,6 +1132,7 @@ static const struct snd_soc_component_driver msc313_soc_pcm_drv = {
 	.pointer	= msc313_bach_pcm_pointer,
 	.ack		= msc313_bach_pcm_ack,
 	.close		= msc313_bach_pcm_close,
+	.module_get_upon_open = 1,
 };
 /* pcm */
 
