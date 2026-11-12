@@ -11,6 +11,7 @@
 #include <libgen.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
+#include <linux/input.h>
 #include <math.h>
 #include <signal.h>
 #include <sound/asound.h>
@@ -450,13 +451,12 @@ void sys_set_volume(int volume)
 
 void sys_volume_boost(int delta) { volume_raw(delta, true); }
 
-#define PWM_DIR "/sys/devices/soc0/soc/1f003400.pwm/pwm/pwmchip0/"
-
+/* the DTS's levels 1-11 are Onion's 0-10; 0 is off */
 void sys_set_brightness(int level)
 {
     char s[16];
-    snprintf(s, sizeof(s), "%d", (int)lround(3.0 * exp(0.350656 * level)));
-    file_write(PWM_DIR "pwm0/duty_cycle", s);
+    snprintf(s, sizeof(s), "%d", level + 1);
+    file_write("/sys/class/backlight/backlight/brightness", s);
 }
 
 static const int rumble_ms[] = {0, 50, 100, 150};
@@ -466,11 +466,18 @@ void sys_rumble(int ms)
     if (!cfg.vibration || !ms)
         return;
     ms = ms * rumble_ms[cfg.vibration > 3 ? 3 : cfg.vibration] / 100;
-    file_write("/sys/class/gpio/export", "48");
-    file_write("/sys/class/gpio/gpio48/direction", "out");
-    file_write("/sys/class/gpio/gpio48/value", "0");
-    usleep(ms * 1000);
-    file_write("/sys/class/gpio/gpio48/value", "1");
+    /* closing the device stops and drops the effect */
+    int fd = open("/dev/input/rumble", O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    struct ff_effect e = {.type = FF_RUMBLE, .id = -1, .replay.length = ms,
+                          .u.rumble.strong_magnitude = 0xffff};
+    if (ioctl(fd, EVIOCSFF, &e) == 0) {
+        struct input_event ev = {.type = EV_FF, .code = e.id, .value = 1};
+        if (write(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
+            usleep(ms * 1000);
+    }
+    close(fd);
 }
 
 /* the cpuclock applet: prints the clock, sets it when given one */

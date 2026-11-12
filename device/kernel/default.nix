@@ -62,12 +62,6 @@ stdenv.mkDerivation {
     cp ${./infinity2m-miyoo-mini-plus.dts} arch/arm/boot/dts/infinity2m-miyoo-mini-plus.dts
     cp ${./axp223-poweroff.c} drivers/misc/axp223-poweroff.c
     echo 'obj-y += axp223-poweroff.o' >> drivers/misc/Makefile
-    mkdir -p drivers/gpu/drm/chutney
-    for f in chutney_drm.c chutney_drm.h chutney_ge.c chutney_ge.h chutney_gop.c chutney_gop.h chutney_disp.c chutney_disp.h chutney_pnl.c chutney_pnl.h panel_k101.h Kconfig Makefile; do
-      cp ${../chutney-drm}/$f drivers/gpu/drm/chutney/$f
-    done
-    # Kconfig only: the driver is built after the tree, as an external module
-    echo 'source "drivers/gpu/drm/chutney/Kconfig"' >> drivers/gpu/drm/Kconfig
     mkdir -p sound/chutney
     for f in chutney_snd.c Kconfig Makefile; do
       cp ${../chutney-snd}/$f sound/chutney/$f
@@ -104,7 +98,6 @@ stdenv.mkDerivation {
     mk -j$NIX_BUILD_CORES Image
     mk -j$NIX_BUILD_CORES zImage
     mk -j$NIX_BUILD_CORES modules
-    mk -j$NIX_BUILD_CORES M=drivers/gpu/drm/chutney modules
     mk -j$NIX_BUILD_CORES M=sound/chutney modules
     # uImage.xz is flashed into the KERNEL partition (mtd1), 2 MiB (0x200000)
     # including the 64-byte uImage header. Every built-in option counts
@@ -128,13 +121,6 @@ stdenv.mkDerivation {
       install -D -m 644 $m.ko $out/modules/4.9.84/$(basename $m).ko
       arm-linux-gnueabihf-strip --strip-unneeded $out/modules/4.9.84/$(basename $m).ko
     done
-    # KMS (device/chutney-drm): DRM core and helpers, then the driver.
-    for m in drivers/i2c/algos/i2c-algo-bit drivers/gpu/drm/drm drivers/gpu/drm/drm_kms_helper \
-             drivers/gpu/drm/chutney/chutney_drm; do
-      install -m 644 $m.ko $out/modules/4.9.84/$(basename $m).ko
-      arm-linux-gnueabihf-strip --strip-unneeded $out/modules/4.9.84/$(basename $m).ko
-    done
-    install -D -m 644 drivers/gpu/drm/chutney/chutney_drm.h $out/include/chutney_drm.h
     # the line out (device/chutney-snd)
     install -m 644 sound/chutney/chutney_snd.ko $out/modules/4.9.84/chutney_snd.ko
     arm-linux-gnueabihf-strip --strip-unneeded $out/modules/4.9.84/chutney_snd.ko

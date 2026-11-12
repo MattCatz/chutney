@@ -1,0 +1,373 @@
+--- a/drivers/usb/host/ehci-hcd.c
++++ b/drivers/usb/host/ehci-hcd.c
+@@ -170,6 +170,10 @@
+ {
+ 	u32		tmp;
+ 
++	/* host only, and no USBMODE register */
++	if (ehci->fotg210 || ehci->fusbh200)
++		return 1;
++
+ 	tmp = ehci_readl(ehci, &ehci->regs->usbmode);
+ 	return (tmp & 3) == USBMODE_CM_HC;
+ }
+@@ -213,6 +217,9 @@
+ {
+ 	u32		tmp;
+ 
++	if (ehci->fotg210 || ehci->fusbh200)
++		return;
++
+ 	tmp = ehci_readl(ehci, &ehci->regs->usbmode);
+ 	tmp |= USBMODE_CM_HC;
+ 	/* The default byte access to MMR space is LE after
+@@ -325,7 +332,7 @@
+ 		ehci_port_power(ehci, port, false);
+ 		spin_lock_irq(&ehci->lock);
+ 		ehci_writel(ehci, PORT_RWC_BITS,
+-				&ehci->regs->port_status[port]);
++				ehci_get_port_status_reg(ehci, port));
+ 	}
+ }
+ 
+@@ -509,6 +516,11 @@
+ 	else					// N microframes cached
+ 		ehci->i_thresh = 2 + HCC_ISOC_THRES(hcc_params);
+ 
++	if (ehci->fotg210 || ehci->fusbh200) {
++		ehci->i_thresh = 8;
++		ehci->periodic_count = 0;
++	}
++
+ 	/*
+ 	 * dedicate a qh for the async ring head, since we couldn't unlink
+ 	 * a 'real' qh without stopping the async schedule [4.8].  use it
+@@ -812,8 +824,7 @@
+ 			if (!(ppcd & (1 << i)))
+ 				continue;
+ 			pstatus = ehci_readl(ehci,
+-					 &ehci->regs->port_status[i]);
+-
++					ehci_get_port_status_reg(ehci, i));
+ 			if (pstatus & PORT_OWNER)
+ 				continue;
+ 			if (!(test_bit(i, &ehci->suspended_ports) &&
+@@ -908,7 +919,8 @@
+ 		return intr_submit(ehci, urb, &qtd_list, mem_flags);
+ 
+ 	case PIPE_ISOCHRONOUS:
+-		if (urb->dev->speed == USB_SPEED_HIGH)
++		if (urb->dev->speed == USB_SPEED_HIGH ||
++			(ehci->fusbh200 || ehci->fotg210))
+ 			return itd_submit (ehci, urb, mem_flags);
+ 		else
+ 			return sitd_submit (ehci, urb, mem_flags);
+--- a/drivers/usb/host/ehci-hub.c
++++ b/drivers/usb/host/ehci-hub.c
+@@ -55,7 +55,7 @@
+ 	port = HCS_N_PORTS(ehci->hcs_params);
+ 	while (port--) {
+ 		if (test_bit(port, &ehci->owned_ports)) {
+-			reg = &ehci->regs->port_status[port];
++			reg = ehci_get_port_status_reg(ehci,port);
+ 			status = ehci_readl(ehci, reg) & ~PORT_RWC_BITS;
+ 			if (!(status & PORT_POWER))
+ 				ehci_port_power(ehci, port, true);
+@@ -69,7 +69,7 @@
+ 	port = HCS_N_PORTS(ehci->hcs_params);
+ 	while (port--) {
+ 		if (test_bit(port, &ehci->owned_ports)) {
+-			reg = &ehci->regs->port_status[port];
++			reg = ehci_get_port_status_reg(ehci,port);
+ 			status = ehci_readl(ehci, reg) & ~PORT_RWC_BITS;
+ 
+ 			/* Port already owned by companion? */
+@@ -106,7 +106,7 @@
+ 			 * but if something went wrong the port must not
+ 			 * remain enabled.
+ 			 */
+-			reg = &ehci->regs->port_status[port];
++			reg = ehci_get_port_status_reg(ehci,port);
+ 			status = ehci_readl(ehci, reg) & ~PORT_RWC_BITS;
+ 			if (status & PORT_OWNER)
+ 				ehci_writel(ehci, status | PORT_CSC, reg);
+@@ -137,7 +137,7 @@
+ 	 */
+ 
+ 	while (i--)
+-		if (ehci_readl(ehci, &ehci->regs->port_status[i]) & PORT_CSC)
++		if (ehci_readl(ehci, ehci_get_port_status_reg(ehci,i)) & PORT_CSC)
+ 			return 1;
+ 
+ 	return 0;
+@@ -175,7 +175,7 @@
+ 
+ 	port = HCS_N_PORTS(ehci->hcs_params);
+ 	while (port--) {
+-		u32 __iomem	*reg = &ehci->regs->port_status[port];
++		u32 __iomem	*reg = ehci_get_port_status_reg(ehci,port);
+ 		u32		t1 = ehci_readl(ehci, reg) & ~PORT_RWC_BITS;
+ 		u32		t2 = t1 & ~PORT_WAKE_BITS;
+ 
+@@ -254,7 +254,7 @@
+ 	fs_idle_delay = false;
+ 	port = HCS_N_PORTS(ehci->hcs_params);
+ 	while (port--) {
+-		u32 __iomem	*reg = &ehci->regs->port_status [port];
++		u32 __iomem	*reg = ehci_get_port_status_reg(ehci,port);
+ 		u32		t1 = ehci_readl(ehci, reg) & ~PORT_RWC_BITS;
+ 		u32		t2 = t1 & ~PORT_WAKE_BITS;
+ 
+@@ -426,7 +426,7 @@
+ 	 */
+ 	i = HCS_N_PORTS(ehci->hcs_params);
+ 	while (i--) {
+-		temp = ehci_readl(ehci, &ehci->regs->port_status[i]);
++		temp = ehci_readl(ehci, ehci_get_port_status_reg(ehci,i));
+ 		if ((temp & PORT_PE) &&
+ 				!(temp & (PORT_SUSPEND | PORT_RESUME))) {
+ 			ehci_dbg(ehci, "Port status(0x%x) is wrong\n", temp);
+@@ -463,14 +463,14 @@
+ 	/* manually resume the ports we suspended during bus_suspend() */
+ 	i = HCS_N_PORTS (ehci->hcs_params);
+ 	while (i--) {
+-		temp = ehci_readl(ehci, &ehci->regs->port_status [i]);
++		temp = ehci_readl(ehci, ehci_get_port_status_reg(ehci,i));
+ 		temp &= ~(PORT_RWC_BITS | PORT_WAKE_BITS);
+ 		if (test_bit(i, &ehci->bus_suspended) &&
+ 				(temp & PORT_SUSPEND)) {
+ 			temp |= PORT_RESUME;
+ 			set_bit(i, &resume_needed);
+ 		}
+-		ehci_writel(ehci, temp, &ehci->regs->port_status [i]);
++		ehci_writel(ehci, temp, ehci_get_port_status_reg(ehci,i));
+ 	}
+ 
+ 	/*
+@@ -487,10 +487,10 @@
+ 
+ 	i = HCS_N_PORTS (ehci->hcs_params);
+ 	while (i--) {
+-		temp = ehci_readl(ehci, &ehci->regs->port_status [i]);
++		temp = ehci_readl(ehci, ehci_get_port_status_reg(ehci,i));
+ 		if (test_bit(i, &resume_needed)) {
+ 			temp &= ~(PORT_RWC_BITS | PORT_SUSPEND | PORT_RESUME);
+-			ehci_writel(ehci, temp, &ehci->regs->port_status [i]);
++			ehci_writel(ehci, temp, ehci_get_port_status_reg(ehci,i));
+ 		}
+ 	}
+ 
+@@ -540,7 +540,7 @@
+ 	u32			port_status;
+ 	int 			try;
+ 
+-	status_reg = &ehci->regs->port_status[portnum];
++	status_reg = ehci_get_port_status_reg(ehci,portnum);
+ 
+ 	/*
+ 	 * The controller won't set the OWNER bit if the port is
+@@ -661,7 +661,7 @@
+ 	for (i = 0; i < ports; i++) {
+ 		/* leverage per-port change bits feature */
+ 		if (ppcd & (1 << i))
+-			temp = ehci_readl(ehci, &ehci->regs->port_status[i]);
++			temp = ehci_readl(ehci, ehci_get_port_status_reg(ehci,i));
+ 		else
+ 			temp = 0;
+ 
+@@ -753,7 +753,7 @@
+ 	temp = (wIndex - 1) & 0xff;
+ 	if (temp >= HCS_N_PORTS_MAX)
+ 		temp = 0;
+-	status_reg = &ehci->regs->port_status[temp];
++	status_reg = ehci_get_port_status_reg(ehci,temp);
+ 	hostpc_reg = &ehci->regs->hostpc[temp];
+ 
+ 	/*
+@@ -1150,7 +1150,7 @@
+ 			/* Put all enabled ports into suspend */
+ 			while (ports--) {
+ 				u32 __iomem *sreg =
+-						&ehci->regs->port_status[ports];
++						ehci_get_port_status_reg(ehci,ports);
+ 
+ 				temp = ehci_readl(ehci, sreg) & ~PORT_RWC_BITS;
+ 				if (temp & PORT_PE)
+@@ -1200,14 +1200,14 @@
+ 
+ 	if (ehci_is_TDI(ehci))
+ 		return 0;
+-	reg = &ehci->regs->port_status[portnum - 1];
++	reg = ehci_get_port_status_reg(ehci,portnum - 1);
+ 	return ehci_readl(ehci, reg) & PORT_OWNER;
+ }
+ 
+ static int ehci_port_power(struct ehci_hcd *ehci, int portnum, bool enable)
+ {
+ 	struct usb_hcd *hcd = ehci_to_hcd(ehci);
+-	u32 __iomem *status_reg = &ehci->regs->port_status[portnum];
++	u32 __iomem *status_reg = ehci_get_port_status_reg(ehci,portnum);
+ 	u32 temp = ehci_readl(ehci, status_reg) & ~PORT_RWC_BITS;
+ 
+ 	if (enable)
+--- a/drivers/usb/host/ehci-mem.c
++++ b/drivers/usb/host/ehci-mem.c
+@@ -173,14 +173,17 @@
+ 		goto fail;
+ 	}
+ 
+-	/* SITD for full/low speed split ISO transfers */
+-	ehci->sitd_pool = dma_pool_create ("ehci_sitd",
+-			ehci_to_hcd(ehci)->self.sysdev,
+-			sizeof (struct ehci_sitd),
+-			32 /* byte alignment (for hw parts) */,
+-			4096 /* can't cross 4K */);
+-	if (!ehci->sitd_pool) {
+-		goto fail;
++	/* FOTG210 and FUSBH200 does not use sitds */
++	if (!(ehci->fotg210 || ehci->fusbh200)) {
++		/* SITD for full/low speed split ISO transfers */
++		ehci->sitd_pool = dma_pool_create ("ehci_sitd",
++				ehci_to_hcd(ehci)->self.sysdev,
++				sizeof (struct ehci_sitd),
++				32 /* byte alignment (for hw parts) */,
++				4096 /* can't cross 4K */);
++		if (!ehci->sitd_pool) {
++			goto fail;
++		}
+ 	}
+ 
+ 	/* Hardware periodic table */
+--- a/drivers/usb/host/ehci-sched.c
++++ b/drivers/usb/host/ehci-sched.c
+@@ -1514,7 +1514,8 @@
+ 			do {
+ 				start--;
+ 				/* check schedule: enough space? */
+-				if (stream->highspeed) {
++				if (stream->highspeed ||
++						(ehci->fusbh200 || ehci->fotg210)) {
+ 					if (itd_slot_ok(ehci, stream, start))
+ 						done = 1;
+ 				} else {
+@@ -1851,12 +1852,12 @@
+ 
+ 			/* HC need not update length with this error */
+ 			if (!(t & EHCI_ISOC_BABBLE)) {
+-				desc->actual_length = EHCI_ITD_LENGTH(t);
++				desc->actual_length = ehci_itd_len(ehci, desc, t);
+ 				urb->actual_length += desc->actual_length;
+ 			}
+ 		} else if (likely((t & EHCI_ISOC_ACTIVE) == 0)) {
+ 			desc->status = 0;
+-			desc->actual_length = EHCI_ITD_LENGTH(t);
++			desc->actual_length = ehci_itd_len(ehci, desc, t);
+ 			urb->actual_length += desc->actual_length;
+ 		} else {
+ 			/* URB was too late */
+--- a/drivers/usb/host/ehci.h
++++ b/drivers/usb/host/ehci.h
+@@ -222,6 +222,8 @@
+ 	unsigned		spurious_oc:1;
+ 	unsigned		is_aspeed:1;
+ 	unsigned		zx_wakeup_clear_needed:1;
++	unsigned		fusbh200:1;	/* Faraday fusb200 */
++	unsigned		fotg210:1;	/* Faraday fotg210 */
+ 
+ 	/* required for usb32 quirk */
+ 	#define OHCI_CTRL_HCFS          (3 << 6)
+@@ -258,6 +260,18 @@
+ 						/* us budgeted per uframe */
+ 	struct list_head	tt_list;
+ 
++#ifdef CONFIG_HAVE_BROKEN_EHCI_HCD
++	/* Overrides to fix up broken implementations */
++	/* Broken IO */
++	void (*ehci_writel)(const struct ehci_hcd *ehci, const unsigned int val, __u32 __iomem *regs);
++	unsigned int (*ehci_readl)(const struct ehci_hcd *ehci, __u32 __iomem *regs);
++	/* Fix up port status register being in the wrong place */
++	u32 __iomem *(*get_port_status_reg)(struct ehci_hcd *ehci, unsigned portnum);
++	bool (*get_port_occ)(struct ehci_hcd *ehci);
++	void (*enable_port_occ)(struct ehci_hcd *ehci, u32 portsc);
++	unsigned int (*port_speed)(struct ehci_hcd *ehci, unsigned int portsc);
++#endif
++
+ 	/* platform-specific data -- must come last */
+ 	unsigned long		priv[] __aligned(sizeof(s64));
+ };
+@@ -664,6 +678,10 @@
+ static inline unsigned int
+ ehci_port_speed(struct ehci_hcd *ehci, unsigned int portsc)
+ {
++#ifdef CONFIG_HAVE_BROKEN_EHCI_HCD
++	if (ehci->port_speed)
++		return ehci->port_speed(ehci, portsc);
++#endif
+ 	if (ehci_is_TDI(ehci)) {
+ 		switch ((portsc >> (ehci->has_hostpc ? 25 : 26)) & 3) {
+ 		case 0:
+@@ -762,8 +780,13 @@
+ 		readl_be(regs) :
+ 		readl(regs);
+ #else
+-	return readl(regs);
++#ifdef CONFIG_HAVE_BROKEN_EHCI_HCD
++	if (ehci->ehci_readl)
++		return ehci->ehci_readl(ehci, regs);
++	else
+ #endif
++		return readl(regs);
++#endif
+ }
+ 
+ #ifdef CONFIG_SOC_IMX28
+@@ -778,6 +801,7 @@
+ {
+ }
+ #endif
++
+ static inline void ehci_writel(const struct ehci_hcd *ehci,
+ 		const unsigned int val, __u32 __iomem *regs)
+ {
+@@ -788,6 +812,10 @@
+ #else
+ 	if (ehci->imx28_write_fix)
+ 		imx28_ehci_writel(val, regs);
++#ifdef CONFIG_HAVE_BROKEN_EHCI_HCD
++	else if (ehci->ehci_writel)
++		ehci->ehci_writel(ehci, val, regs);
++#endif
+ 	else
+ 		writel(val, regs);
+ #endif
+@@ -910,4 +938,30 @@
+ extern int	ehci_hub_control(struct usb_hcd	*hcd, u16 typeReq, u16 wValue,
+ 				 u16 wIndex, char *buf, u16 wLength);
+ 
++static inline u32 __iomem *ehci_get_port_status_reg(struct ehci_hcd *ehci, unsigned portnum)
++{
++#ifdef CONFIG_HAVE_BROKEN_EHCI_HCD
++	if (ehci->get_port_status_reg)
++		return ehci->get_port_status_reg(ehci, portnum);
++#endif
++	return &ehci->regs->port_status[portnum];
++}
++
++static inline void ehci_enable_port_occ(struct ehci_hcd *ehci, u32 temp, u32 __iomem * status_reg)
++{
++#ifdef CONFIG_HAVE_BROKEN_EHCI_HCD
++	if (ehci->enable_port_occ)
++		ehci->enable_port_occ(ehci, temp);
++#endif
++	ehci_writel(ehci, temp | PORT_OCC, status_reg);
++
++}
++
++static inline unsigned int ehci_itd_len(struct ehci_hcd *ehci, struct usb_iso_packet_descriptor *desc, u32 t)
++{
++	if(ehci->fotg210 || ehci->fusbh200)
++		return desc->length - EHCI_ITD_LENGTH (t);
++	else
++		return EHCI_ITD_LENGTH(t);
++}
+ #endif /* __LINUX_EHCI_HCD_H */

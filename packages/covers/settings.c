@@ -16,7 +16,6 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <limits.h>
-#include <math.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <signal.h>
@@ -31,7 +30,7 @@
 
 #define SDCARD      "/mnt/SDCARD"
 #define SYSTEM_JSON SDCARD "/system.json"
-#define PWM_DUTY    "/sys/devices/soc0/soc/1f003400.pwm/pwm/pwmchip0/pwm0/duty_cycle"
+#define BRIGHTNESS  "/sys/class/backlight/backlight/brightness"   /* 1-11 is Onion's 0-10 */
 #define MAX_LANG    64
 #define ROW_W       460
 
@@ -149,9 +148,9 @@ static void sys_write(const char *key, cJSON *v)
 
 static void backlight(int level)
 {
-    FILE *f = fopen(PWM_DUTY, "w");
+    FILE *f = fopen(BRIGHTNESS, "w");
     if (!f) return;
-    fprintf(f, "%d", (int)lround(3.0 * exp(0.350656 * level)));   /* Onion's curve, as osd's */
+    fprintf(f, "%d", level + 1);
     fclose(f);
 }
 

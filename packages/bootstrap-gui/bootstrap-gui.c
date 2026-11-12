@@ -17,7 +17,7 @@
 #include <unistd.h>
 
 #define WPA_CTRL   "/var/run/wpa_supplicant/wlan0"
-#define INPUT_DEV  "/dev/input/event0"
+#define INPUT_DEV  "/dev/input/keys"
 #define MAX_NETS   48
 #define CONNECT_TIMEOUT_MS 20000
 

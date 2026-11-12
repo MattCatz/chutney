@@ -3,10 +3,9 @@
  * The display device, as mhal.ko's DISP layers drive it. Register offsets
  * are from RIU phys 0x1F000000 (mhal's 0xFD000000 + x).
  *
- * Two interrupts come from the "sstar,disp" node: index 0 the vsync, which
- * the caller requests, and index 1 the time zones (vsync and data-enable
- * edges), which mhal took for itself and disp_create takes here; nothing
- * reads its flags but its own handler, which only acknowledges them.
+ * The clocks are written as mhal's clock calls leave them on a running unit,
+ * not through the clock framework: linux-chenxing's clkgen has no complete
+ * parent tables for them.
  */
 #include "chutney_disp.h"
 
@@ -34,9 +33,8 @@
 #define MOPG_DBF	0x280bfc	/* bit 8: latch the MOP's double buffer */
 #define MOPG_GWIN0	0x280c00	/* window 0 (the logo's port 0) */
 #define MOP_ROT		0x281a00
-
-/* the sstar,disp clocks' rates (DrvDispIfDeviceCreateInstance's table) */
-static const unsigned long disp_clk_rate[3] = { 320000000, 432000000, 216000000 };
+#define CLK_DISP	0x20714c	/* disp_432 [3:0], disp_216 [11:8]: bit 0 of each gates */
+#define CLK_MOP		0x207150	/* bits 3:0, bit 0 gates */
 
 /* tHDTVYuv2rgb and tVideoColorCorrectionMatrix */
 static const s16 yuv_hdtv[9] = { 1836, 1192, 0, -547, 1192, -218, 0, 1192, 2166 };
@@ -178,43 +176,18 @@ static void disp_tz_mask(struct chutney_disp *d, bool on)
 	disp_rmw(d, TZ_MASK, on ? 0 : 0xb, 0xb);
 }
 
-/* DrvDispOsSetClkOn: each clock just above its rate, as mhal rounds it */
-static int disp_clocks_on(struct chutney_disp *d)
+/* DrvDispOsSetClkOn: MOP, disp_432 and disp_216 on their first parents */
+static void disp_clocks_on(struct chutney_disp *d)
 {
-	int i, ret;
-
-	if (of_clk_get_parent_count(d->np) != 3)
-		return -ENODEV;
-	for (i = 0; i < 3; i++) {
-		struct clk *c = of_clk_get(d->np, i);
-
-		if (IS_ERR(c))
-			return PTR_ERR(c);
-		clk_set_rate(c, clk_round_rate(c, disp_clk_rate[i]) + 1000000);
-		ret = clk_prepare_enable(c);
-		if (ret) {
-			clk_put(c);
-			return ret;
-		}
-		d->clk[i] = c;
-	}
-	return 0;
+	disp_wr(d, CLK_MOP, 0);
+	disp_wr(d, CLK_DISP, 0);
 }
 
 /* DrvDispOsSetClkOff */
 static void disp_clocks_off(struct chutney_disp *d)
 {
-	int i;
-
-	if (!d->np || of_clk_get_parent_count(d->np) != 3)
-		return;
-	for (i = 0; i < 3; i++) {
-		if (!d->clk[i])
-			continue;
-		clk_disable_unprepare(d->clk[i]);
-		clk_put(d->clk[i]);
-		d->clk[i] = NULL;
-	}
+	disp_rmw(d, CLK_MOP, 1, 1);
+	disp_rmw(d, CLK_DISP, 0x101, 0x101);
 }
 
 static irqreturn_t disp_tz_isr(int irq, void *arg)
@@ -247,15 +220,11 @@ int disp_create(struct chutney_disp *d)
 {
 	int ret;
 
-	d->np = of_find_compatible_node(NULL, NULL, "sstar,disp");
-	if (!d->np)
-		return -ENODEV;
 	d->vsync_irq = irq_of_parse_and_map(d->np, 0);
 	if (!d->vsync_irq)
 		return -ENODEV;
-	ret = disp_clocks_on(d);
-	if (ret)
-		return ret;
+	disp_clocks_on(d);
+	d->clocks_on = true;
 	disp_hw_init(d);
 	ret = disp_tz_request(d);
 	if (ret)
@@ -267,11 +236,11 @@ int disp_create(struct chutney_disp *d)
 /* MHAL_DISP_DeviceDestroyInstance */
 void disp_destroy(struct chutney_disp *d)
 {
-	disp_clocks_off(d);
+	if (d->clocks_on)
+		disp_clocks_off(d);
+	d->clocks_on = false;
 	disp_tz_free(d);
 	disp_tz_mask(d, false);
-	of_node_put(d->np);
-	d->np = NULL;
 }
 
 /* _DrvDispIrqTimeZoneCb */

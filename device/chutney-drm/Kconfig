@@ -1,8 +1,8 @@
 config DRM_CHUTNEY
 	tristate "Miyoo Mini Plus panel (SigmaStar GOP) KMS"
-	depends on DRM
+	depends on DRM && OF
 	select DRM_KMS_HELPER
-	select DRM_GEM_CMA_HELPER
+	select DRM_GEM_DMA_HELPER
 	help
 	  KMS for the Miyoo Mini Plus panel, the display device, the GOPs
 	  and the 2D engine, in place of Miyoo's mhal.ko, mi_disp.ko,

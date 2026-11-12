@@ -36,7 +36,7 @@
 #include "plat.h"
 #include "settings.h"
 
-#define INPUT_DEV  "/dev/input/event0"
+#define INPUT_DEV  "/dev/input/keys"
 #define MAX_TOK    12
 #define FAV_DIR    "/mnt/SDCARD/Covers"
 #define FAV_PATH   FAV_DIR "/favourites"

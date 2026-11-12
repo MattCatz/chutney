@@ -3,7 +3,6 @@
 , python3
 , kernel
 , rootfs ? null
-, miservice ? null   # device/miyoo-blobs: /config
 , miservice ? null
 , logo ? null
 , baseDate ? "20261029"

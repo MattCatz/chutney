@@ -8,19 +8,18 @@
 #include "panel_k101.h"
 
 #include <linux/clk.h>
-#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/string.h>
-extern int mdrv_padmux_active(void);	/* the vendor kernel's padmux driver */
 #define rd16(p, a)	readw((p)->riu + ((a) - 0x1F000000))
 #define wr16(p, a, v)	writew(v, (p)->riu + ((a) - 0x1F000000))
 #define rd32(p, a)	readl((p)->riu + ((a) - 0x1F000000))
 #define wr32(p, a, v)	writel(v, (p)->riu + ((a) - 0x1F000000))
 #define pnl_msleep(ms)	msleep(ms)
 #define pnl_usleep(us)	usleep_range(us, (us) + 1)
-#define padmux_active()	mdrv_padmux_active()
+/* the MIPI pads are pinctrl's (the device tree's tx_mipi group) */
+#define padmux_active()	true
 
 #define PNL_LINK_MIPI_DSI_HAL	11
 
@@ -76,7 +75,19 @@ extern int mdrv_padmux_active(void);	/* the vendor kernel's padmux driver */
 #define DSI_PHY_TIM	0x1F345310
 #define DSI_CMD_FIFO	0x1F345400
 
-/* DrvPnlOsSetClkOn: each clock's parent, by index */
+/*
+ * DrvPnlOsSetClkOn: each clock's parent, by index: the mux at bits 2 up,
+ * bit 0 the gate. Written directly, as mhal's clock calls leave them on a
+ * running unit: linux-chenxing's clocks lack the DAC's and complete parent
+ * tables.
+ */
+static const u32 pnl_clk_reg[PNL_NCLK] = {
+	0x1F2266D4,	/* hdmi */
+	0x1F2266D8,	/* dac */
+	CLK_SC_PIXEL,
+	0x1F2071BC,	/* mipi_tx_dsi */
+	0x1F2266DC,	/* mipi_tx_dsi_apb */
+};
 static const u8 pnl_clk_parent[PNL_NCLK] = { 1, 1, 10, 0, 1 };
 
 /* the LPLL for a DSI link: u16LoopGainDsi, u16LoopDivDsi, LPLLSettingTBL */
@@ -153,54 +164,24 @@ static void clk_sc_pixel(struct chutney_pnl *p, bool en, u32 rate)
  * MhalPnlCreateInstance: the five clocks onto their parents and on, then
  * HalPnlGetTtlMipiDsiSupported's strap check (_HalPnlIfSetInitConfig).
  */
-static int pnl_clk_on(struct chutney_pnl *p)
+static void pnl_clk_on(struct chutney_pnl *p)
 {
-	struct device_node *np = of_find_compatible_node(NULL, NULL, "sstar,pnl");
-	int i, ret = 0;
+	int i;
 
-	if (!np)
-		return -ENODEV;
-	if (of_clk_get_parent_count(np) != PNL_NCLK) {
-		of_node_put(np);
-		return -ENODEV;
-	}
-	for (i = 0; i < PNL_NCLK; i++) {
-		struct clk *clk = of_clk_get(np, i);
-		struct clk_hw *parent;
-
-		if (IS_ERR(clk)) {
-			ret = PTR_ERR(clk);
-			break;
-		}
-		parent = clk_hw_get_parent_by_index(__clk_get_hw(clk), pnl_clk_parent[i]);
-		if (parent)
-			clk_set_parent(clk, parent->clk);
-		/* mhal goes on without a clock that does not start */
-		if (clk_prepare_enable(clk)) {
-			pr_warn("chutney_drm: panel clock %d did not start\n", i);
-			clk_put(clk);
-			continue;
-		}
-		p->clk[i] = clk;
-	}
-	of_node_put(np);
-	if (ret)
-		pnl_destroy(p);
-	return ret;
+	for (i = 0; i < PNL_NCLK; i++)
+		wr16(p, pnl_clk_reg[i], pnl_clk_parent[i] << 2 | (rd16(p, pnl_clk_reg[i]) & ~0x3f));
+	p->clocks_on = true;
 }
 
 int pnl_create(struct chutney_pnl *p, u32 link)
 {
 	u16 v;
-	int ret;
 
 	p->link = link;
 	p->have_param = p->have_dsi = false;
 	memset(&p->par, 0, sizeof(p->par));
 	memset(&p->dsi, 0, sizeof(p->dsi));
-	ret = pnl_clk_on(p);
-	if (ret)
-		return ret;
+	pnl_clk_on(p);
 	rmw16(p, TTL_DSI_CTRL, 0, 0x100);
 	v = rd16(p, TTL_DSI_STRAP);
 	if (((v >> 5 & 3) == 0 || (v >> 5 & 3) == 3) && ((v >> 3 & 3) == 0 || (v >> 3 & 3) == 3) &&
@@ -214,13 +195,11 @@ void pnl_destroy(struct chutney_pnl *p)
 {
 	int i;
 
-	for (i = 0; i < PNL_NCLK; i++) {
-		if (!p->clk[i])
-			continue;
-		clk_disable_unprepare(p->clk[i]);
-		clk_put(p->clk[i]);
-		p->clk[i] = NULL;
-	}
+	if (!p->clocks_on)
+		return;
+	for (i = 0; i < PNL_NCLK; i++)
+		rmw16(p, pnl_clk_reg[i], 1, 1);
+	p->clocks_on = false;
 }
 
 /*

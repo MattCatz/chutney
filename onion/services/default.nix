@@ -16,7 +16,9 @@
 , achivmentsd
 , lighttpd
 , deps
-, chutneySnd   # the line out's ALSA module (device/chutney-snd)
+, kmod
+, chutneyDrm
+, fsModules
 }:
 
 # The store's half of the boot, as services in the store's s6-rc database
@@ -48,9 +50,7 @@ let
       case "$comm" in osd|s6-*|sshd|dropbear|sleep) continue ;; esac
       kill -STOP $pid 2>/dev/null
     done
-    echo 4 > /sys/class/gpio/export 2>/dev/null
-    echo out > /sys/devices/gpiochip0/gpio/gpio4/direction
-    echo 0 > /sys/devices/gpiochip0/gpio/gpio4/value
+    echo 4 > /sys/class/backlight/backlight/bl_power
     gov=/sys/devices/system/cpu/cpufreq/policy0/scaling_governor
     cat $gov > /run/suspend.governor
     echo powersave > $gov
@@ -67,8 +67,7 @@ let
     #!${bb}/sh
     gov=/sys/devices/system/cpu/cpufreq/policy0/scaling_governor
     [ -f /run/suspend.governor ] && cat /run/suspend.governor > $gov
-    echo 1 > /sys/devices/gpiochip0/gpio/gpio4/value
-    echo 4 > /sys/class/gpio/unexport 2>/dev/null
+    echo 0 > /sys/class/backlight/backlight/bl_power
     for p in /proc/[0-9]*; do
       pid=''${p#/proc/}
       [ "$pid" -gt 2 ] || continue
@@ -96,52 +95,40 @@ let
     done
   '';
 
-  # demo.sh's module loading. mmc_core, mmc_block, kdrv_sdmmc, fat and vfat
-  # are built in (the rootfs reads the card before this runs); demo.sh's
-  # insmods of modules /config does not carry are left out. The rootfs's
-  # display loaded chutney_drm, which drives the display, the panel
-  # and the 2D engine in place of mi_disp, mi_panel, mi_gfx, fbdev.ko and
-  # /dev/l. Sound is chutney_snd, in place of mi_ao, mi_ai and mi_alsa: ALSA
-  # card 0, which RetroArch (tinyalsa) and SDL (alsa-lib) open directly. No
   # mi_gfx must not load: its first open takes the 2D engine back from chutney_drm.
   # A profile switch reruns oneshots without a down, so each must tolerate
   # what is already loaded or mounted.
-  # does, for ehci-hcd (the RTL8188FU is a USB chip).
-  loadNls = writeScript "load-nls" ''
-    #!${bb}/sh
-    ${bb}/grep -q '^nls_utf8 ' /proc/modules && exit 0
-    exec ${bb}/insmod /config/modules/4.9.84/nls_utf8.ko
-  '';
+  modprobe = "${kmod}/bin/modprobe -d /config";
   loadModules = writeScript "load-modules" ''
     #!${bb}/sh
-    PATH=${bb}
-    M=/config/modules/4.9.84
-    for m in msdos ntfs ehci-hcd usb-storage sd_mod mdrv_crypto; do
-      grep -q "^$(echo $m | tr - _) " /proc/modules && continue
-      insmod $M/$m.ko || echo "load-modules: $m failed" >&2
+    for m in msdos ntfs3 phy-msc313-usb ehci-fotg210 usb-storage sd_mod; do
+      ${modprobe} $m || echo "load-modules: $m failed" >&2
     done
     exit 0
   '';
 
-  # chutney_snd, apart from load-modules so that a new build of it is
-  # unloaded and loaded again: down waits for nothing holding the card, so
-  # what plays through it (onion, osd's mixer) depends on sound.
+  # The line out (msc313-bach), apart from load-modules so that a new build
+  # of it is unloaded and loaded again: down waits for nothing holding the
+  # card, so what plays through it (onion, osd's mixer) depends on sound.
   loadSound = writeScript "load-sound" ''
     #!${bb}/sh
-    exec ${bb}/insmod ${chutneySnd}/modules/4.9.84/chutney_snd.ko
+    exec ${modprobe} msc313-bach
   '';
 
   stockTweaks = writeScript "stock-tweaks" ''
     #!${bb}/sh
-    echo 3 > /proc/sys/kernel/printk
     echo 12 > /sys/class/gpio/unexport 2> /dev/null
     exit 0
   '';
+  # The module tree is /config's, not /lib/modules.
+  modprobeHelper = writeScript "modprobe" ''
+    #!${bb}/sh
+    exec ${modprobe} "$@"
+  '';
   wifiModule = writeScript "wifi-module" ''
     #!${bb}/sh
-    ${bb}/insmod /mnt/SDCARD/8188fu.ko
-    for f in /mnt/SDCARD/boot/*.ko; do [ -e "$f" ] && ${bb}/insmod "$f"; done
-    exit 0
+    echo -n /config/lib/firmware > /sys/module/firmware_class/parameters/path
+    exec ${modprobe} rtl8xxxu
   '';
 
   # Snapshots for a unit without a serial console, read off the FAT with a
@@ -248,40 +235,45 @@ let
   mountOnce = dir: args: "${el}/if -t -n { ${bb}/mountpoint -q ${dir} } ${bb}/mount ${args} ${dir}";
 
   db = callPackage ../../device/rootfs/services.nix {
-    display = true;   # the rootfs's display stays up in this database
+    kms = chutneyDrm;   # the rootfs's display and filesystems stay up in this database
+    fs = fsModules;
     extra = {
-      mount-appconfigs = { type = "oneshot"; up = mountOnce "/appconfigs" "-t jffs2 mtd:appconfigs"; };
-      load-nls = { type = "oneshot"; up = "${loadNls}"; dependencies = [ "mount-proc" "mount-config" ]; };
+      mount-appconfigs = { type = "oneshot"; up = mountOnce "/appconfigs" "-t jffs2 mtd:appconfigs"; dependencies = [ "load-fs" ]; };
       mount-sdcard = {
         type = "oneshot";
         up = mountOnce "/mnt/SDCARD" "-t vfat -o iocharset=utf8,dirsync /dev/mmcblk0p1";
-        dependencies = [ "load-nls" ];
+        dependencies = [ "load-fs" ];
       };
       load-modules = {
         type = "oneshot";
         up = "${loadModules}";
-        dependencies = [ "mount-proc" "mount-config" "mdevd-coldplug" "display" ];
+        dependencies = [ "mount-proc" "mdevd-coldplug" "display" "kernel-modprobe" "mount-config" ];
       };
       sound = {
         type = "oneshot";
         up = "${loadSound}";
-        down = "${bb}/rmmod chutney_snd";
-        dependencies = [ "display" ];
+        down = "${bb}/rmmod msc313_bach";
+        dependencies = [ "display" "kernel-modprobe" "mount-config" ];
       };
       stock-tweaks = { type = "oneshot"; up = "${stockTweaks}"; dependencies = [ "mount-proc" "mount-sys" ]; };
       axp-poweron = { type = "oneshot"; up = "${miyooBlobs}/bin/axp_test poweron"; dependencies = [ "mdevd-coldplug" ]; };
-      wifi-module = { type = "oneshot"; up = "${wifiModule}"; dependencies = [ "mount-sdcard" ]; };
+      kernel-modprobe = {
+        type = "oneshot";
+        up = "${el}/redirfd -w 1 /proc/sys/kernel/modprobe ${bb}/echo ${modprobeHelper}";
+        dependencies = [ "mount-proc" "mount-config" ];
+      };
+      wifi-module = { type = "oneshot"; up = "${wifiModule}"; dependencies = [ "mount-sys" "kernel-modprobe" "mount-config" ]; };
       loopback = { type = "oneshot"; up = "${bb}/ifconfig lo up"; };
       boot-log = { type = "longrun"; run = "${bootLog}"; dependencies = [ "mount-sdcard" ]; };
 
       # Each exits 0 whatever happens: a failed step must not keep the UI
       # from starting.
       device-info = oneshot "device-info" [ "mount-tmp" "mdevd-coldplug" ];
+      device-serial = oneshot "device-serial" [ "mount-tmp" ];
       screen-resolution = oneshot "screen-resolution" [ "mount-tmp" "display" ];
       clear-logs = oneshot "clear-logs" [ "mount-sdcard" ];
       swap = oneshot "swap-up" [ "mount-sdcard" ] // { down = "${bb}/swapoff /mnt/SDCARD/cachefile"; };
-      settings = oneshot "settings-up" [ "mount-sdcard" "mount-appconfigs" "device-info" ]
-        // { down = "${script "settings-down"}"; };
+      settings = oneshot "settings-up" [ "mount-sdcard" "mount-appconfigs" "device-info" ];
       backlight = oneshot "backlight" [ "settings" "mount-sys" ];
       lcdvolt = oneshot "lcdvolt" [ "device-info" "mount-sdcard" ];
       clock = oneshot "clock" [ "mount-sdcard" ] // { down = "${script "clock-down"}"; };
@@ -300,7 +292,7 @@ let
       charging = {
         type = "oneshot";
         up = "${chargingScreen}";
-        dependencies = [ "mount-sdcard" "device-info" "settings" "display" "lcdvolt" "backlight" ];
+        dependencies = [ "mount-sdcard" "device-info" "settings" "display" ];
       };
       # After the charging screen, which reads the power button itself.
       osd = {
@@ -309,7 +301,7 @@ let
           ${el}/export PATH ${path}:${bb}
           ${el}/cd /mnt/SDCARD/.tmp_update
           ${osd}/bin/osd'';
-        dependencies = [ "device-info" "screen-resolution" "settings" "clear-logs" "charging" "sound" ];
+        dependencies = [ "device-info" "screen-resolution" "settings" "charging" "sound" ];
       };
       # Sleep, as osd asks for it on the power button or the idle timer.
       # Down (the power button again) resumes.
@@ -404,8 +396,6 @@ let
   # Arguments: the instance name to run, exit code, signal and name to
   # finish. SDL's audio opens the card through alsa-lib's plug, not its dmix
   # "default".
-  # opens the card through alsa-lib's plug: its "default" is dmix, which
-  # wants an mmap-able card, and chutney_snd has copy ops only.
   uiEnv = ''
     ${el}/export PATH ${covers}/bin:${path}:/bin
     ${el}/export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE plughw:0,0
@@ -428,9 +418,9 @@ let
   '';
   uiDependencies = [
     "mount-tmp" "mount-devpts" "mount-appconfigs" "mount-sdcard" "sound"
-    "stock-tweaks" "axp-poweron" "wifi-module" "loopback"
-    "device-info" "screen-resolution" "clear-logs" "swap" "settings" "backlight"
-    "lcdvolt" "clock" "boot-flags" "osd" "charging"
+    "stock-tweaks" "axp-poweron" "loopback"
+    "device-info" "screen-resolution" "swap" "settings"
+    "osd" "charging"
   ];
 
   switch = script "chutney-switch";

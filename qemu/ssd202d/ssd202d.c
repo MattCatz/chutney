@@ -1,22 +1,10 @@
 /*
  * SigmaStar SSD202D (infinity2m) as on the Miyoo Mini Plus.
  *
- * Modelled: two Cortex-A7s, the A7 private region (GIC) at 0x16000000, DRAM
- * at 0x20000000, the boot ROM's secondary-CPU release, the main interrupt
- * mux, UART0, the NOR flash behind FSP and BDMA, the SD controller and its
- * card-detect pin, the two I2C masters (buses "i2c0", "i2c1"; the AXP223
- * PMIC, axp223.c, on i2c1, other devices from -device), the USB PHYs'
- * calibration, and two start/finish
- * handshakes (MIU pipe flush, CPU PLL glide). Everything else is the "ssd202d-unimp" catch-all below: it logs every access under
- * -d unimp and reads back what was written, since the vendor kernel spins
- * until registers read back (the SMP release, for one).
- *
- * Addresses and the release protocol are the vendor kernel's:
- * drivers/sstar/include/infinity2m/{registers,irqs}.h,
- * arch/arm/mach-sstar/infinity2m/smp_platform.c,
- * drivers/sstar/irqchip/infinity2m/irqchip.c, drivers/sstar/serial/ms_uart.c,
- * drivers/sstar/flash_isp, drivers/sstar/bdma, drivers/sstar/sdmmc and
- * drivers/sstar/i2c.
+ * Everything unmodelled is the "ssd202d-unimp" catch-all, which reads back
+ * what was written, since the vendor kernel spins until registers read back.
+ * Addresses and the release protocol are the vendor kernel's (drivers/sstar,
+ * arch/arm/mach-sstar/infinity2m).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -624,6 +612,7 @@ static void ssd202d_uart_init(MemoryRegion *sysmem, hwaddr base, qemu_irq irq,
  * channel's INT_EN interrupt.
  */
 #define SSD202D_FSP_BASE        0x1F002D80  /* bank 0x0016, register 0x60 */
+#define SSD202D_ISP_BASE        0x1F001000  /* bank 0x0008 */
 #define SSD202D_BDMA_BASE       0x1F200400  /* bank 0x1002 */
 #define SSD202D_BDMA_CHANNELS   4
 static const unsigned ssd202d_bdma_spi[SSD202D_BDMA_CHANNELS] = { 72, 73, 93, 94 };
@@ -648,6 +637,14 @@ static const unsigned ssd202d_bdma_spi[SSD202D_BDMA_CHANNELS] = { 72, 73, 93, 94
 #define   FSP_WBF_OUTSIDE_EN    (1 << 12)
 #define FSP_PAGE        256
 #define FSP_NREGS       0x20
+
+#define ISP_WDATA       0x04    /* byte to send [7:0] */
+#define ISP_RDATA       0x05    /* byte received [7:0] */
+#define ISP_CECLR       0x08    /* bit 0: chip select high */
+#define ISP_RDREQ       0x0c    /* bit 0: receive a byte */
+#define ISP_RD_DATARDY  0x15
+#define ISP_WR_DATARDY  0x16
+#define ISP_NREGS       0x100
 
 #define BDMA_CTRL       0x0     /* bit 0: trigger */
 #define BDMA_STATUS     0x1     /* write 1 to clear */
@@ -675,7 +672,10 @@ struct SSD202DFlashState {
     SysBusDevice parent_obj;
     MemoryRegion fsp_io;
     MemoryRegion bdma_io;
+    MemoryRegion isp_io;
     uint16_t fsp[FSP_NREGS];
+    uint16_t isp[ISP_NREGS];
+    bool isp_cs;    /* ISP holds the chip select low */
     uint16_t bdma[SSD202D_BDMA_CHANNELS][BDMA_NREGS];
     SSIBus *spi;
     qemu_irq cs;    /* the flash's chip select, active low */
@@ -717,6 +717,7 @@ static void ssd202d_fsp_command(SSD202DFlashState *s, unsigned w, unsigned wn,
         ssd202d_fsp_set_byte(s, FSP_RBF, r + i, ssi_transfer(s->spi, 0));
     }
     qemu_set_irq(s->cs, 1);
+    s->isp_cs = false;
 }
 
 static void ssd202d_fsp_fire(SSD202DFlashState *s)
@@ -794,6 +795,67 @@ static const MemoryRegionOps ssd202d_fsp_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+static void ssd202d_isp_select(SSD202DFlashState *s, bool on)
+{
+    if (s->isp_cs != on) {
+        s->isp_cs = on;
+        qemu_set_irq(s->cs, !on);
+    }
+}
+
+static uint64_t ssd202d_isp_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SSD202DFlashState *s = SSD202D_FLASH(opaque);
+    uint16_t v[1] = { s->isp[addr >> 2] };
+
+    switch (addr >> 2) {
+    case ISP_RD_DATARDY:
+    case ISP_WR_DATARDY:
+        v[0] |= 1;
+        break;
+    }
+    return ssd202d_reg16_read(v, addr & 3, size);
+}
+
+static void ssd202d_isp_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned size)
+{
+    SSD202DFlashState *s = SSD202D_FLASH(opaque);
+    unsigned reg = addr >> 2;
+    uint16_t v = ssd202d_reg16_merge(s->isp[reg], addr, value, size);
+
+    s->isp[reg] = v;
+    switch (reg) {
+    case ISP_WDATA:
+        ssd202d_isp_select(s, true);
+        ssi_transfer(s->spi, v & 0xff);
+        break;
+    case ISP_RDREQ:
+        if (v & 1) {
+            ssd202d_isp_select(s, true);
+            s->isp[ISP_RDATA] = ssi_transfer(s->spi, 0xff) & 0xff;
+        }
+        s->isp[reg] = 0;
+        break;
+    case ISP_CECLR:
+        if (v & 1) {
+            ssd202d_isp_select(s, false);
+        }
+        s->isp[reg] = 0;
+        break;
+    }
+}
+
+static const MemoryRegionOps ssd202d_isp_ops = {
+    .read = ssd202d_isp_read,
+    .write = ssd202d_isp_write,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 2,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void ssd202d_bdma_update(SSD202DFlashState *s, unsigned ch)
 {
     qemu_set_irq(s->bdma_irq[ch], !!(s->bdma[ch][BDMA_STATUS] & BDMA_INT));
@@ -856,6 +918,7 @@ static void ssd202d_bdma_run(SSD202DFlashState *s, unsigned ch)
     }
     if (src_sel == BDMA_SEL_SPI) {
         qemu_set_irq(s->cs, 1);
+        s->isp_cs = false;
     }
     r[BDMA_STATUS] |= BDMA_DONE;
     if (r[BDMA_CFG] & BDMA_CFG_INT_EN) {
@@ -913,7 +976,9 @@ static void ssd202d_flash_reset(DeviceState *dev)
     SSD202DFlashState *s = SSD202D_FLASH(dev);
 
     memset(s->fsp, 0, sizeof(s->fsp));
+    memset(s->isp, 0, sizeof(s->isp));
     memset(s->bdma, 0, sizeof(s->bdma));
+    s->isp_cs = false;
     for (unsigned ch = 0; ch < SSD202D_BDMA_CHANNELS; ch++) {
         ssd202d_bdma_update(s, ch);
     }
@@ -930,6 +995,9 @@ static void ssd202d_flash_init(Object *obj)
     memory_region_init_io(&s->bdma_io, obj, &ssd202d_bdma_ops, s,
                           "ssd202d.bdma", 4 * BDMA_NREGS * SSD202D_BDMA_CHANNELS);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->bdma_io);
+    memory_region_init_io(&s->isp_io, obj, &ssd202d_isp_ops, s,
+                          "ssd202d.isp", 4 * ISP_NREGS);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->isp_io);
     for (unsigned ch = 0; ch < SSD202D_BDMA_CHANNELS; ch++) {
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->bdma_irq[ch]);
     }
@@ -960,6 +1028,7 @@ static void ssd202d_flash_create(void)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSD202D_FSP_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, SSD202D_BDMA_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, SSD202D_ISP_BASE);
     for (unsigned ch = 0; ch < SSD202D_BDMA_CHANNELS; ch++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), ch,
                            ssd202d_spi(ssd202d_bdma_spi[ch]));
@@ -1290,9 +1359,12 @@ static void ssd202d_sd_create(void)
  */
 #define SSD202D_I2C0_BASE       0x1F223000
 #define SSD202D_I2C1_BASE       0x1F223200
+#define SSD202D_I2C0_SPI        68
+#define SSD202D_I2C1_SPI        69
 
 #define MIIC_CFG        0x00
 #define   MIIC_CFG_RESET        (1 << 0)
+#define   MIIC_CFG_ENINT        (1 << 2)
 #define MIIC_CMD        0x01    /* START [0], STOP [8] */
 #define   MIIC_START            (1 << 0)
 #define   MIIC_STOP             (1 << 8)
@@ -1303,7 +1375,12 @@ static void ssd202d_sd_create(void)
 #define   MIIC_RD_LAST          (1 << 9)
 #define MIIC_INT        0x04
 #define   MIIC_INT_DONE         (1 << 0)
-#define MIIC_STATE      0x05    /* [4:0]: 0 idle */
+#define MIIC_STATE      0x05    /* [4:0]: 0 idle; [13:8]: the last event */
+#define   MIIC_EV_START         (1 << 8)
+#define   MIIC_EV_STOP          (1 << 9)
+#define   MIIC_EV_RX            (1 << 10)
+#define   MIIC_EV_TX            (1 << 11)
+#define   MIIC_EV_MASK          0x3f00
 #define MIIC_NREGS      0x80
 
 #define TYPE_SSD202D_I2C "ssd202d-i2c"
@@ -1315,6 +1392,7 @@ struct SSD202DI2CState {
     I2CBus *bus;
     char *bus_name;
     uint16_t regs[MIIC_NREGS];
+    qemu_irq irq;
     bool started;       /* START sent, address not yet */
     bool active;        /* addressed a device that ACKed */
     bool recv;
@@ -1327,6 +1405,12 @@ static void ssd202d_i2c_stop(SSD202DI2CState *s)
     }
     s->started = s->active = false;
     s->regs[MIIC_STATE] = 0;
+}
+
+static void ssd202d_i2c_done(SSD202DI2CState *s, uint16_t event)
+{
+    s->regs[MIIC_INT] |= MIIC_INT_DONE;
+    s->regs[MIIC_STATE] = (s->regs[MIIC_STATE] & ~MIIC_EV_MASK) | event;
 }
 
 static uint64_t ssd202d_i2c_read(void *opaque, hwaddr addr, unsigned size)
@@ -1353,11 +1437,11 @@ static void ssd202d_i2c_write(void *opaque, hwaddr addr, uint64_t value,
         if (written & MIIC_START) {
             s->started = true;      /* a repeated START too */
             s->regs[MIIC_STATE] = 1;
-            s->regs[MIIC_INT] |= MIIC_INT_DONE;
+            ssd202d_i2c_done(s, MIIC_EV_START);
         }
         if (written & MIIC_STOP) {
             ssd202d_i2c_stop(s);
-            s->regs[MIIC_INT] |= MIIC_INT_DONE;
+            ssd202d_i2c_done(s, MIIC_EV_STOP);
         }
         break;
     case MIIC_WDATA:
@@ -1384,7 +1468,7 @@ static void ssd202d_i2c_write(void *opaque, hwaddr addr, uint64_t value,
         } else {
             s->regs[reg] |= MIIC_NACK;
         }
-        s->regs[MIIC_INT] |= MIIC_INT_DONE;
+        ssd202d_i2c_done(s, MIIC_EV_TX);
         break;
     case MIIC_RDATA:
         if (written & MIIC_RD_TRIG) {
@@ -1397,7 +1481,7 @@ static void ssd202d_i2c_write(void *opaque, hwaddr addr, uint64_t value,
                 }
             }
             s->regs[reg] = b;
-            s->regs[MIIC_INT] |= MIIC_INT_DONE;
+            ssd202d_i2c_done(s, MIIC_EV_RX);
         }
         break;
     case MIIC_INT:
@@ -1408,6 +1492,8 @@ static void ssd202d_i2c_write(void *opaque, hwaddr addr, uint64_t value,
     default:
         s->regs[reg] = v;
     }
+    qemu_set_irq(s->irq, (s->regs[MIIC_INT] & MIIC_INT_DONE) &&
+                         (s->regs[MIIC_CFG] & MIIC_CFG_ENINT));
 }
 
 static const MemoryRegionOps ssd202d_i2c_ops = {
@@ -1435,6 +1521,7 @@ static void ssd202d_i2c_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->iomem, OBJECT(dev), &ssd202d_i2c_ops, s,
                           s->bus_name, 4 * MIIC_NREGS);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
     s->bus = i2c_init_bus(dev, s->bus_name);
 }
 
@@ -1459,13 +1546,14 @@ static const TypeInfo ssd202d_i2c_info = {
     .class_init = ssd202d_i2c_class_init,
 };
 
-static I2CBus *ssd202d_i2c_create(hwaddr base, const char *name)
+static I2CBus *ssd202d_i2c_create(hwaddr base, unsigned spi, const char *name)
 {
     DeviceState *dev = qdev_new(TYPE_SSD202D_I2C);
 
     qdev_prop_set_string(dev, "bus-name", name);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, ssd202d_spi(spi));
     return SSD202D_I2C(dev)->bus;
 }
 
@@ -1734,8 +1822,8 @@ static void ssd202d_init(MachineState *ms)
                       serial_hd(0));
     ssd202d_flash_create();
     ssd202d_sd_create();
-    ssd202d_i2c_create(SSD202D_I2C0_BASE, "i2c0");
-    i2c_slave_create_simple(ssd202d_i2c_create(SSD202D_I2C1_BASE, "i2c1"),
+    ssd202d_i2c_create(SSD202D_I2C0_BASE, SSD202D_I2C0_SPI, "i2c0");
+    i2c_slave_create_simple(ssd202d_i2c_create(SSD202D_I2C1_BASE, SSD202D_I2C1_SPI, "i2c1"),
                             "ssd202d-axp223", 0x34);
     ssd202d_handshakes_create(sysmem);
     ssd202d_utmi_create(sysmem);

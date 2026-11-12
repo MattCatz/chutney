@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Miyoo Mini Plus. Pins and supplies are the stock kernel's
+ * (device/kernel/infinity2m-miyoo-mini-plus.dts), the flash layout stock's
+ * MXP table.
+ */
+
+/dts-v1/;
+#include "mstar-infinity2m-ssd202d.dtsi"
+
+/ {
+	model = "Miyoo Mini Plus";
+	compatible = "miyoo,miyoo-mini-plus", "mstar,infinity2m";
+
+	/* userspace opens the AXP223's bus as /dev/i2c-1 */
+	aliases {
+		serial0 = &pm_uart;
+		i2c1 = &i2c1;
+	};
+
+	/*
+	 * U-Boot's command line follows. U-Boot's display clocks stay on until
+	 * chutney_drm takes them over: nothing the clock framework knows holds them.
+	 */
+	chosen {
+		bootargs = "rootwait clk_ignore_unused";
+		stdout-path = "serial0:115200n8";
+	};
+
+	reserved-memory {
+		/* U-Boot's boot logo (stock's mmap_reserved "fb"); chutney_drm
+		 * frees it once its own picture covers it */
+		logo: logo@27c00000 {
+			reg = <0x27c00000 0x300000>;
+		};
+
+		/* stock's LX_MEM: the kernel's 127 MiB; U-Boot's ATAG gives all 128 */
+		top@27f00000 {
+			reg = <0x27f00000 0x100000>;
+			no-map;
+		};
+	};
+
+	reg_vcc_io: regulator-vcc-io {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_io";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	/* stock's buttons and Onion's key codes */
+	gpio-keys {
+		compatible = "gpio-keys-polled";
+		/* osd and covers step on the repeats of a held key, the power
+		 * button's hold among them */
+		autorepeat;
+		poll-interval = <10>;
+
+		key-up {
+			label = "up";
+			linux,code = <103>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO1 GPIO_ACTIVE_LOW>;
+		};
+
+		key-down {
+			label = "down";
+			linux,code = <108>;
+			gpios = <&gpio_pm SSD20XD_PM_LED0 GPIO_ACTIVE_LOW>;
+		};
+
+		key-left {
+			label = "left";
+			linux,code = <105>;
+			gpios = <&gpio_pm SSD20XD_PM_LED1 GPIO_ACTIVE_LOW>;
+		};
+
+		key-right {
+			label = "right";
+			linux,code = <106>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO5 GPIO_ACTIVE_LOW>;
+		};
+
+		key-a {
+			label = "a";
+			linux,code = <57>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO7 GPIO_ACTIVE_LOW>;
+		};
+
+		key-b {
+			label = "b";
+			linux,code = <29>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO6 GPIO_ACTIVE_LOW>;
+		};
+
+		key-x {
+			label = "x";
+			linux,code = <42>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO9 GPIO_ACTIVE_LOW>;
+		};
+
+		key-y {
+			label = "y";
+			linux,code = <56>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO8 GPIO_ACTIVE_LOW>;
+		};
+
+		key-start {
+			label = "start";
+			linux,code = <28>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO10 GPIO_ACTIVE_LOW>;
+		};
+
+		key-select {
+			label = "select";
+			linux,code = <97>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO11 GPIO_ACTIVE_LOW>;
+		};
+
+		key-menu {
+			label = "menu";
+			linux,code = <1>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO12 GPIO_ACTIVE_LOW>;
+		};
+
+		key-l1 {
+			label = "l1";
+			linux,code = <18>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO14 GPIO_ACTIVE_LOW>;
+		};
+
+		key-r1 {
+			label = "r1";
+			linux,code = <20>;
+			gpios = <&gpio SSD20XD_GPIO_UART0_RX GPIO_ACTIVE_LOW>;
+		};
+
+		key-l2 {
+			label = "l2";
+			linux,code = <15>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO13 GPIO_ACTIVE_LOW>;
+		};
+
+		key-r2 {
+			label = "r2";
+			linux,code = <14>;
+			gpios = <&gpio SSD20XD_GPIO_GPIO90 GPIO_ACTIVE_LOW>;
+		};
+
+		key-power {
+			label = "power";
+			linux,code = <116>;
+			gpios = <&sar 0 GPIO_ACTIVE_LOW>;
+		};
+
+		key-volume-down {
+			label = "volume-down";
+			linux,code = <114>;
+			gpios = <&gpio SSD20XD_GPIO_TTL23 GPIO_ACTIVE_LOW>;
+		};
+
+		key-volume-up {
+			label = "volume-up";
+			linux,code = <115>;
+			gpios = <&gpio SSD20XD_GPIO_TTL24 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/* the panel, the display device, the GOPs and the GE (device/chutney-drm) */
+	chutney-drm {
+		compatible = "miyoo,chutney-drm";
+		interrupts-extended = <&intc_irq GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>,	/* vsync */
+				      <&intc_irq GIC_SPI 50 IRQ_TYPE_LEVEL_HIGH>,	/* time zones */
+				      <&intc_irq GIC_SPI 25 IRQ_TYPE_LEVEL_HIGH>;	/* GE */
+		memory-region = <&logo>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tx_mipi_mode1_pins>;
+	};
+
+	/*
+	 * Brightness 1-11 is Onion's 0-10 (backlight.sh's curve, in percent);
+	 * 0 is off. 800 Hz.
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm 0 1250000 0>;
+		brightness-levels = <0 3 4 6 9 12 17 25 35 50 70 100>;
+		default-brightness-level = <8>;
+	};
+
+	vibrator {
+		compatible = "gpio-vibrator";
+		enable-gpios = <&gpio SSD20XD_GPIO_UART0_TX GPIO_ACTIVE_LOW>;
+	};
+
+	/* the card's power switch, on while TTL0 is low */
+	reg_vdd_sd: regulator-vdd-sd {
+		compatible = "regulator-fixed";
+		regulator-name = "sd_vdd";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio SSD20XD_GPIO_TTL0 GPIO_ACTIVE_LOW>;
+		startup-delay-us = <30000>;
+	};
+};
+
+&pm_uart {
+	status = "okay";
+};
+
+&isp {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <40000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "BOOT";
+				reg = <0x000000 0x060000>;
+				read-only;
+			};
+			partition@60000 {
+				label = "KERNEL";
+				reg = <0x060000 0x200000>;
+			};
+			partition@260000 {
+				label = "KEY_CUST";
+				reg = <0x260000 0x010000>;
+			};
+			partition@270000 {
+				label = "LOGO";
+				reg = <0x270000 0x020000>;
+			};
+			partition@290000 {
+				label = "rootfs";
+				reg = <0x290000 0x1c0000>;
+			};
+			partition@450000 {
+				label = "miservice";
+				reg = <0x450000 0x370000>;
+			};
+			partition@7c0000 {
+				label = "customer";
+				reg = <0x7c0000 0x770000>;
+			};
+			partition@f30000 {
+				label = "appconfigs";
+				reg = <0xf30000 0x0d0000>;
+			};
+		};
+	};
+};
+
+&sdio {
+	vmmc-supply = <&reg_vdd_sd>;
+	vqmmc-supply = <&reg_vcc_io>;
+	status = "okay";
+};
+
+/*
+ * The Wi-Fi chip sits on one of the host ports once the AXP powers it.
+ * The PHY's interrupt in mstar-v7.dtsi is the MSC313's number.
+ */
+&usbphy0 {
+	/delete-property/ interrupts-extended;
+	status = "okay";
+};
+
+&uhc0 {
+	status = "okay";
+};
+
+&usbphy2 {
+	status = "okay";
+};
+
+&uhc2 {
+	interconnect-names = "dma-mem";
+	interconnects = <&miu 0>;
+	status = "okay";
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_mode1_pins>;
+	status = "okay";
+
+	/* the PMIC; axp223-poweroff.c powers off through it */
+	pmic@34 {
+		compatible = "x-powers,axp223";
+		reg = <0x34>;
+	};
+};
+
+/* the backlight, on GPIO4 */
+&pwm {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pwm0_mode3_pins>;
+};
+
+/* the line out; its amp is on while FUART_RX is high */
+&bach {
+	amp-gpios = <&gpio SSD20XD_GPIO_FUART_RX GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+/* the power button is SAR_GPIO0 */
+&sar {
+	status = "okay";
+};
+
+/* scan-out and GE buffers, as the vendor kernel's CMA */
+&cma {
+	size = <0x1000000>;
+};

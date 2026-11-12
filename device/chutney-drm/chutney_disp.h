@@ -17,8 +17,8 @@ struct disp_pq {
 
 struct chutney_disp {
 	void __iomem *riu;		/* RIU phys 0x1F000000; register x at riu + x */
-	struct device_node *np;		/* "sstar,disp" */
-	struct clk *clk[3];
+	struct device_node *np;		/* the caller's: the interrupts */
+	bool clocks_on;
 	unsigned int tz_irq;
 	unsigned int vsync_irq;		/* for the caller to request (disp_create sets it) */
 	bool pq_ready;			/* HalDispColorInitVar ran: once per load, as mhal */

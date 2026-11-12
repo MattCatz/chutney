@@ -96,7 +96,7 @@ new file mode 100644
 index 0000000..1a82cc0
 --- /dev/null
 +++ b/input/drivers_joypad/sdl_chutney_joypad.c
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,245 @@
 +/*  RetroArch - A frontend for libretro.
 + *
 + *  RetroArch is free software: you can redistribute it and/or modify it under the terms
@@ -112,13 +112,13 @@ index 0000000..1a82cc0
 + */
 +
 +/* The Miyoo Mini's buttons (gpio-keys) as one joypad, from SDL3's key events. */
-+ * driver had them. Rumble is the motor on GPIO 48, run for a time that
-+ * scales with the rumble gain and stopped from the poll. */
 +
 +#include <fcntl.h>
++#include <linux/input.h>
 +#include <stdint.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <sys/ioctl.h>
 +#include <unistd.h>
 +
 +#include <SDL3/SDL.h>
@@ -134,7 +134,6 @@ index 0000000..1a82cc0
 +
 +#define SDL_CHUTNEY_JOYPAD_NAME "Miyoo Mini Gamepad"
 +#define SDL_CHUTNEY_RUMBLE_USEC 200000   /* at full gain */
-+#define SDL_CHUTNEY_RUMBLE_GPIO "48"
 +
 +typedef struct
 +{
@@ -171,27 +170,28 @@ index 0000000..1a82cc0
 +   }
 +}
 +
-+static void sdl_chutney_write(const char *path, const char *value)
-+{
-+   int fd = open(path, O_WRONLY);
-+   if (fd >= 0)
-+   {
-+      if (write(fd, value, strlen(value)) < 0) { }
-+      close(fd);
-+   }
-+}
-+
++/* one effect of no set length, played and stopped */
 +static void sdl_chutney_motor(bool on)
 +{
-+   static bool exported;
-+   if (!exported)
++   static int fd = -1;
++   static struct ff_effect effect = { .type = FF_RUMBLE, .id = -1,
++         .u.rumble.strong_magnitude = 0xffff };
++   struct input_event ev = { .type = EV_FF };
++   if (fd < 0)
 +   {
-+      sdl_chutney_write("/sys/class/gpio/export", SDL_CHUTNEY_RUMBLE_GPIO);
-+      sdl_chutney_write("/sys/class/gpio/gpio" SDL_CHUTNEY_RUMBLE_GPIO "/direction", "out");
-+      exported = true;
++      fd = open("/dev/input/rumble", O_RDWR | O_CLOEXEC);
++      if (fd < 0)
++         return;
++      if (ioctl(fd, EVIOCSFF, &effect) < 0)
++      {
++         close(fd);
++         fd = -1;
++         return;
++      }
 +   }
-+   /* the motor runs while the line is low */
-+   sdl_chutney_write("/sys/class/gpio/gpio" SDL_CHUTNEY_RUMBLE_GPIO "/value", on ? "0" : "1");
++   ev.code  = effect.id;
++   ev.value = on;
++   if (write(fd, &ev, sizeof(ev)) < 0) { }
 +}
 +
 +static bool sdl_chutney_joypad_set_rumble_gain(unsigned pad, unsigned gain)

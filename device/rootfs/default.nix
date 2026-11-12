@@ -18,11 +18,10 @@
 # The rootfs's /nix/store is the lower store of the card's Nix: a card program
 # built from the same pkgsMusl uses the rootfs's copy of a path, musl's libc.so
 # above all, so every path is kept whole.
-# comes from the SD store once mount-store is up, except the display: its KMS
-# modules (kms, device/chutney-drm) and mhal.ko sit in /lib/modules and load
-# before the store (services.nix, display).
+# the display's (kms, device/chutney-drm) and the card's (fs) sit in
+# /lib/modules and load before the store; the rest are on the miservice
 let
-  db = callPackage ./services.nix { inherit console; display = kms != null; };
+  db = callPackage ./services.nix { inherit console kms fs; };
 
   # /bin/sh is also the shell of Onion's scripts ([[ ]], source, getopts,
   # printf, echo -n: without FANCY_ECHO it prints "-n" and Onion's device
@@ -117,16 +116,29 @@ runCommand "chutney-rootfs"
     for f in $p/bin/*; do ln -sfn $f $R/bin/$(basename $f); done
   done
 
+  # rc.init loads the display's modules before any service exists: the
+  # panel comes up whatever the card and its services do.
+  cp -r ${./skel} skel
+  chmod -R u+w skel
+  ${lib.optionalString (kms != null) ''
+    sed -i 's|^if { s6-rc-init|foreground { /bin/sh -c "for m in ${toString kms.loadOrder}; do insmod /lib/modules/${kms.version}/\$m.ko \|\| break; done" }\n&|' skel/rc.init
+    grep -q insmod skel/rc.init
+  ''}
   s6-linux-init-maker -c /etc/s6-linux-init/current -p /nix/profile/bin:/bin -m 0022 -1 -D default \
-    -f ${./skel} $R/etc/s6-linux-init/current
+    -f skel $R/etc/s6-linux-init/current
   ln -s /etc/s6-linux-init/current/bin/init $R/sbin/init
   ln -s /etc/s6-linux-init/current/bin/init $R/linuxrc   # the unit's bootargs say init=/linuxrc
   ln -s ${db} $R/etc/s6-rc/compiled
   ln -s /mnt/store/profile $R/nix/profile   # the card's Nix profile (store-seed)
   cp ${./mdev.conf} $R/etc/mdev.conf
+  install -D -m 755 ${./input-link.sh} $R/etc/mdev/input-link
   ${lib.optionalString (kms != null) ''
-    mkdir -p $R/lib/modules/4.9.84
-    cp ${kms}/modules/4.9.84/*.ko $R/lib/modules/4.9.84/
+    mkdir -p $R/lib/modules/${kms.version}
+    cp ${kms}/modules/${kms.version}/*.ko $R/lib/modules/${kms.version}/
+  ''}
+  ${lib.optionalString (fs != null) ''
+    mkdir -p $R/lib/modules/${fs.version}
+    cp ${fs}/modules/${fs.version}/*.ko $R/lib/modules/${fs.version}/
   ''}
   ${lib.optionalString (logo != null) ''
     mkdir -p $R/lib/firmware

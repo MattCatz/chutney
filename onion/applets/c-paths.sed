@@ -19,3 +19,6 @@ s#"res/#"@onion@/share/chutney/res/#g
 s#([" ])\./bin/([A-Za-z0-9_.+-])#\1@bin@/\2#g
 s#([" ])\./bin/#\1@onion@/bin/#g
 s#^\#define SCRIPT_DIR "\./script"#\#define SCRIPT_DIR "@onion@/share/chutney/script"#
+# the buttons are /dev/input/keys (mdev.conf): the vibrator is an input
+# device too, and comes first
+s#"/dev/input/event0"#"/dev/input/keys"#g

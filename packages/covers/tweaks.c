@@ -2,8 +2,6 @@
  * is a file that exists (and its "<flag>_" twin removed), a number or a time
  * a file holding it, a Menu button action a key of keymap.json. osd rereads
  * them all on /tmp/settings_changed. */
- * acts at once (the blue light filter, SSH, the PWM, the LCD voltage) runs
- * service does not apply it), and the RetroArch and tools rows. */
 #include "tweaks.h"
 
 #include <cjson/cJSON.h>
@@ -21,7 +19,6 @@
 #define CONFIG    "/mnt/SDCARD/.tmp_update/config/"
 #define KEYMAP    CONFIG "keymap.json"
 #define BLUELIGHT SCRIPT_DIR "/blue_light.sh"
-#define PWM_PERIOD "/sys/class/pwm/pwmchip0/pwm0/period"
 
 extern char **environ;
 
@@ -85,15 +82,6 @@ static void ssh_apply(int v)
     sh(SCRIPT_DIR "/network/update_networking.sh ssh toggle");
 }
 
-/* backlight.sh's: the period file takes the frequency */
-static void pwm_apply(int v)
-{
-    FILE *f = fopen(PWM_PERIOD, "w");
-    if (!f) return;
-    fprintf(f, "%d", (v + 1) * 100);
-    fclose(f);
-}
-
 /* The AXP's LCD rail, register 0x21: 0x0e is stock, each step below it
  * 0.1 V less. The file holds the register, which lcdvolt.sh sets at boot
  * the same way. */
@@ -112,7 +100,6 @@ static const char *const ingame[] = { "Off", "GameSwitcher", "Exit to menu", "Qu
 static const char *const launcher[] = { "Context menu", "GameSwitcher", "Resume game" };
 static const char *const power[] = { "Standby", "Shutdown" };
 static const char *const blue[] = { "1/5", "2/5", "3/5", "4/5", "5/5" };
-static const char *const pwm[] = { "100 Hz", "200 Hz", "300 Hz", "400 Hz", "500 Hz", "600 Hz", "700 Hz", "800 Hz", "900 Hz", "1000 Hz" };
 static const char *const lcd[] = { "Off", "-0.1 V", "-0.2 V", "-0.3 V", "-0.4 V" };
 
 static const tweak_t sys_rows[] = {
@@ -145,7 +132,6 @@ static const tweak_t blue_rows[] = {
     { "Off at", TIME, "display/blueLightTimeOff", 96, NULL, 32 },
 };
 static const tweak_t display_rows[] = {
-    { "PWM frequency", NUM, ".pwmfrequency", 10, pwm, 7, 1, false, pwm_apply },
     { "LCD undervolt", LCD, ".lcdvolt", 5, lcd, 0, 0, false, lcd_apply },
 };
 

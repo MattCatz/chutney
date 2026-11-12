@@ -1,4 +1,4 @@
-/* The buttons, straight from /dev/input/event0 with Onion's key codes;
+/* The buttons, straight from /dev/input/keys with Onion's key codes;
  * repeats are the kernel's autorepeat. */
 #ifndef GS_INPUT_H
 #define GS_INPUT_H

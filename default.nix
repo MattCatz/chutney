@@ -141,7 +141,7 @@ let
   # Nix from ssh sessions: measuring it on the unit.
   nix = crossPkgs.callPackage ./packages/nix {};
   storeServices = crossPkgs.callPackage ./onion/services {
-    inherit miyooBlobs onion charging achivmentsd chutneySnd covers lighttpd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
+    inherit miyooBlobs onion charging achivmentsd chutneyDrm fsModules covers lighttpd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
   };
   lighttpd = crossPkgs.lighttpd.override { enableWebDAV = true; };
   # Busybox's halt, poweroff and reboot signal PID 1 as busybox init reads
@@ -178,23 +178,28 @@ let
     '';
   };
 
-  kernel = nativePkgs.callPackage ./device/kernel {};
+  # Mainline 6.18 with linux-chenxing's SSD202D drivers (kernel.md)
+  kernel = nativePkgs.callPackage ./device/kernel-mainline { cc = crossPkgs.stdenv.cc; };
+  # Miyoo's 4.9.84, for what is built from it: chutney_snd, mhal
+  kernelVendor = nativePkgs.callPackage ./device/kernel {};
   fwimg = nativePkgs.callPackage ./device/fwimg { inherit kernel; };
   # Also flashes the rootfs, /config (miservice) and the boot logo; not in
   # `all` until units boot it (TODO.md).
   fwimgRootfs = fwimg.override { inherit rootfs miservice logo; };
-  miservice = nativePkgs.callPackage ./device/miyoo-blobs { inherit kernel; };
+  # /config: the kernel's module tree and firmware, for what the store's services load
+  miservice = nativePkgs.callPackage ./device/kernel-mainline/modules.nix { inherit kernel; };
   logo = nativePkgs.callPackage ./device/logo {};
   device = crossPkgs.pkgsStatic.callPackage ./device/bootstrap {};
   perf = crossPkgs.pkgsStatic.callPackage ./packages/perf { linuxSrc = nativePkgs.linux_6_12; };   # not in the profile
   strace = crossPkgs.pkgsStatic.callPackage ./packages/strace { };   # not in the profile
   mhal = nativePkgs.callPackage ./device/mhal {};
   chutneyDrm = nativePkgs.callPackage ./device/chutney-drm { inherit kernel; };
-  chutneySnd = nativePkgs.callPackage ./device/chutney-snd { inherit kernel; };
+  # the filesystems past squashfs, in the rootfs (the kernel partition has no room)
+  fsModules = nativePkgs.callPackage ./device/kernel-mainline/fs-modules.nix { inherit kernel; };
 
   # The repacked rootfs (s6 init) and a QEMU vexpress-a15 that boots it:
   # nix-build -A qemu.run && result/bin/chutney-qemu
-  rootfs = crossPkgs.pkgsMusl.callPackage ./device/rootfs { kms = chutneyDrm; inherit logo; };
+  rootfs = crossPkgs.pkgsMusl.callPackage ./device/rootfs { kms = chutneyDrm; fs = fsModules; inherit logo; };
 
   # The SSD202D machine (QEMU.md): the unit's own kernel on modelled hardware.
   # nix-build -A qemu.ssd202d.run && result/bin/chutney-ssd202d
@@ -222,14 +227,14 @@ let
   };
 in
 {
-  inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm chutneySnd mhal nix rootfs qemu storeServices;
+  inherit tarball profile kernel kernelVendor fwimg fwimgRootfs miservice logo device all allRootfs onionDeps cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm mhal nix rootfs qemu storeServices;
   inherit lvgl osd charging draining miyoo64 achivmentsd covers platforms;
   bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
   sdl3 = crossPkgs.sdl3;
   fbtest = crossPkgs.callPackage ./tests/fbtest.nix {};
   disptest = crossPkgs.callPackage ./tests/disptest.nix { inherit libmi; };
   gfxscaletest = crossPkgs.callPackage ./tests/gfxscaletest.nix { inherit libmi; };
-  genearest = import ./tests/genearest.nix { inherit kernel; };
+  genearest = import ./tests/genearest.nix { kernel = kernelVendor; };
   pagecheck = crossPkgs.callPackage ./tests/pagecheck.nix {};
   lvgltest = crossPkgs.callPackage ./tests/lvgltest.nix { inherit lvgl; };
   overlaytest = crossPkgs.callPackage ./tests/overlaytest.nix { inherit lvgl; };

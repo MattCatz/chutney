@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,14 +24,14 @@
 #error POT_JSON: the store path of chutney-pot.json
 #endif
 
-#define INPUT_DEV   "/dev/input/event0"
+#define INPUT_DEV   "/dev/input/keys"
 #define MODEL_FILE  "/tmp/deviceModel"
 #define SYSTEM_JSON "/mnt/SDCARD/system.json"
 #define GOVERNOR    "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
 #define GPIO        "/sys/class/gpio/"
 #define GPIO_PIN    "/sys/devices/gpiochip0/gpio/"
-#define SCREEN_GPIO "4"     /* the backlight */
-#define RUMBLE_GPIO "48"
+#define BL_POWER    "/sys/class/backlight/backlight/bl_power"   /* 0 on, 4 off */
+#define RUMBLE_DEV  "/dev/input/rumble"
 #define CHARGE_GPIO "59"    /* the Mini's charger detect */
 
 #define POLL_MS    50       /* the keys are polled, not woken on */
@@ -84,21 +85,9 @@ static bool file_read(const char *path, char *buf, size_t size)
     return true;
 }
 
-static void gpio_out(const char *pin, const char *value)
-{
-    char path[64];
-    file_write(GPIO "export", pin);
-    snprintf(path, sizeof path, GPIO_PIN "gpio%s/direction", pin);
-    file_write(path, "out");
-    snprintf(path, sizeof path, GPIO_PIN "gpio%s/value", pin);
-    file_write(path, value);
-}
-
 static void screen_set(bool on)
 {
-    gpio_out(SCREEN_GPIO, on ? "1" : "0");
-    if (on)
-        file_write(GPIO "unexport", SCREEN_GPIO);
+    file_write(BL_POWER, on ? "0" : "4");
 }
 
 static void rumble(void)
@@ -110,9 +99,18 @@ static void rumble(void)
         level = atoi(p + strlen("\"vibration\":"));
     if (level < 0 || level > 3 || !ms[level])
         return;
-    gpio_out(RUMBLE_GPIO, "0");
-    usleep(ms[level] * 1000);
-    gpio_out(RUMBLE_GPIO, "1");
+    /* closing the device stops and drops the effect */
+    int fd = open(RUMBLE_DEV, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    struct ff_effect e = {.type = FF_RUMBLE, .id = -1, .replay.length = ms[level],
+                          .u.rumble.strong_magnitude = 0xffff};
+    if (ioctl(fd, EVIOCSFF, &e) == 0) {
+        struct input_event ev = {.type = EV_FF, .code = e.id, .value = 1};
+        if (write(fd, &ev, sizeof ev) == (ssize_t)sizeof ev)
+            usleep(ms[level] * 1000);
+    }
+    close(fd);
 }
 
 static bool charging(void)

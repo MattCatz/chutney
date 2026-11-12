@@ -12,7 +12,7 @@ static int ignore_count;
 
 bool input_open(void)
 {
-    fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    fd = open("/dev/input/keys", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     memset(state, 0, sizeof(state));
     return fd >= 0;
 }
@@ -58,7 +58,7 @@ int input_state(int code)
 void input_inject(int code, int value)
 {
     if (wfd < 0)
-        wfd = open("/dev/input/event0", O_WRONLY | O_CLOEXEC);
+        wfd = open("/dev/input/keys", O_WRONLY | O_CLOEXEC);
     if (wfd < 0)
         return;
     if (ignore_count < (int)(sizeof(ignore) / sizeof(ignore[0]))) {

@@ -2,9 +2,8 @@
 
 The s6-rc services the store carries (`default.nix`, scripts in `scripts/`).
 The rootfs boots its own database (`device/rootfs/services.nix`): mounts,
-`mdevd`, the console shell, the display (`mount-config`, then `display`:
-the KMS modules, `chutney_drm` bringing up the panel) and the
-card's store (`mount-card`, `store-seed`, `mount-store`). Once the store is up, `mdev.conf` switches to this database,
+`mdevd`, the console shell and the
+card's store (`mount-card`, `store-seed`, `mount-store`). Once the store is up, the rootfs's `mdev` rule for the card's partition switches to this database,
 which holds those services too, and brings up its `default` bundle.
 
 Services in `default` start at boot. The others are started on demand.
@@ -19,14 +18,14 @@ and down with `s6-rc -u|-d change`.
 
 | Service | Type | After | Does |
 |---|---|---|---|
-| `mount-appconfigs` | oneshot | | `/appconfigs` (NOR, jffs2) |
-| `load-nls` | oneshot | `mount-config` | `nls_utf8.ko`, which the FAT's `iocharset=utf8` wants |
-| `mount-sdcard` | oneshot | `load-nls` | the FAT on `/mnt/SDCARD`, before the modules so `boot-log` watches them go in |
-| `load-modules` | oneshot | `mount-config`, `mdevd-coldplug`, `display` | `demo.sh`'s GPL insmods from `/config/modules`; no MI module (`mi_common`, `mi_sys`, `mi_gfx`, the audio and video blocks), and nothing past what the rootfs's `display` loaded (no `mhal`, `mi_disp`, `mi_panel` or `fbdev.ko`). Not a UI dependency; `wifi` waits for its `ehci-hcd` |
-| `sound` | oneshot | `display` | `chutney_snd` (device/chutney-snd) | `rmmod`, once what plays through it is down |
+| `mount-appconfigs` | oneshot | `load-fs` | `/appconfigs` (NOR, jffs2) |
+| `mount-sdcard` | oneshot | `load-fs` | the FAT on `/mnt/SDCARD`, before the modules so `boot-log` watches them go in |
+| `load-modules` | oneshot | `mdevd-coldplug`, `display` | `demo.sh`'s modules, the kernel's own from `/config` (`modprobe -d /config`): msdos, ntfs3, the USB PHY and EHCI, usb-storage, sd_mod; no MI module, and nothing past what the rootfs's `display` loaded. Not a UI dependency; `wifi` waits for its EHCI |
+| `sound` | oneshot | `display` | `msc313-bach` from the store | `rmmod`, once what plays through it is down |
 | `stock-tweaks` | oneshot | | printk level, GPIO 12 released |
 | `axp-poweron` | oneshot | `mdevd-coldplug` | `axp_test poweron` |
-| `wifi-module` | oneshot | `mount-sdcard` | `8188fu.ko` from the card |
+| `kernel-modprobe` | oneshot | `mount-proc` | `kernel.modprobe` set to the store's modprobe over `/config`'s module tree: what the kernel runs to load a module on demand (mac80211's ciphers) |
+| `wifi-module` | oneshot | `mount-sys`, `kernel-modprobe` | `rtl8xxxu` from `/config`, its firmware's path `/config/lib/firmware` |
 | `loopback` | oneshot | | `lo` up |
 | `boot-log` | longrun | `mount-sdcard` | snapshots for a unit without a serial console: `.tmp_update/logs/chutney/` |
 
@@ -34,11 +33,12 @@ and down with `s6-rc -u|-d change`.
 
 | Service | Type | After | Does | Down |
 |---|---|---|---|---|
-| `device-info` | oneshot | `mdevd-coldplug` | `/tmp/deviceModel`, `deviceSN` | |
+| `device-info` | oneshot | `mdevd-coldplug` | `/tmp/deviceModel` | |
+| `device-serial` | oneshot | `mount-tmp` | `/tmp/deviceSN` (`read_uuid`); nothing waits for it | |
 | `screen-resolution` | oneshot | `display` | `/tmp/screen_resolution`: `chutney_drm`'s timing | |
 | `clear-logs` | oneshot | `mount-sdcard` | Onion's per-boot logs | |
 | `swap` | oneshot | `mount-sdcard` | `cachefile` (128 MiB, made once), `swapon` | `swapoff` |
-| `settings` | oneshot | `device-info`, `mount-appconfigs` | `system.json`: this unit's copy, `/appconfigs` link, volume overrides | saves this unit's copy |
+| `settings` | oneshot | `device-info`, `mount-appconfigs` | `system.json` on the card (the defaults when it has none), `/appconfigs` link | |
 | `passwd` | oneshot | `mount-sdcard` | Onion's `passwd`/`group` bound onto `/etc` | unbinds |
 | `backlight` | oneshot | `settings` | PWM at MainUI's brightness | |
 | `lcdvolt` | oneshot | `device-info` | `lcdvolt.sh` when Tweaks has it on | |
@@ -72,7 +72,7 @@ the UI from starting.
 | `httpd` | longrun | `wifi`, `mount-sdcard`, `mount-tmp` | lighttpd: the card over WebDAV on port 80, no login; Finder's Connect to Server mounts `http://<address>` | covers' File Server page (Settings): up while it is open, with Wi-Fi switched on for it if it was off |
 
 There is no `audioserver`: sound is the kernel's. `sound` loads
-`chutney_snd` (device/chutney-snd) as ALSA card 0 in place of `mi_ao`,
+`msc313-bach` as ALSA card 0 in place of `mi_ao`,
 `mi_ai` and `mi_alsa`; RetroArch plays through tinyalsa (`onion/retroarch.cfg`),
 the SDL apps and games through alsa-lib (SDL3's only audio backend, on
 `plughw:0,0` from the session's environment), and keymon sets the volume

@@ -7,14 +7,14 @@
 #ifndef CHUTNEY_PNL_H
 #define CHUTNEY_PNL_H
 
-#define PNL_NCLK	5	/* the "sstar,pnl" node's clocks */
+#define PNL_NCLK	5
 
 struct pnl_param;
 struct pnl_dsi;
 
 struct chutney_pnl {
 	void __iomem *riu;		/* RIU, phys 0x1F000000, 4 MiB: the caller's mapping */
-	struct clk *clk[PNL_NCLK];	/* on from pnl_create to pnl_destroy */
+	bool clocks_on;			/* from pnl_create to pnl_destroy */
 	u32 link;
 	bool have_param, have_dsi;	/* E_HAL_PNL_CTX_FLAG_PARAM, _MIPIDSI */
 	/* what mhal keeps of the two configs, in its HAL's terms */

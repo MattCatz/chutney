@@ -121,7 +121,7 @@ flowchart TB
     logo["LOGO<br/>device/logo"]
     kpart["kernel<br/>device/kernel"]
     rootpart["s6 rootfs<br/>device/rootfs"]
-    config["/config squashfs<br/>MI modules, libs (device/miyoo-blobs)"]
+    config["/config squashfs<br/>the store services' kernel modules, firmware<br/>(device/kernel-mainline/modules.nix)"]
     appcfg["/appconfigs jffs2"]
   end
 
@@ -158,7 +158,7 @@ store.
 flowchart TB
   init["s6-linux-init (PID 1)"] --> rdb["rootfs s6-rc db<br/>device/rootfs/services.nix"]
   rdb --> base["mount-proc, mount-sys, mount-tmp,<br/>mount-devpts, console-shell"]
-  rdb --> display["mount-config, display:<br/>drm, chutney_drm (shows the logo)"]
+  init --> display["rc.init:<br/>drm, chutney_drm (shows the logo)"]
   rdb --> mdevd["mdevd + coldplug"]
   mdevd -- "mmcblk0p2 appears<br/>(device/rootfs/mdev.conf)" --> mcard["mount-card:<br/>f2fs on /mnt/store"]
   mcard --> seed["store-seed:<br/>new seed from the FAT, if any"]
@@ -224,8 +224,7 @@ device/                what boots the unit
   chutney-snd/         ALSA driver for the line out
   logo/                U-Boot's LOGO partition (panel table, boot and upgrade screens), the kernel's logo
   fwimg/               U-Boot SD upgrade image (miyoo354_fw.img, with the rootfs, miservice and LOGO)
-  rootfs/              s6 rootfs squashfs, its s6-rc database, mdev rules, the KMS modules
-  miyoo-blobs/         /config (miservice): Miyoo's MI drivers and firmware, this kernel's GPL modules
+  rootfs/              s6 rootfs squashfs, its s6-rc database, mdev rules, the display's and the card's modules
   bootstrap/           the card-side bootstrap's static helpers and scripts: nsrun, carve, startup hook
 qemu/                  vexpress-a15 kernel, test card and runner for the rootfs
 tests/                 on-unit probes (disptest, lvgltest, overlaytest, ...)

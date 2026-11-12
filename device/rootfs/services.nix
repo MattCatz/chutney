@@ -2,7 +2,8 @@
 , runCommand
 , buildPackages
 , console ? "ttyS0"   # the unit's UART; QEMU's vexpress has ttyAMA0
-, display ? false     # /lib/modules holds the KMS modules (device/chutney-drm)
+, kms ? null          # device/chutney-drm: its modules are in /lib/modules
+, fs ? null           # device/kernel-mainline/fs-modules.nix: likewise
 , extra ? { }         # the store's services: given, this is the store's database;
                       # boot = false keeps one out of default (started on demand)
 }:
@@ -47,8 +48,11 @@ let
     # overlay. Nothing may write to /mnt/store/store directly while the
     # overlay is up (overlayfs leaves that undefined), and deleting a rootfs
     # path through /nix/store would leave a whiteout hiding it for good.
-    mount-card = { type = "oneshot"; up = "mount -t f2fs -o noatime /dev/mmcblk0p2 /mnt/store"; };
-    # NOR: Miyoo's proprietary modules (/config/modules) and its libraries.
+    mount-card = {
+      type = "oneshot";
+      up = "mount -t f2fs -o noatime /dev/mmcblk0p2 /mnt/store";
+      dependencies = lib.optional (fs != null) "load-fs";
+    };
     mount-config = { type = "oneshot"; up = "mount -t squashfs -o ro /dev/mtdblock5 /config"; };
     store-seed = {
       type = "oneshot";
@@ -84,20 +88,27 @@ let
         sh -l'';
     };
 
-    # The display before the store: DRM and chutney_drm from /lib/modules, which bring up the panel and register
-    # /dev/dri/card0 (mdevd makes the node).
-    display = {
+  } // lib.optionalAttrs (fs != null) {
+    # The filesystems past squashfs, from /lib/modules; those loaded already
+    # (a database switch runs this again) are left.
+    load-fs = {
       type = "oneshot";
       up = ''
-        /bin/sh -c "for m in i2c-algo-bit drm drm_kms_helper chutney_drm; do insmod /lib/modules/4.9.84/$m.ko || break; done; exit 0"'';
-      dependencies = [ "mount-config" "mdevd" ];
+        /bin/sh -c "for m in ${toString fs.loadOrder}; do grep -q \"^''${m//-/_} \" /proc/modules || insmod /lib/modules/${fs.version}/$m.ko || break; done; exit 0"'';
+      dependencies = [ "mount-proc" ];
     };
+  } // lib.optionalAttrs (kms != null) {
+    # The display is up before s6-rc runs: rc.init loads its modules
+    # (default.nix), so nothing here can hold it up. What needs the panel
+    # depends on this.
+    display = { type = "oneshot"; up = "exit 0"; };
     # The store's database (mdev.conf switches to it) also holds the store in
     # default, so a later "telinit default" (s6-rc -p) does not unmount it.
     default = {
       type = "bundle";
       contents = [ "mount-proc" "mount-sys" "mount-tmp" "mount-devpts" "mdevd" "mdevd-coldplug" "console-shell" ]
-        ++ lib.optional display "display"
+        ++ lib.optionals (kms != null) [ "display" ]
+        ++ lib.optional (fs != null) "load-fs"   # the SD host's driver: the card's event follows
         ++ lib.optionals (extra != { }) ([ "store" ] ++ lib.attrNames (lib.filterAttrs (_: s: s.boot or true) extra));
     };
     store = { type = "bundle"; contents = [ "mount-store" "store-register" ]; };
