@@ -411,7 +411,7 @@ void sys_settings_save(void)
     config_flag_set(".muteVolume", cfg.mute);
 }
 
-/* chutney_snd's volume control: the amplifier's -60..30 dB, as 0..90 */
+/* msc313-bach's volume control: the amplifier's -60..30 dB, as 0..90 */
 #define GAIN_FLOOR -60
 #define GAIN_CEIL 30
 

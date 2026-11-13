@@ -15,7 +15,6 @@
 , SDL_mixer
 , pkg-config
 , zlib
-, libmi
 }:
 
 # Onion's C applets and the part of its shell side something runs, every
@@ -40,10 +39,9 @@ stdenv.mkDerivation {
               ./runtime/cpuclock-cpufreq.patch ];
 
   nativeBuildInputs = [ file pkg-config buildPackages.python3 ];
-  buildInputs = [ SDL SDL_image SDL_ttf SDL_gfx SDL_mixer cjson libmi sqlite libpng libjpeg zlib ];   # libmi also carries libshmvar
+  buildInputs = [ SDL SDL_image SDL_ttf SDL_gfx SDL_mixer cjson sqlite libpng libjpeg zlib ];
   # Onion's C predates GCC 14 making these errors (pngScale.c lacks <string.h>)
-  # Onion's own include/ carries the shmvar.h its applets expect (newer
-  # than the toolchain tarball's); -I beats the -isystem of buildInputs.
+  # Onion's own include/ carries the shmvar.h its applets expect.
   env.NIX_CFLAGS_COMPILE = "-I${onionSrc}/include -Wno-error=implicit-function-declaration -Wno-error=int-conversion";
   dontConfigure = true;
   # The scripts are the device's: #!/bin/sh is the rootfs's shell.
@@ -55,6 +53,9 @@ stdenv.mkDerivation {
   postPatch = ''
     sed -i 's|^LDFLAGS := $(LDFLAGS) -L../../lib|LDFLAGS := -Wl,--as-needed $(LDFLAGS) -L../../lib|' src/common/config.mk
     grep -q -- '--as-needed' src/common/config.mk
+    # read_uuid calls nothing in mi_sys
+    sed -i 's/ -lmi_sys//' src/read_uuid/Makefile
+    ! grep -q -- '-lmi_' src/read_uuid/Makefile
     find src -name '*.[ch]' -exec sed -E -i -f ${./applets/c-paths.sed} {} +
     if grep -rnE 'LD_PRELOAD=|/customer/|\.tmp_update/(bin|script|res|onionVersion)|PackageManager/data|miyoo/(lib|app/\.\.)|"res/|[" ]\./bin/|"\./script"' --include='*.[ch]' src; then
       echo "card code paths left (above)"; exit 1
@@ -109,7 +110,7 @@ stdenv.mkDerivation {
     done
     for c in reboot poweroff halt; do install -m 755 ${./runtime/power.sh} $out/bin/$c; done
 
-    # There is no audioserver: sound is the kernel's (device/chutney-snd) and
+    # There is no audioserver: sound is the kernel's (msc313-bach) and
     # nothing holds the device for a launcher to take, so the script
     # launchers call to free it does nothing.
     printf '#!/bin/sh\nexit 0\n' > $T/script/stop_audioserver.sh
@@ -137,11 +138,11 @@ stdenv.mkDerivation {
           printf '%s\0' "$f"
         done | xargs -0 python3 ${./pin.py} $out ${deps} "${toString absent}"
 
-    # PLATFORM=miyoomini selects the 640x480 Mini (Plus) geometry and links
-    # libshmvar; its -Wl,-rpath=$(LIB) would put Onion's FAT lib dir ahead of
-    # the store, so LIB is pointed at nothing.
+    # PLATFORM=miyoomini selects the 640x480 Mini (Plus) geometry; its
+    # -Wl,-rpath=$(LIB) would put Onion's FAT lib dir ahead of the store, so
+    # LIB is pointed at nothing. No applet calls libshmvar.
     for a in ${toString applets}; do
-      make -C src/$a PLATFORM=miyoomini LIB=/nix/var/empty
+      make -C src/$a PLATFORM=miyoomini LIB=/nix/var/empty INCLUDE_SHMVAR=
     done
     runHook postBuild
   '';

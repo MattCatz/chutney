@@ -31,9 +31,8 @@ self: super: {
     # the x86_64 sdl3 that build tools use: console build, no device driver
     cmakeFlags = (o.cmakeFlags or []) ++ [ "-DSDL_UNIX_CONSOLE_BUILD=ON" ];
   } else {
-    # Our video driver (sdl3-chutney/): chutney_drm dumb buffers shown by page
-    # the way the offscreen driver is; the sed edits mirror what a patch would
-    # do and are checked by the build summary printing SDL_CHUTNEY.
+    # Our video driver (sdl3-chutney/), wired in the way the offscreen driver
+    # is. The sed edits are checked by the build summary printing SDL_CHUTNEY.
     postPatch = (o.postPatch or "") + ''
       mkdir -p src/video/chutney
       cp ${./sdl3-chutney}/SDL_chutneyvideo.c ${./sdl3-chutney}/SDL_chutneyvideo.h ${./sdl3-chutney}/SDL_chutneyrender.c src/video/chutney/
@@ -62,7 +61,6 @@ self: super: {
     # without X11/Wayland SDL's CMake refuses to configure unless told this is a console build
     cmakeFlags = (o.cmakeFlags or []) ++ [ "-DSDL_UNIX_CONSOLE_BUILD=ON" "-DSDL_CHUTNEY=ON" "-DSDL_VULKAN=OFF" "-DSDL_OSS=OFF" "-DSDL_ALSA_SHARED=OFF" ];
   });
-  libmi = self.callPackage ../libmi {};
   # chutney_drm's ioctl header for its userspace clients, apart from the
   # module so they do not depend on the kernel build.
   chutneyDrmHeaders = self.buildPackages.runCommand "chutney-drm-headers" {} ''

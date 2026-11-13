@@ -187,7 +187,7 @@ CONFIG_SQUASHFS_ZSTD=y
 CONFIG_JFFS2_FS=m
 
 # SD card. The filesystems past squashfs are modules in the rootfs
-# (device/kernel-mainline/fs-modules.nix).
+# (device/kernel/fs-modules.nix).
 CONFIG_MMC=m
 CONFIG_MMC_BLOCK=m
 CONFIG_MMC_MSTAR_FCIE=m
@@ -198,9 +198,6 @@ CONFIG_NLS_ISO8859_1=m
 CONFIG_NLS_UTF8=m
 CONFIG_F2FS_FS=m
 CONFIG_F2FS_FS_XATTR=y
-# transparent compression, for a store formatted with -O extra_attr,compression
-CONFIG_F2FS_FS_COMPRESSION=y
-CONFIG_F2FS_FS_ZSTD=y
 CONFIG_OVERLAY_FS=m
 
 # Userspace: s6, mdevd, Nix

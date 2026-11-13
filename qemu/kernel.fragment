@@ -4,14 +4,42 @@ CONFIG_VIRTIO_MMIO=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_SQUASHFS=y
 CONFIG_SQUASHFS_ZSTD=y
-# The unit's store and boot: as in kernel/miyoo-mini-plus.fragment.
-CONFIG_F2FS_FS=y
-# CONFIG_F2FS_STAT_FS is not set
+# The card and its filesystems: as in device/kernel/config, the
+# PL181's armmmci in place of mstar-fcie.
+CONFIG_MMC=m
+CONFIG_MMC_BLOCK=m
+CONFIG_MMC_ARMMMCI=m
+CONFIG_MSDOS_PARTITION=y
+CONFIG_VFAT_FS=m
+CONFIG_NLS_CODEPAGE_437=m
+CONFIG_NLS_ISO8859_1=m
+CONFIG_NLS_UTF8=m
+CONFIG_F2FS_FS=m
 CONFIG_F2FS_FS_XATTR=y
-CONFIG_OVERLAY_FS=y
+CONFIG_OVERLAY_FS=m
+CONFIG_JFFS2_FS=m
+# Modules in fs-modules.nix's load order, as on the unit. vexpress_defconfig
+# builds them in through what selects them, which the unit lacks.
+CONFIG_NLS=m
+CONFIG_ZLIB_INFLATE=m
+CONFIG_ZLIB_DEFLATE=m
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_UBIFS_FS is not set
+# CONFIG_CRAMFS is not set
+# CONFIG_SQUASHFS_ZLIB is not set
+# CONFIG_BLK_DEV_INITRD is not set
+# Userspace: as in device/kernel/config.
+CONFIG_COMPAT_32BIT_TIME=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_TMPFS=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_INOTIFY_USER=y
+CONFIG_NAMESPACES=y
 CONFIG_USER_NS=y
-CONFIG_VFAT_FS=y
-CONFIG_MSDOS_PARTITION=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_UTS_NS=y
+CONFIG_IPC_NS=y
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y

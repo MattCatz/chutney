@@ -76,7 +76,6 @@ let
     done
     exit 0
   '';
-  # mi_gfx must not load: its first open takes the 2D engine back from chutney_drm.
   # A profile switch reruns oneshots without a down, so each must tolerate
   # what is already loaded or mounted.
   modprobe = "${kmod}/bin/modprobe -d /config";

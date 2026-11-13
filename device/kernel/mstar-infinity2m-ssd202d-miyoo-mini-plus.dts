@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Miyoo Mini Plus. Pins and supplies are the stock kernel's
- * (device/kernel/infinity2m-miyoo-mini-plus.dts), the flash layout stock's
- * MXP table.
+ * Miyoo Mini Plus. Pins and supplies are the stock kernel's device tree,
+ * the flash layout stock's MXP table.
  */
 
 /dts-v1/;

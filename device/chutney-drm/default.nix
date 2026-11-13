@@ -2,7 +2,7 @@
 , kernel
 }:
 
-# Built in the kernel tree (device/kernel-mainline); carried apart so the
+# Built in the kernel tree (device/kernel); carried apart so the
 # rootfs does not take the kernel images with it.
 let
   loadOrder = [ "drm_panel_orientation_quirks" "drm" "drm_kms_helper" "drm_dma_helper" "chutney_drm" ];

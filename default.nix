@@ -8,9 +8,7 @@
 }:
 
 let
-  nativePkgs = import nixpkgs {
-    config.permittedInsecurePackages = [ "python-2.7.18.8" ];   # the 4.9 kernel's build scripts
-  };
+  nativePkgs = import nixpkgs { };
   crossPkgs = import nixpkgs {
     # The one target: the Miyoo Mini Plus's SigmaStar SSD202D, dual Cortex-A7
     # with NEON-VFPv4. GCC is built with these as its defaults, so every
@@ -33,7 +31,6 @@ let
     hash  = "sha256-5bicZN1N2k/zGwgTyyNNF5JremHaEqBSV3dD8q+VFqI=";
   };
 
-  libmi = crossPkgs.libmi;   # from packages/sdl, shared with sdl3's video driver
   chutneyDrmHeaders = crossPkgs.chutneyDrmHeaders;   # from packages/sdl, shared with sdl3's video driver
   lvgl = crossPkgs.callPackage ./packages/lvgl { inherit chutneyDrmHeaders; };
   inherit (crossPkgs.callPackage ./packages/retroarch { }) retroarch cores;   # Plus
@@ -46,7 +43,7 @@ let
     dbusSupport = false; withPcsclite = false; withReadline = false;
   };
   onion = crossPkgs.callPackage ./onion {
-    inherit libmi; onionSrc = resolvedOnionSrc; deps = onionDeps;
+    onionSrc = resolvedOnionSrc; deps = onionDeps;
   };
   osd = crossPkgs.callPackage ./packages/osd { inherit lvgl onion platforms; deps = onionDeps; };
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
@@ -183,23 +180,20 @@ let
   };
 
   # Mainline 6.18 with linux-chenxing's SSD202D drivers (kernel.md)
-  kernel = nativePkgs.callPackage ./device/kernel-mainline { cc = crossPkgs.stdenv.cc; };
-  # Miyoo's 4.9.84, for what is built from it: chutney_snd, mhal
-  kernelVendor = nativePkgs.callPackage ./device/kernel {};
+  kernel = nativePkgs.callPackage ./device/kernel { cc = crossPkgs.stdenv.cc; };
   fwimg = nativePkgs.callPackage ./device/fwimg { inherit kernel; };
   # Also flashes the rootfs, /config (miservice) and the boot logo; not in
   # `all` until units boot it (TODO.md).
   fwimgRootfs = fwimg.override { inherit rootfs miservice logo; };
   # /config: the kernel's module tree and firmware, for what the store's services load
-  miservice = nativePkgs.callPackage ./device/kernel-mainline/modules.nix { inherit kernel; };
+  miservice = nativePkgs.callPackage ./device/kernel/modules.nix { inherit kernel; };
   logo = nativePkgs.callPackage ./device/logo {};
   device = crossPkgs.pkgsStatic.callPackage ./device/bootstrap {};
   perf = crossPkgs.pkgsStatic.callPackage ./packages/perf { linuxSrc = nativePkgs.linux_6_12; };   # not in the profile
   strace = crossPkgs.pkgsStatic.callPackage ./packages/strace { };   # not in the profile
-  mhal = nativePkgs.callPackage ./device/mhal {};
   chutneyDrm = nativePkgs.callPackage ./device/chutney-drm { inherit kernel; };
   # the filesystems past squashfs, in the rootfs (the kernel partition has no room)
-  fsModules = nativePkgs.callPackage ./device/kernel-mainline/fs-modules.nix { inherit kernel; };
+  fsModules = nativePkgs.callPackage ./device/kernel/fs-modules.nix { inherit kernel; };
 
   # The repacked rootfs (s6 init) and a QEMU vexpress-a15 that boots it:
   # nix-build -A qemu.run && result/bin/chutney-qemu
@@ -211,11 +205,12 @@ let
     qemu = nativePkgs.callPackage ./qemu/ssd202d {};
     run = nativePkgs.callPackage ./qemu/ssd202d/run.nix { qemu-ssd202d = qemu; inherit kernel; };
   };
-  qemu = rec {
+  qemu = let unitKernel = kernel; in rec {
     inherit ssd202d;
-    rootfs = crossPkgs.pkgsMusl.callPackage ./device/rootfs { console = "ttyAMA0"; };
-    profile = crossPkgs.callPackage ./qemu/store.nix { console = "ttyAMA0"; };
-    kernel = nativePkgs.callPackage ./qemu/kernel.nix {};
+    fs = fsModules.override { inherit kernel; sdHost = "armmmci"; };
+    rootfs = crossPkgs.pkgsMusl.callPackage ./device/rootfs { console = "ttyAMA0"; inherit fs; };
+    profile = crossPkgs.callPackage ./qemu/store.nix { console = "ttyAMA0"; inherit fs; };
+    kernel = nativePkgs.callPackage ./qemu/kernel.nix { cc = crossPkgs.stdenv.cc; inherit unitKernel; };
     card = nativePkgs.callPackage ./qemu/card.nix { inherit profile; };
     run = nativePkgs.callPackage ./qemu/run.nix { inherit kernel rootfs card; };
   };
@@ -231,14 +226,11 @@ let
   };
 in
 {
-  inherit tarball profile kernel kernelVendor fwimg fwimgRootfs miservice logo device all allRootfs onionDeps cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm mhal nix rootfs qemu storeServices;
+  inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm nix rootfs qemu storeServices;
   inherit lvgl osd charging draining miyoo64 opencrossing achivmentsd covers platforms;
   bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
   sdl3 = crossPkgs.sdl3;
   fbtest = crossPkgs.callPackage ./tests/fbtest.nix {};
-  disptest = crossPkgs.callPackage ./tests/disptest.nix { inherit libmi; };
-  gfxscaletest = crossPkgs.callPackage ./tests/gfxscaletest.nix { inherit libmi; };
-  genearest = import ./tests/genearest.nix { kernel = kernelVendor; };
   pagecheck = crossPkgs.callPackage ./tests/pagecheck.nix {};
   lvgltest = crossPkgs.callPackage ./tests/lvgltest.nix { inherit lvgl; };
   overlaytest = crossPkgs.callPackage ./tests/overlaytest.nix { inherit lvgl; };

@@ -41,7 +41,7 @@ let
       dependencies = [ "mount-sys" ];
     };
     # No -O: nothing depends on coldplug having been handled (the store is
-    # event-started), and 4.9 refuses rebroadcasts nobody listens to.
+    # event-started).
     mdevd-coldplug = { type = "oneshot"; up = "mdevd-coldplug"; dependencies = [ "mdevd" ]; };
 
     # The rootfs's store is bound to /nix/.rootfs so Nix can reach it under the
@@ -103,6 +103,7 @@ let
     # (default.nix), so nothing here can hold it up. What needs the panel
     # depends on this.
     display = { type = "oneshot"; up = "exit 0"; };
+  } // {
     # The store's database (mdev.conf switches to it) also holds the store in
     # default, so a later "telinit default" (s6-rc -p) does not unmount it.
     default = {

@@ -2,12 +2,13 @@
 , callPackage
 , busybox
 , console
+, fs
 }:
 
 # A stand-in store profile for QEMU.
 let
   db = callPackage ../device/rootfs/services.nix {
-    inherit console;
+    inherit console fs;
     extra.store-heartbeat = {
       type = "longrun";
       run = "${busybox}/bin/busybox sleep 2147483647";

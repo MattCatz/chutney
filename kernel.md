@@ -1,9 +1,7 @@
 # Mainline kernel
 
-The plan for replacing the vendor 4.9.84 kernel (`device/kernel`) with a
-mainline LTS kernel that the stock IPL and U-Boot still boot. The last
-vendor-kernel build is kept as `miyoo354_fw.img` in this directory: kernel,
-rootfs, `/config` and LOGO, flashable from the card as any upgrade image is.
+The unit's kernel (`device/kernel`): a mainline LTS kernel that the stock
+IPL and U-Boot boot.
 
 ## Base
 
@@ -37,8 +35,8 @@ Its DRM driver (`gpu/drm/mstar`) and its GE device are not taken (Display).
 ## Booting from stock U-Boot
 
 - The kernel goes in the KERNEL partition (mtd1, 2 MiB including the
-  64-byte uImage header) as `uImage.xz`, as now: drivers the unit can load
-  later are modules, not built in.
+  64-byte uImage header) as `uImage.xz`: drivers the unit can load later are
+  modules, not built in.
 - U-Boot passes no device tree: the DTB is appended to the image
   (`ARM_APPENDED_DTB`), and the bootargs come from its ATAGs
   (`ARM_ATAG_DTB_COMPAT`).
@@ -47,37 +45,9 @@ Its DRM driver (`gpu/drm/mstar`) and its GE device are not taken (Display).
   `mma_memblock_remove` (MMA, unused), `mmap_reserved=fb,...` (the boot logo's
   memory, which becomes a `reserved-memory` node). The rootfs's own
   `root=/dev/mtdblock4 rootfstype=squashfs` stays.
-- The board's DTS is new: `mstar-infinity2m-ssd202d-miyoo-mini-plus.dts`, from
-  the Mini's and `device/kernel/infinity2m-miyoo-mini-plus.dts` (the AXP223,
-  the panel, keys, the amp GPIO, the card's supplies).
-
-## Stages
-
-Each stage is booted on the `ssd202d` QEMU machine (`qemu/ssd202d`) as far as
-the machine models, then on the unit.
-
-1. **Serial shell.** Mainline as it is, the new DTS, an initramfs: the
-   console on `ttyS0` from stock U-Boot's uImage boot.
-2. **Clocks and pins.** clkgen, the gates and pin control, which everything
-   after needs.
-3. **NOR.** The ISP SPI-NOR controller and the partitions: the rootfs
-   (squashfs, zstd as mainline has it), `/config`, `/appconfigs` (jffs2).
-4. **Card.** FCIE: `mount-card`, `store-seed` and `mount-store` come up, as
-   the vendor kernel's QEMU boot does now.
-5. **Power and input.** I2C and the AXP223 (`axp223-poweroff.c`'s power off,
-   charging state), gpio-keys, the PWM backlight.
-6. **USB and Wi-Fi.** EHCI and the PHY, then the RTL8188FU on mainline's
-   `rtl8xxxu`, replacing `8188fu.ko`. Stock's driver binds `0bda:f179`
-   only; `rtl8xxxu` binds the same ID as an RTL8188FU (`8188f.c`, on its
-   tested list) and loads `rtlwifi/rtl8188fufw.bin` from linux-firmware,
-   which the rootfs carries. `wpa_supplicant` already runs on nl80211 and
-   `wifi-up` on `iw`, which mac80211 serves. The chip is powered through the
-   AXP223 (`axp_test wifion`), so this needs stage 5. Wi-Fi is the unit's
-   only live link after the UART (`ttyS0`): stages 5 and 6 come before
-   anything that is not needed to reach it. QEMU models no USB; the first
-   test is on the unit.
-7. **Display.** `chutney_drm` on mainline DRM (below).
-8. **Audio.** BACH (below), replacing `chutney_snd`.
+- The board's DTS is `mstar-infinity2m-ssd202d-miyoo-mini-plus.dts`, from the
+  Mini's and stock's (the AXP223, the panel, keys, the amp GPIO, the card's
+  supplies).
 
 ## Display
 
@@ -88,38 +58,18 @@ is what the SDL and SDL3 video drivers, osd, covers and the LVGL tools use
 with a different GE interface (a misc device taking dma-buf fds), unfinished
 on the Mini, and has no driver for this unit's K101_IM2BVL panel.
 
-Porting it means the current DRM API in place of 4.9's, and the vendor
-calls it still makes replaced:
-
-| Vendor | Mainline |
-|---|---|
-| `mdrv_padmux_active` | pinctrl |
-| `mmap_reserved` table (freeing the logo's memory) | a `reserved-memory` node |
-| clocks and IRQs from the vendor `sstar,disp`, `sstar,pnl`, `sstar,ge` nodes | chenxing's clkgen bindings, the new DTS's nodes |
-
 The panel's timing and init commands (`panel_k101.h`) and the GOP and
-window choices can move into the DTS at the same time. The register writes
+window choices can move into the DTS. The register writes
 (`chutney_disp.c`, `chutney_pnl.c`, `chutney_gop.c`, `chutney_ge.c`) stay as
 they are.
 
 ## Audio
 
-Both drivers are plain ALSA to userspace (RetroArch through tinyalsa, SDL
-through alsa-lib), so the kernel side alone decides. chenxing's
-`msc313-bach` is the ASoC shape mainline wants (CPU DAI and codec, regmap
-fields, DAPM), with the same playback (S16, mono or stereo, 8 to 48 kHz) and
-the same threshold-interrupt DMA scheme as `chutney_snd`. Its capture path
-is a stub (the DAPM routes, ADC mux and capture volume are commented out).
-
-The board's card is a `simple-audio-card` node with the amp as a
-`simple-audio-amplifier` on its GPIO. Before it replaces `chutney_snd`:
-
-- its init writes checked against `chutney_snd`'s `bach_init_*` tables,
-  which are mhal's exact writes for this board;
-- the amp and analog power sequence checked for pops (`chutney_snd` powers
-  the DAC and amp once at probe and leaves them on);
-- its volume control mapped to what the mixer clients set (`chutney_snd`'s
-  "Master Playback Volume").
+chenxing's `msc313-bach`, plain ALSA to userspace (RetroArch through
+tinyalsa, SDL through alsa-lib): playback in S16, mono or stereo, 8 to
+48 kHz. Its capture path is a stub (the DAPM routes, ADC mux and capture
+volume are commented out). The board's card is a `simple-audio-card` node
+with the amp as a `simple-audio-amplifier` on its GPIO.
 
 ## Open on the unit
 
@@ -186,5 +136,4 @@ of CMA and no vendor heap, on purpose.
 
 - `mdrv_crypto` (the vendor AES driver) becomes chenxing's
   `msc313-aesdma` or nothing.
-- `device/mhal` and the vendor kernel package, once nothing builds them.
 - Suspend and the PM51 co-processor (`remoteproc/mstar_pm51.c` in chenxing).

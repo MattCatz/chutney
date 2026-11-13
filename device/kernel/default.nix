@@ -1,134 +1,217 @@
 { lib
 , stdenv
-, fetchFromGitHub
 , fetchurl
-, autoPatchelfHook
-, zlib
-, python2
+, cc
 , bc
 , bison
 , flex
-, xz
 , perl
 , openssl
+, xz
 , ubootTools
-, lzop
-, which
+, kmod
 }:
 
-# Native x86_64 derivation, built with Miyoo's toolchain (device/toolchain).
+# Mainline 6.18 for the Miyoo Mini Plus (kernel.md), with the SSD202D drivers
+# mainline lacks taken from linux-chenxing.
 let
-  toolchain = import ../toolchain { inherit stdenv fetchurl autoPatchelfHook zlib; };
+  version = "6.18.54";
 
-  rev = "979122be45d470e959c2245c996fa93dea10069b";
+  dtb = "mstar-infinity2m-ssd202d-miyoo-mini-plus";
+  # stock U-Boot loads the uImage payload here and jumps to it
+  loadAddr = "0x20008000";
+
+  mk = "make ARCH=arm CROSS_COMPILE=${cc.targetPrefix}";
 in
 stdenv.mkDerivation {
   pname = "linux-miyoo-mini-plus";
-  version = "4.9.84-${builtins.substring 0 8 rev}";
+  inherit version;
 
-  src = fetchFromGitHub {
-    owner = "linux-chenxing";
-    repo = "linux-chenxing-vendor-slop";
-    inherit rev;
-    sha256 = "1drjdngbbk93x597s8sz4c8v3585cfv5ryb3srddd5iqx5z3zxh6";
+  src = fetchurl {
+    url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${version}.tar.xz";
+    sha256 = "1b5c7v7vxl27z3xrdnqxgyzdv2b8xy464majpv8bn0l1vl10pwwx";
   };
 
-  # With these the 7 modules below match the unit's /config/modules section for
-  # section, except ehci-hcd.ko (ehci-monitor-work). sdmmc and crypto are
-  # TAKOYAKI_DLC00V030's (100ask sigmstar-202d/kernel d2c65082): this tree's
-  # sdmmc fails probe without a `slot-pwr-on-delay` the stock DTS does not have.
-  patches = [
-    ./sstar-sdmmc-crypto-dlc00v030.patch
-    ./ehci-iso-stream-last-frame.patch
-    ./ehci-monitor-work.patch
-    ./gpio-keys-polled-input.patch
-    ./squashfs-zstd.patch
-  ];
+  # the EHCI core's hooks for the MStar controller's register layout
+  # (linux-chenxing's, gated on the Faraday flags)
+  patches = [ ./ehci-faraday.patch ];
 
-  nativeBuildInputs = [ toolchain python2 bc bison flex xz perl openssl ubootTools lzop which ];
+  # chenxing/ is linux-chenxing (branch mstar_v6_7_rebase, a520c44b) kept on
+  # 6.18's APIs. Its DTS include files and its clock, pin and GPIO drivers go
+  # together, the DTS's bindings being those drivers'.
+  postPatch = ''
+    cp -r --no-preserve=mode ${./chenxing}/. .
+    cp ${./. + "/${dtb}.dts"} arch/arm/boot/dts/sigmastar/${dtb}.dts
+    echo 'dtb-$(CONFIG_ARCH_MSTARV7) += ${dtb}.dtb' >> arch/arm/boot/dts/sigmastar/Makefile
+
+    echo 'obj-y += mstar/' >> drivers/pinctrl/Makefile
+    echo 'source "drivers/pinctrl/mstar/Kconfig"' >> drivers/pinctrl/Kconfig
+    echo 'obj-y += mstar/' >> drivers/dma/Makefile
+    echo 'source "drivers/dma/mstar/Kconfig"' >> drivers/dma/Kconfig
+
+    echo 'obj-$(CONFIG_GPIO_MSC313_PM) += gpio-msc313-pm.o' >> drivers/gpio/Makefile
+    cat >> drivers/gpio/Kconfig <<'EOF'
+
+    config GPIO_MSC313_PM
+    	bool "MStar MSC313 PM GPIO support"
+    	depends on GPIOLIB && ARCH_MSTARV7
+    	select GPIOLIB_IRQCHIP
+    EOF
+
+    echo 'obj-$(CONFIG_SSD20XD_GPI) += irq-ssd20xd-gpi.o' >> drivers/irqchip/Makefile
+    echo 'obj-$(CONFIG_MSC313_PM_INTC) += irq-msc313-pm-intc.o irq-msc313-pm-wakeup.o' >> drivers/irqchip/Makefile
+    cat >> drivers/irqchip/Kconfig <<'EOF'
+
+    config SSD20XD_GPI
+    	bool "SigmaStar SSD20xD GPIO Interrupt Controller"
+    	depends on ARCH_MSTARV7
+    	select IRQ_DOMAIN_HIERARCHY
+    	select REGMAP
+
+    config MSC313_PM_INTC
+    	bool "MStar MSC313 PM Interrupt Controller"
+    	depends on ARCH_MSTARV7
+    	select IRQ_DOMAIN_HIERARCHY
+    EOF
+
+    echo 'obj-$(CONFIG_MSTAR_MSC313_MIU) += mstar-msc313_miu.o' >> drivers/memory/Makefile
+    cat >> drivers/memory/Kconfig <<'EOF'
+
+    config MSTAR_MSC313_MIU
+    	bool "MStar MSC313 MIU (DRAM controller)"
+    	depends on MEMORY && ARCH_MSTARV7
+    EOF
+
+    echo 'obj-$(CONFIG_SPI_MSC313_ISP) += spi-msc313-isp.o' >> drivers/spi/Makefile
+    cat >> drivers/spi/Kconfig <<'EOF'
+
+    config SPI_MSC313_ISP
+    	tristate "MStar MSC313 ISP SPI controller"
+    	depends on SPI_MASTER && SPI_MEM && ARCH_MSTARV7
+    	select REGMAP_MMIO
+    EOF
+
+    echo 'obj-$(CONFIG_I2C_MSC313E) += i2c-msc313e.o' >> drivers/i2c/busses/Makefile
+    cat >> drivers/i2c/busses/Kconfig <<'EOF'
+
+    config I2C_MSC313E
+    	tristate "MStar MSC313E I2C driver"
+    	depends on I2C && ARCH_MSTARV7
+    	select REGMAP_MMIO
+    EOF
+
+    echo 'obj-$(CONFIG_MSC313E_SAR) += msc313e_sar.o' >> drivers/iio/adc/Makefile
+    cat >> drivers/iio/adc/Kconfig <<'EOF'
+
+    config MSC313E_SAR
+    	tristate "MStar MSC313E SAR ADC and GPIO"
+    	depends on IIO && GPIOLIB && ARCH_MSTARV7
+    	select REGMAP_MMIO
+    	select GENERIC_PINCTRL_GROUPS
+    	select GENERIC_PINMUX_FUNCTIONS
+    	select GENERIC_PINCONF
+    EOF
+
+    echo 'obj-$(CONFIG_PWM_MSC313E) += pwm-msc313e.o' >> drivers/pwm/Makefile
+    cat >> drivers/pwm/Kconfig <<'EOF'
+
+    config PWM_MSC313E
+    	tristate "MStar MSC313E PWM"
+    	depends on PWM && ARCH_MSTARV7
+    EOF
+
+    echo 'obj-y += mstar/' >> drivers/phy/Makefile
+    echo 'source "drivers/phy/mstar/Kconfig"' >> drivers/phy/Kconfig
+
+    echo 'obj-$(CONFIG_USB_EHCI_MSTAR) += ehci-fotg210.o' >> drivers/usb/host/Makefile
+    cat >> drivers/usb/host/Kconfig <<'EOF'
+
+    config HAVE_BROKEN_EHCI_HCD
+    	bool
+
+    config USB_EHCI_MSTAR
+    	tristate "MStar EHCI (Faraday FUSBH200 behind the RIU)"
+    	depends on USB_EHCI_HCD && ARCH_MSTARV7
+    	select USB_EHCI_ROOT_HUB_TT
+    	select HAVE_BROKEN_EHCI_HCD
+    EOF
+
+    echo 'obj-y += mstar/' >> sound/soc/Makefile
+    echo 'source "sound/soc/mstar/Kconfig"' >> sound/soc/Kconfig
+
+    mkdir -p drivers/gpu/drm/chutney
+    cp ${../chutney-drm}/{*.c,*.h,Kconfig,Makefile} drivers/gpu/drm/chutney/
+    echo 'source "drivers/gpu/drm/chutney/Kconfig"' >> drivers/gpu/drm/Kconfig
+    echo 'obj-$(CONFIG_DRM_CHUTNEY) += chutney/' >> drivers/gpu/drm/Makefile
+
+    cp ${./axp223-poweroff.c} drivers/misc/axp223-poweroff.c
+    echo 'obj-$(CONFIG_I2C) += axp223-poweroff.o' >> drivers/misc/Makefile
+
+    echo 'obj-$(CONFIG_MMC_MSTAR_FCIE) += mstar-fcie.o' >> drivers/mmc/host/Makefile
+    cat >> drivers/mmc/host/Kconfig <<'EOF'
+
+    config MMC_MSTAR_FCIE
+    	tristate "MStar FCIE SD/MMC Host Controller support"
+    	depends on MMC && ARCH_MSTARV7
+    	select REGMAP_MMIO
+    EOF
+
+    patchShebangs scripts
+  '';
+
+  nativeBuildInputs = [ cc.cc cc.bintools.bintools bc bison flex perl openssl xz ubootTools kmod ];
 
   hardeningDisable = [ "all" ];
   dontStrip = true;
-  dontPatchELF = true;
   enableParallelBuilding = true;
 
-  ARCH = "arm";
-  CROSS_COMPILE = "arm-linux-gnueabihf-";
-  KBUILD_BUILD_TIMESTAMP = "2022-01-03T11:53:53+09:00";   # the source commit's date
+  KBUILD_BUILD_TIMESTAMP = "2026-09-25";
   KBUILD_BUILD_USER = "nix";
   KBUILD_BUILD_HOST = "chutney";
 
-  postPatch = ''
-    cp ${./infinity2m-miyoo-mini-plus.dts} arch/arm/boot/dts/infinity2m-miyoo-mini-plus.dts
-    cp ${./axp223-poweroff.c} drivers/misc/axp223-poweroff.c
-    echo 'obj-y += axp223-poweroff.o' >> drivers/misc/Makefile
-    mkdir -p sound/chutney
-    for f in chutney_snd.c Kconfig Makefile; do
-      cp ${../chutney-snd}/$f sound/chutney/$f
-    done
-    echo 'source "sound/chutney/Kconfig"' >> sound/Kconfig
-    patchShebangs scripts ms_pack_modules.sh   # the `modules` target runs the latter
-  '';
-
-  # The vendor `makefile` wrapper runs each target as its own sub-make; never
-  # pass two targets to one make. A fetched source has no git, so the image
-  # name's commit, branch, date and user are given on the command line. Host
-  # dtc needs -fcommon under modern GCC. The tree has no scripts/mkimage; the
-  # uImage recipe's `-C mz` step fails with upstream mkimage and is harmless.
+  # Everything off but what config lists. Each of its options must survive
+  # into .config: a dependency it misses is an error here, not a silent n.
   configurePhase = ''
     runHook preConfigure
-    mk() {
-      make HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
-           MKIMAGE_BIN="$(command -v mkimage)" COMMITNUMBER=g${builtins.substring 0 8 rev} BRANCH_ID=takoyaki_dls00v050 \
-           BUILDCODEDATE=2022_01_03_11_53_53 BUILDCODEUSER=nix "$@"
-    }
-    mk infinity2m_ssc011a_s01a_defconfig
-    scripts/kconfig/merge_config.sh -m .config ${./miyoo-mini-plus.fragment}
-    mk olddefconfig
+    ${mk} KCONFIG_ALLCONFIG=${./config} allnoconfig
+    fail=0
+    for line in $(grep '^CONFIG_' ${./config}); do
+      grep -qxF "$line" .config || { echo "config: $line did not take" >&2; fail=1; }
+    done
+    [ $fail = 0 ]
     runHook postConfigure
   '';
 
   buildPhase = ''
     runHook preBuild
-    mk() {
-      make HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
-           MKIMAGE_BIN="$(command -v mkimage)" COMMITNUMBER=g${builtins.substring 0 8 rev} BRANCH_ID=takoyaki_dls00v050 \
-           BUILDCODEDATE=2022_01_03_11_53_53 BUILDCODEUSER=nix "$@"
-    }
-    mk -j$NIX_BUILD_CORES Image
-    mk -j$NIX_BUILD_CORES zImage
-    mk -j$NIX_BUILD_CORES modules
-    mk -j$NIX_BUILD_CORES M=sound/chutney modules
-    # uImage.xz is flashed into the KERNEL partition (mtd1), 2 MiB (0x200000)
-    # including the 64-byte uImage header. Every built-in option counts
-    # against that, so drivers the unit can load later are better as modules.
-    test -s arch/arm/boot/uImage.xz
+    ${mk} -j$NIX_BUILD_CORES zImage modules sigmastar/${dtb}.dtb
+    # U-Boot passes no device tree: it rides on the zImage, which merges
+    # U-Boot's ATAGs (command line, memory) into it. stock U-Boot's bootm
+    # takes an xz payload under an lzma header.
+    cat arch/arm/boot/zImage arch/arm/boot/dts/sigmastar/${dtb}.dtb > zImage-dtb
+    xz -z -k -f zImage-dtb
+    mkimage -A arm -O linux -T kernel -C lzma -a ${loadAddr} -e ${loadAddr} \
+      -n "linux-${version}" -d zImage-dtb.xz uImage.xz
+    # the KERNEL partition (mtd1) is 2 MiB, header included
+    size=$(stat -c %s uImage.xz)
+    echo "uImage.xz: $size bytes of $((0x200000))"
+    [ "$size" -le $((0x200000)) ]
     runHook postBuild
   '';
 
   installPhase = ''
     runHook preInstall
     mkdir -p $out
-    cp arch/arm/boot/uImage.xz arch/arm/boot/Image System.map Module.symvers $out/
+    cp uImage.xz arch/arm/boot/zImage System.map vmlinux $out/
+    cp arch/arm/boot/dts/sigmastar/${dtb}.dtb $out/
     cp .config $out/config
-    cp arch/arm/boot/dts/infinity2m-miyoo-mini-plus.dtb $out/
-    # The GPL modules the unit loads from /config/modules, stripped the way
-    # SigmaStar's image build strips them.
-    # kdrv_sdmmc, mmc_core, mmc_block, fat and vfat are built in.
-    for m in drivers/sstar/crypto/mdrv_crypto \
-             drivers/usb/host/ehci-hcd drivers/usb/storage/usb-storage drivers/scsi/sd_mod \
-             fs/fat/msdos fs/ntfs/ntfs fs/nls/nls_utf8; do
-      install -D -m 644 $m.ko $out/modules/4.9.84/$(basename $m).ko
-      arm-linux-gnueabihf-strip --strip-unneeded $out/modules/4.9.84/$(basename $m).ko
-    done
-    # the line out (device/chutney-snd)
-    install -m 644 sound/chutney/chutney_snd.ko $out/modules/4.9.84/chutney_snd.ko
-    arm-linux-gnueabihf-strip --strip-unneeded $out/modules/4.9.84/chutney_snd.ko
+    ${mk} INSTALL_MOD_PATH=$out INSTALL_MOD_STRIP=1 modules_install
+    rm -f $out/lib/modules/*/build
     runHook postInstall
   '';
 
-  meta = with lib; {
-    description = "Miyoo Mini Plus stock-ABI kernel 4.9.84 with USER_NS and f2fs, and its GPL in-tree modules";
+  meta = {
+    description = "Mainline ${version} for the Miyoo Mini Plus, with linux-chenxing's SSD202D drivers";
     platforms = [ "x86_64-linux" ];
   };
 }

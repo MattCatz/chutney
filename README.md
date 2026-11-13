@@ -5,7 +5,7 @@ the Miyoo Mini Plus (SigmaStar SSD202D, dual Cortex-A7), built with Nix.
 Everything Onion runs
 lives in a Nix store on an f2fs partition carved from the end of the SD card;
 the FAT side keeps only user data and a few boot helpers. Alongside it,
-flashed to NOR by the stock U-Boot from the card: a stock-ABI 4.9.84 kernel
+flashed to NOR by the stock U-Boot from the card: a mainline 6.18 kernel
 and a repacked s6 rootfs that mounts the store and starts Onion from it.
 
 ## Build
@@ -18,7 +18,7 @@ tools/push.sh                         # push the closure of `all` to cachix
 nix-build -A qemu.run && result/bin/chutney-qemu   # boot the s6 rootfs in QEMU
 ```
 
-The kernel and its toolchain are x86_64 Linux builds. `nixpkgs` is pinned in
+The kernel is an x86_64 Linux build. `nixpkgs` is pinned in
 `default.nix` so builds match the `chutney` cachix cache; `--arg onionSrc
 ./path/to/Onion` builds against a local Onion checkout.
 
@@ -32,12 +32,10 @@ through `crossSystem`, so nothing carries per-package tuning flags.
 flowchart LR
   subgraph src[Sources]
     onionSrc["Onion fork<br/>MattCatz/Onion"]
-    vendor["linux-chenxing<br/>vendor-slop 4.9.84"]
-    armgcc["device/toolchain<br/>Arm GCC 8.2-2018.08"]
+    linux["Linux 6.18<br/>+ linux-chenxing's SSD202D drivers"]
   end
 
   subgraph cross[crossPkgs: armv7l glibc]
-    mi["packages/libmi"]
     sdl["packages/sdl<br/>overlay: sdl3 + chutney KMS driver"]
     onion["onion<br/>applets, scripts, res"]
     retroarch["packages/retroarch"]
@@ -58,13 +56,12 @@ flowchart LR
   end
 
   deps["onion-deps<br/>buildEnv"]
-  kernel["device/kernel<br/>uImage + GPL modules"]
+  kernel["device/kernel<br/>uImage + modules"]
   fwimg["device/fwimg<br/>miyoo354_fw.img: kernel;<br/>+ rootfs, /config, LOGO in allRootfs"]
   profile["profile<br/>buildEnv"]
   tarball["tarball<br/>outputs.tar.gz"]
   all(["all / allRootfs"])
 
-  mi --> sdl
   onionSrc --> onion
   onionSrc --> blobs
   sdl --> onion
@@ -87,8 +84,7 @@ flowchart LR
   services --> profile
   profile --> tarball
 
-  vendor --> kernel
-  armgcc --> kernel
+  linux --> kernel
   kernel --> fwimg
   rootfs --> fwimg
 
@@ -104,7 +100,8 @@ and the on-unit probes under `tests/`.
 
 ```mermaid
 flowchart LR
-  armgcc["device/toolchain"] --> qkernel["qemu/kernel.nix<br/>vanilla 4.9.84, vexpress-a15"]
+  mainline["device/kernel<br/>source, version"] --> qkernel["qemu/kernel.nix<br/>mainline 6.18, vexpress-a15"]
+  qkernel -- "fs-modules.nix, armmmci" --> rootfs
   rootfs["device/rootfs<br/>console = ttyAMA0"] --> card
   qstore["qemu/store.nix<br/>stand-in profile"] --> card["qemu/card.nix<br/>256 MiB: FAT + f2fs store"]
   qkernel --> run["qemu/run.nix<br/>chutney-qemu"]
@@ -121,7 +118,7 @@ flowchart TB
     logo["LOGO<br/>device/logo"]
     kpart["kernel<br/>device/kernel"]
     rootpart["s6 rootfs<br/>device/rootfs"]
-    config["/config squashfs<br/>the store services' kernel modules, firmware<br/>(device/kernel-mainline/modules.nix)"]
+    config["/config squashfs<br/>the store services' kernel modules, firmware<br/>(device/kernel/modules.nix)"]
     appcfg["/appconfigs jffs2"]
   end
 
@@ -195,8 +192,7 @@ from. Prebuilt binaries sit next to the package that installs them
 ```
 default.nix            entry point: nixpkgs pin, cross set, profile, seed tarball
 packages/              cross packages the rest builds on
-  sdl/                 overlay: trimmed sdl3 + KMS/MI GFX driver (sdl3-chutney/), libmi
-  libmi/               Miyoo's MI libraries and audio plugins, 0628 firmware
+  sdl/                 overlay: trimmed sdl3 + KMS driver (sdl3-chutney/)
   retroarch/           Onion's RetroArch-patch (Plus and Mini) and the libretro cores
   perf/                static perf, not in the profile
   strace/              static strace, not in the profile
@@ -218,15 +214,13 @@ onion/                 Onion in the store
   services/            the store's s6-rc database: stock boot, the UI and games supervised (services.md)
   *.sh                 store-program wrappers
 device/                what boots the unit
-  toolchain/           Arm GCC 8.2-2018.08, Miyoo's compiler
-  kernel/              vendor 4.9.84, patches, DTS, config fragment
+  kernel/              mainline 6.18, linux-chenxing's drivers (chenxing/), DTS, config, /config and rootfs module sets
   chutney-drm/         KMS driver for the panel and the 2D engine: the display device, the boot logo
-  chutney-snd/         ALSA driver for the line out
   logo/                U-Boot's LOGO partition (panel table, boot and upgrade screens), the kernel's logo
   fwimg/               U-Boot SD upgrade image (miyoo354_fw.img, with the rootfs, miservice and LOGO)
   rootfs/              s6 rootfs squashfs, its s6-rc database, mdev rules, the display's and the card's modules
   bootstrap/           the card-side bootstrap's static helpers and scripts: nsrun, carve, startup hook
 qemu/                  vexpress-a15 kernel, test card and runner for the rootfs
-tests/                 on-unit probes (disptest, lvgltest, overlaytest, ...)
+tests/                 on-unit probes (fbtest, lvgltest, overlaytest, ...)
 tools/                 seed.sh (install to a card), push.sh (cachix), carve-test.sh
 ```

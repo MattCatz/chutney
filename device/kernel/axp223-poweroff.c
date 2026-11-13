@@ -1,80 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Power off through the Miyoo Mini Plus's AXP223 PMIC.
  *
- * The write is in a reboot notifier: pm_power_off runs with interrupts off,
- * and the SigmaStar I2C transfer takes a mutex. pm_power_off must still be
- * set: without it, reboot(2) turns a power-off into a halt and the notifier
- * never sees SYS_POWER_OFF.
+ * The write is a power-off-prepare handler, which runs in process context:
+ * the I2C transfer sleeps. The power-off handler proper is still needed:
+ * without one, reboot(2) turns a power-off into a halt before the prepare
+ * chain runs.
  *
- * Userspace (Onion, axp_test) reaches the chip with I2C_RDWR, which ignores
+ * Userspace (osd, axp_test) reaches the chip with I2C_RDWR, which ignores
  * this driver's claim on the address.
- *
- * SPDX-License-Identifier: GPL-2.0
  */
 
 #include <linux/i2c.h>
 #include <linux/module.h>
-#include <linux/notifier.h>
 #include <linux/of.h>
-#include <linux/pm.h>
 #include <linux/reboot.h>
 
 #define AXP_IC_TYPE	0x03
 #define AXP_OFF_CTRL	0x32
 #define AXP_OFF		BIT(7)
 
-struct axp223_poweroff {
-	struct i2c_client *client;
-	struct notifier_block nb;
-};
-
-static int axp223_poweroff_notify(struct notifier_block *nb,
-				  unsigned long action, void *data)
+static int axp223_poweroff_prepare(struct sys_off_data *data)
 {
-	struct axp223_poweroff *p = container_of(nb, struct axp223_poweroff, nb);
-	int v;
+	struct i2c_client *client = data->cb_data;
+	int v = i2c_smbus_read_byte_data(client, AXP_OFF_CTRL);
 
-	if (action != SYS_POWER_OFF)
-		return NOTIFY_DONE;
-	v = i2c_smbus_read_byte_data(p->client, AXP_OFF_CTRL);
-	if (v < 0 || i2c_smbus_write_byte_data(p->client, AXP_OFF_CTRL, v | AXP_OFF) < 0)
-		dev_err(&p->client->dev, "power off failed\n");
+	if (v < 0 || i2c_smbus_write_byte_data(client, AXP_OFF_CTRL, v | AXP_OFF) < 0)
+		dev_err(&client->dev, "power off failed\n");
 	return NOTIFY_DONE;
 }
 
-/* Reached only if the notifier's write did not cut power. */
-static void axp223_power_off(void)
+/* Reached only if the prepare handler's write did not cut power. */
+static int axp223_poweroff(struct sys_off_data *data)
 {
 	pr_emerg("axp223-poweroff: still powered\n");
+	return NOTIFY_DONE;
 }
 
-static int axp223_poweroff_probe(struct i2c_client *client,
-				 const struct i2c_device_id *id)
+static int axp223_poweroff_probe(struct i2c_client *client)
 {
-	struct axp223_poweroff *p;
+	struct device *dev = &client->dev;
 	int type = i2c_smbus_read_byte_data(client, AXP_IC_TYPE);
+	int ret;
 
 	if (type < 0)
 		return type;
-	p = devm_kzalloc(&client->dev, sizeof(*p), GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
-	p->client = client;
-	p->nb.notifier_call = axp223_poweroff_notify;
-	i2c_set_clientdata(client, p);
-	dev_info(&client->dev, "IC type 0x%02x, power off through it\n", type);
-	if (!pm_power_off)
-		pm_power_off = axp223_power_off;
-	return register_reboot_notifier(&p->nb);
-}
-
-static int axp223_poweroff_remove(struct i2c_client *client)
-{
-	struct axp223_poweroff *p = i2c_get_clientdata(client);
-
-	if (pm_power_off == axp223_power_off)
-		pm_power_off = NULL;
-	return unregister_reboot_notifier(&p->nb);
+	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
+					    SYS_OFF_PRIO_DEFAULT,
+					    axp223_poweroff_prepare, client);
+	if (ret)
+		return ret;
+	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF,
+					    SYS_OFF_PRIO_LOW, axp223_poweroff, NULL);
+	if (ret)
+		return ret;
+	dev_info(dev, "IC type 0x%02x, power off through it\n", type);
+	return 0;
 }
 
 static const struct of_device_id axp223_poweroff_of_match[] = {
@@ -83,22 +64,14 @@ static const struct of_device_id axp223_poweroff_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, axp223_poweroff_of_match);
 
-static const struct i2c_device_id axp223_poweroff_id[] = {
-	{ "axp223" },
-	{ }
-};
-MODULE_DEVICE_TABLE(i2c, axp223_poweroff_id);
-
 static struct i2c_driver axp223_poweroff_driver = {
 	.driver = {
 		.name = "axp223-poweroff",
 		.of_match_table = axp223_poweroff_of_match,
 	},
 	.probe = axp223_poweroff_probe,
-	.remove = axp223_poweroff_remove,
-	.id_table = axp223_poweroff_id,
 };
 module_i2c_driver(axp223_poweroff_driver);
 
-MODULE_DESCRIPTION("Power off through the Miyoo Mini Plus's AXP223");
+MODULE_DESCRIPTION("AXP223 power off for the Miyoo Mini Plus");
 MODULE_LICENSE("GPL");
