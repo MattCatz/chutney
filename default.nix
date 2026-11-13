@@ -48,6 +48,7 @@ let
   osd = crossPkgs.callPackage ./packages/osd { inherit lvgl onion platforms; deps = onionDeps; };
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
   miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { };
+  opencrossing = crossPkgs.callPackage ./packages/opencrossing { };
   charging = crossPkgs.callPackage ./packages/charging { inherit lvgl; };
   covers = crossPkgs.callPackage ./packages/covers { inherit lvgl onion platforms; deps = onionDeps; retroarchSrc = retroarch.src; };
   draining = crossPkgs.callPackage ./packages/draining { inherit lvgl; };
@@ -228,7 +229,7 @@ let
 in
 {
   inherit tarball profile kernel kernelVendor fwimg fwimgRootfs miservice logo device all allRootfs onionDeps cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm mhal nix rootfs qemu storeServices;
-  inherit lvgl osd charging draining miyoo64 achivmentsd covers platforms;
+  inherit lvgl osd charging draining miyoo64 opencrossing achivmentsd covers platforms;
   bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
   sdl3 = crossPkgs.sdl3;
   fbtest = crossPkgs.callPackage ./tests/fbtest.nix {};

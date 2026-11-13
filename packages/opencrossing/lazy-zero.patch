@@ -1,0 +1,147 @@
+diff --git a/pc/include/pc_platform.h b/pc/include/pc_platform.h
+index 1defb48..fec67d9 100644
+--- a/pc/include/pc_platform.h
++++ b/pc/include/pc_platform.h
+@@ -118,6 +118,7 @@ int pc_pad_dpad_as_stick_active(void);  /* effective dpad_as_stick (resolves 2=a
+ 
+ /* --- Functions --- */
+ void pc_gx_blit_to_screen(void);
++void pc_zero_lazy(void* p, size_t n);
+ void pc_platform_init(void);
+ void pc_platform_shutdown(void);
+ void pc_platform_swap_buffers(void);
+diff --git a/pc/src/pc_aram.c b/pc/src/pc_aram.c
+index b54a4c4..2988a7c 100644
+--- a/pc/src/pc_aram.c
++++ b/pc/src/pc_aram.c
+@@ -7,10 +7,8 @@ static u32 aram_alloc_ptr = 0;
+ u32 ARInit(u32* stack_idx_addr, u32 length) {
+     (void)stack_idx_addr; (void)length;
+     if (!aram_base) {
+-        aram_base = (u8*)malloc(PC_ARAM_SIZE);
+-        if (aram_base) {
+-            memset(aram_base, 0, PC_ARAM_SIZE);
+-        }
++        /* calloc: zero pages from the kernel, resident only once touched */
++        aram_base = (u8*)calloc(1, PC_ARAM_SIZE);
+         aram_alloc_ptr = 0;
+     }
+     return 0; /* offset-based, base is always 0 */
+diff --git a/pc/src/pc_gx.c b/pc/src/pc_gx.c
+index 710a43e..1f31b89 100644
+--- a/pc/src/pc_gx.c
++++ b/pc/src/pc_gx.c
+@@ -357,7 +357,7 @@ int pc_emu64_frame_cull_visible = 0;
+ int pc_emu64_frame_cull_rejected = 0;
+ 
+ void pc_gx_init(void) {
+-    memset(&g_gx, 0, sizeof(g_gx));
++    pc_zero_lazy(&g_gx, sizeof(g_gx));
+     pc_gx_state_dedup = (getenv("PC_NO_STATE_DEDUP") == NULL);
+     pc_gx_uniform_shadow = (getenv("PC_NO_UNIFORM_SHADOW") == NULL);
+     s_stream_vbo = (getenv("PC_NO_STREAM_VBO") == NULL);
+diff --git a/pc/src/pc_misc.c b/pc/src/pc_misc.c
+index 78edbd5..18a542d 100644
+--- a/pc/src/pc_misc.c
++++ b/pc/src/pc_misc.c
+@@ -147,6 +147,23 @@ BOOL OSUnlink(void* info) { (void)info; return TRUE; }
+ 
+ /* --- Misc --- */
+ 
++/* Zero anonymous memory (mmap, a large malloc, bss) without making it
++ * resident: whole pages go back to the kernel and read as zero until
++ * written. Not for initialised data: its pages would come back from the file. */
++void pc_zero_lazy(void* p, size_t n) {
++#ifdef __linux__
++    extern int getpagesize(void); uintptr_t page = (uintptr_t)getpagesize();
++    uintptr_t a = (uintptr_t)p, e = a + n;
++    uintptr_t pa = (a + page - 1) & ~(page - 1), pe = e & ~(page - 1);
++    if (pe > pa && madvise((void*)pa, pe - pa, MADV_DONTNEED) == 0) {
++        memset(p, 0, pa - a);
++        memset((void*)pe, 0, e - pe);
++        return;
++    }
++#endif
++    memset(p, 0, n);
++}
++
+ /* bzero/bcopy: Windows CRT doesn't have these, Linux glibc does */
+ #ifdef _WIN32
+ void bzero(void* s, unsigned int n) { memset(s, 0, n); }
+diff --git a/pc/src/pc_os.c b/pc/src/pc_os.c
+index 8a62a9d..f53763b 100644
+--- a/pc/src/pc_os.c
++++ b/pc/src/pc_os.c
+@@ -268,13 +268,16 @@ void OSInit(void) {
+             /* fallback (may cause seg2k0 issues) */
+             fprintf(stderr, "[PC] WARNING: VirtualAlloc at high address failed, "
+                             "falling back to malloc (seg2k0 may misfire)\n");
+-            arena_memory = (u8*)malloc(PC_MAIN_MEMORY_SIZE);
++            /* calloc: zero pages from the kernel, resident only once touched */
++            arena_memory = (u8*)calloc(1, PC_MAIN_MEMORY_SIZE);
+         }
+         if (!arena_memory) {
+             fprintf(stderr, "Failed to allocate main memory arena\n");
+             exit(1);
+         }
++#ifdef _WIN32
+         memset(arena_memory, 0, PC_MAIN_MEMORY_SIZE);
++#endif
+ 
+         pc_arena_base = arena_memory;
+         pc_arena_end  = arena_memory + PC_MAIN_MEMORY_SIZE;
+diff --git a/pc/src/pc_texture_pack.c b/pc/src/pc_texture_pack.c
+index 26577ef..ad3a627 100644
+--- a/pc/src/pc_texture_pack.c
++++ b/pc/src/pc_texture_pack.c
+@@ -694,7 +694,7 @@ void pc_texture_pack_init(void) {
+     g_texpack_count = 0;
+     g_texpack_active = 0;
+     g_stat_lookups = g_stat_hits = g_stat_loaded = g_stat_cache_hits = g_stat_neg_hits = 0;
+-    memset(g_loaded_cache, 0, sizeof(g_loaded_cache));
++    pc_zero_lazy(g_loaded_cache, sizeof(g_loaded_cache));
+     memset(g_neg_cache_valid, 0, sizeof(g_neg_cache_valid));
+ 
+     xxhash64_selftest();
+diff --git a/src/static/boot.c b/src/static/boot.c
+index f29c207..6a14dfe 100644
+--- a/src/static/boot.c
++++ b/src/static/boot.c
+@@ -548,8 +548,10 @@ void adjustOSArena() {
+   OSReport("ARENA %08x-%08x" VT_RST "\n", arenalo, arenahi);
+ 
+ #ifdef TARGET_PC
+-  /* Use pointer arithmetic instead of u32 casts (which truncate on 64-bit) */
+-  bzero(arenalo, (size_t)((u8*)arenahi - (u8*)arenalo));
++  {
++    extern void pc_zero_lazy(void* p, size_t n);
++    pc_zero_lazy(arenalo, (size_t)((u8*)arenahi - (u8*)arenalo));
++  }
+ #else
+   bzero(arenalo, ((u32)arenahi - (u32)arenalo));
+ #endif
+diff --git a/src/static/libc64/__osMalloc.c b/src/static/libc64/__osMalloc.c
+index 15af4ed..2b4db94 100644
+--- a/src/static/libc64/__osMalloc.c
++++ b/src/static/libc64/__osMalloc.c
+@@ -93,7 +93,10 @@ extern void __osMallocAddBlock(OSArena* arena, u8* base, s32 size) {
+         align_size = ALIGN_PREV(size - ((u32)block - (u32)base), 32);
+ 
+         if (align_size > (int)sizeof(OSMemBlock)) {
++#ifndef TARGET_PC
++            /* a debug fill of free memory; on PC it makes the whole arena resident */
+             memset(block, 0xAB, align_size);
++#endif
+             block->next = NULL;
+             block->prev = NULL;
+             block->size = align_size - sizeof(OSMemBlock);
+@@ -122,7 +125,9 @@ static void destroy_all_block(OSArena* arena) {
+     block = arena->head;
+     while (block != NULL) {
+         next = get_block_next(block);
++#ifndef TARGET_PC
+         memset(block, 0xAB, block->size + sizeof(OSMemBlock));
++#endif
+         block = next;
+     }
+     arena_unlock(arena);
