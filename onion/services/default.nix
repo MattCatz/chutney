@@ -236,6 +236,12 @@ let
         dependencies = [ "display" "kernel-modprobe" "mount-config" ];
       };
       stock-tweaks = { type = "oneshot"; up = "${stockTweaks}"; dependencies = [ "mount-proc" "mount-sys" ]; };
+      cpu-boost = {
+        type = "oneshot";
+        up = "${el}/redirfd -w 1 /sys/devices/system/cpu/cpufreq/boost ${bb}/echo 1";
+        down = "${el}/redirfd -w 1 /sys/devices/system/cpu/cpufreq/boost ${bb}/echo 0";
+        dependencies = [ "mount-sys" ];
+      };
       axp-poweron = { type = "oneshot"; up = "${miyooBlobs}/bin/axp_test poweron"; dependencies = [ "mdevd-coldplug" ]; };
       kernel-modprobe = {
         type = "oneshot";

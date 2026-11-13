@@ -36,7 +36,8 @@ stdenv.mkDerivation {
   src = onionSrc;
   # blue_light.sh check: the filter left on (.blfOn) when there is no
   # schedule, for the blue-light boot service.
-  patches = [ ./runtime/blue-light-check.patch ./runtime/screen-recorder-colortemp.patch ];
+  patches = [ ./runtime/blue-light-check.patch ./runtime/screen-recorder-colortemp.patch
+              ./runtime/cpuclock-cpufreq.patch ];
 
   nativeBuildInputs = [ file pkg-config buildPackages.python3 ];
   buildInputs = [ SDL SDL_image SDL_ttf SDL_gfx SDL_mixer cjson libmi sqlite libpng libjpeg zlib ];   # libmi also carries libshmvar
