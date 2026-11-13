@@ -419,7 +419,7 @@ int game_run(const char *name)
 bool game_power_off(void)
 {
     char *once[] = { S6_BIN "/s6-svc", "-O", SV_COVERS, NULL };
-    char *drain[] = { "draining", NULL };
+    char *drain[] = { "pot", "drain", NULL };
     char *off[] = { SHUTDOWN, NULL };
     if (!exists("/tmp/.offOrder")) return false;
     signal(SIGCHLD, SIG_DFL);

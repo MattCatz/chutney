@@ -5,7 +5,8 @@
 , kms ? null
 , fs ? null
 , extra ? { }         # the store's services: given, this is the store's database;
-                      # boot = false keeps one out of default (started on demand)
+                      # boot = false keeps one out of default (started on demand);
+                      # pending, if given, says whether it is in firmware-pending
 }:
 
 # The build machine's s6-rc-compile is nixpkgs-patched to record the target's
@@ -108,13 +109,23 @@ let
     # default, so a later "telinit default" (s6-rc -p) does not unmount it.
     default = {
       type = "bundle";
-      contents = [ "mount-proc" "mount-sys" "mount-tmp" "mount-devpts" "mdevd" "mdevd-coldplug" "console-shell" ]
-        ++ lib.optionals (kms != null) [ "display" ]
-        ++ lib.optional (fs != null) "load-fs"   # the SD host's driver: the card's event follows
+      contents = base
         ++ lib.optionals (extra != { }) ([ "store" ] ++ lib.attrNames (lib.filterAttrs (_: s: s.boot or true) extra));
     };
     store = { type = "bundle"; contents = [ "mount-store" "store-register" ]; };
-  } // lib.mapAttrs (_: s: removeAttrs s [ "boot" ]) extra;
+  } // lib.optionalAttrs (extra != { }) {
+    # What store-switch brings up instead of default while a staged firmware
+    # waits for U-Boot: a service's `pending`, else its `boot`.
+    firmware-pending = {
+      type = "bundle";
+      contents = base ++ [ "store" ]
+        ++ lib.attrNames (lib.filterAttrs (_: s: s.pending or (s.boot or true)) extra);
+    };
+  } // lib.mapAttrs (_: s: removeAttrs s [ "boot" "pending" ]) extra;
+
+  base = [ "mount-proc" "mount-sys" "mount-tmp" "mount-devpts" "mdevd" "mdevd-coldplug" "console-shell" ]
+    ++ lib.optionals (kms != null) [ "display" ]
+    ++ lib.optional (fs != null) "load-fs";   # the SD host's driver: the card's event follows
 
   write = name: s:
     let

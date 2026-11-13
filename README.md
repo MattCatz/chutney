@@ -202,8 +202,7 @@ packages/              cross packages the rest builds on
   miyoo64/             miyoo64's native N64 ports, built from their ROMs
   nix/                 Nix on the unit, over a local-overlay store
   bootstrap-gui/       Wi-Fi setup on LVGL, run by hand
-  charging/            the charging screen: the chutney pot cooking, the SVG as a Lottie played by LVGL
-  draining/            the shutdown screen: the pot draining, the same converter's drain mode
+  pot/                 the chutney pot, the SVG as Lottie played by LVGL: charging, shutdown and update-waiting screens
   achivmentsd/         the offline RetroAchievements proxy, from a sibling ../achivmentsd checkout
   s6/                  s6, s6-rc, execline as one env; nothing imports it
 onion/                 Onion in the store

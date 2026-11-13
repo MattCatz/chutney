@@ -1,11 +1,13 @@
-/* charging: the charging screen on LVGL's KMS display (lv_chutney_drm).
- * The chutney pot cooks while the unit charges: chutney-pot.json, the
- * Lottie that svg2lottie.py makes of chutney-pot.svg at build time (the
- * chutney's surface travelling, the flames flickering), played by
- * lv_lottie in the middle of the screen.
+/* pot: the chutney pot on LVGL's KMS display (lv_chutney_drm), in one state:
  *
- * The power button: a press turns the screen off and on again; held, it
- * powersave meanwhile, as in the suspend service. */
+ * charge   the charging screen. `shutdown` is the charging service's, which
+ *          flags it to power off; the Mini has no power-off, so it only turns
+ *          the screen off.
+ * drain    the shutdown screen. A KMS program's picture goes with its DRM
+ *          handle, so it leaves covers' process group, which goes down with
+ *          the services; s6's final kill ends it.
+ * pending  the update-waiting screen, the firmware-pending bundle's in place
+ *          of covers, until s6 stops it. */
 #include <lvgl/lvgl.h>
 
 #include <errno.h>
@@ -20,8 +22,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef POT_JSON
-#error POT_JSON: the store path of chutney-pot.json
+#ifndef POT_SHARE
+#error POT_SHARE: the store path of the animations
 #endif
 
 #define INPUT_DEV   "/dev/input/keys"
@@ -38,12 +40,24 @@
 #define HOLD_MS    500      /* the power button held this long boots */
 #define TIMEOUT_MS 15000    /* nothing pressed: off */
 #define CHARGE_MS  1000
+#define IDLE_MS    100      /* the longest wait on LVGL's timers */
 
 #define POT_PX 324          /* the pot's 72 units at 4.5 px, the mock-up's size on 640x480 */
+#define PENDING_PX 360      /* its 80 units, centred on the pot */
 #define BACKGROUND 0x0B0F10 /* the SVG's */
 /* The pot's outline (y 15.5..57.5) centred on the screen, where the boot logo
  * has it: the viewBox's centre, y 43, is 6.5 units (29 px) below the pot's. */
 #define POT_DY 29
+
+enum { CHARGE, DRAIN, PENDING };
+static const struct state {
+    const char *name, *json;
+    int px, dy;
+} states[] = {
+    [CHARGE] = { "charge", "chutney-charge.json", POT_PX, POT_DY },
+    [DRAIN] = { "drain", "chutney-drain.json", POT_PX, POT_DY },
+    [PENDING] = { "pending", "chutney-pending.json", PENDING_PX, 0 },
+};
 
 static volatile sig_atomic_t quit;
 static int ev_fd = -1;
@@ -140,7 +154,7 @@ static char *read_file(const char *path, size_t *len)
 {
     FILE *f = fopen(path, "rb");
     if (!f) {
-        fprintf(stderr, "charging: %s: %s\n", path, strerror(errno));
+        fprintf(stderr, "pot: %s: %s\n", path, strerror(errno));
         return NULL;
     }
     fseek(f, 0, SEEK_END);
@@ -156,28 +170,30 @@ static char *read_file(const char *path, size_t *len)
     return data;
 }
 
-static lv_obj_t *pot_create(lv_obj_t *scr)
+static lv_obj_t *pot_create(lv_obj_t *scr, const struct state *st)
 {
+    char path[256];
     size_t len;
-    char *json = read_file(POT_JSON, &len);
-    static uint8_t buf[POT_PX * POT_PX * 4 + 64];   /* +64: the player aligns it */
+    snprintf(path, sizeof path, "%s/%s", POT_SHARE, st->json);
+    char *json = read_file(path, &len);
+    static uint8_t buf[PENDING_PX * PENDING_PX * 4 + 64];   /* the largest; +64: the player aligns it */
     if (!json)
         return NULL;
     lv_obj_t *pot = lv_lottie_create(scr);
-    lv_lottie_set_buffer(pot, POT_PX, POT_PX, buf);
+    lv_lottie_set_buffer(pot, st->px, st->px, buf);
     lv_lottie_set_src_data(pot, json, len);
     /* The player draws ARGB, and LVGL would blend that onto the screen,
      * reading every pixel back from the write-combined page. The
      * animation's background layer covers the canvas, so it is opaque:
      * shown as XRGB it is copied instead. */
     lv_canvas_get_draw_buf(pot)->header.cf = LV_COLOR_FORMAT_XRGB8888;
-    lv_obj_align(pot, LV_ALIGN_CENTER, 0, POT_DY);
+    lv_obj_align(pot, LV_ALIGN_CENTER, 0, st->dy);
     return pot;
 }
 
-/* CHARGING_SNAPSHOT: the frame before the one just drawn (the other page
- * of the double buffer), as raw XRGB8888 rows, for looking at the screen
- * off the unit; a %d in the name numbers the frames */
+/* POT_SNAPSHOT: the frame before the one just drawn (the other page of the
+ * double buffer), as raw XRGB8888 rows, for looking at the screen off the
+ * unit; a %d in the name numbers the frames */
 static void snapshot(lv_timer_t *timer)
 {
     static int count;
@@ -194,36 +210,14 @@ static void snapshot(lv_timer_t *timer)
     fclose(f);
 }
 
-int main(void)
+/* Until the power button is held, the charger is unplugged, or the screen
+ * times out (off) */
+static void charge(lv_obj_t *pot)
 {
-    char buf[32], governor[32] = "";
+    char governor[32] = "";
     bool off = false, screen_on = true, pressed = false, unplugged = false;
     uint32_t pressed_at = 0;
-
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    mini = file_read(MODEL_FILE, buf, sizeof buf) && atoi(buf) == 283;
-    ev_fd = open(INPUT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (ev_fd < 0) {
-        fprintf(stderr, "charging: %s: %s\n", INPUT_DEV, strerror(errno));
-        return 1;
-    }
-
-    lv_init();
-    lv_tick_set_cb(now_ms);
-    lv_display_t *disp = lv_chutney_drm_create();
-    if (!disp)
-        return 1;
-    lv_obj_t *scr = lv_screen_active();
-    lv_obj_remove_style_all(scr);
-    lv_obj_set_style_bg_color(scr, lv_color_hex(BACKGROUND), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    lv_obj_t *pot = pot_create(scr);
-    if (!pot)
-        return 1;
     lv_anim_t *play = lv_lottie_get_anim(pot);
-    if (getenv("CHARGING_SNAPSHOT"))
-        lv_timer_create(snapshot, 125, getenv("CHARGING_SNAPSHOT"));
 
     if (file_read(GOVERNOR, governor, sizeof governor))
         file_write(GOVERNOR, "powersave");
@@ -278,7 +272,7 @@ int main(void)
     if (off) {
         screen_set(false);
         if (system("shutdown") != 0)
-            fprintf(stderr, "charging: shutdown failed\n");
+            fprintf(stderr, "pot: shutdown failed\n");
     } else {
         if (!screen_on)
             screen_set(true);
@@ -287,7 +281,60 @@ int main(void)
     }
     if (governor[0])
         file_write(GOVERNOR, governor);
+}
+
+int main(int argc, char **argv)
+{
+    const struct state *st = NULL;
+    for (size_t i = 0; argc == 2 && i < sizeof states / sizeof *states; i++)
+        if (strcmp(argv[1], states[i].name) == 0)
+            st = &states[i];
+    if (!st) {
+        fprintf(stderr, "usage: pot charge|drain|pending\n");
+        return 2;
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    if (st == &states[DRAIN])
+        setsid();
+    if (st == &states[CHARGE]) {
+        char buf[32];
+        mini = file_read(MODEL_FILE, buf, sizeof buf) && atoi(buf) == 283;
+        ev_fd = open(INPUT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (ev_fd < 0) {
+            fprintf(stderr, "pot: %s: %s\n", INPUT_DEV, strerror(errno));
+            return 1;
+        }
+    }
+
+    lv_init();
+    lv_tick_set_cb(now_ms);
+    lv_display_t *disp = lv_chutney_drm_create();
+    if (!disp)
+        return 1;
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_remove_style_all(scr);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(BACKGROUND), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_t *pot = pot_create(scr, st);
+    if (!pot)
+        return 1;
+    /* once: the animation ends on the empty pot, which the canvas keeps */
+    if (st == &states[DRAIN])
+        lv_anim_set_repeat_count(lv_lottie_get_anim(pot), 0);
+    if (getenv("POT_SNAPSHOT"))
+        lv_timer_create(snapshot, 100, getenv("POT_SNAPSHOT"));
+
+    if (st == &states[CHARGE]) {
+        charge(pot);
+        close(ev_fd);
+    } else {
+        while (!quit) {
+            uint32_t idle = lv_timer_handler();
+            poll(NULL, 0, (int)(idle < IDLE_MS ? idle : IDLE_MS));
+        }
+    }
     lv_display_delete(disp);
-    close(ev_fd);
     return 0;
 }

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """chutney-pot.svg as a Lottie animation, for lv_lottie.
-usage: svg2lottie.py <chutney-pot.svg> <out.json> [drain]
+usage: svg2lottie.py <chutney-pot.svg> <out.json> [drain|pending]
+
+pending: the full pot, still, burner off, inside two arrows going round it.
 
 The player redraws every frame of the file, so FPS is as low as the wave's
 few pixels a frame allow."""
@@ -15,6 +17,12 @@ FPS = 10
 FLAME_FLICKER = 0.12
 FLAME_CYCLES = [4, 6, 4, 6]
 DRAIN_S = 2.0
+# 80 units about the pot's centre (32, 36.5), room for the ring
+PENDING_VIEW = (-8, -3.5, 80, 80)
+RING_R = 32.5
+RING_ARC = 130      # degrees each of the two arrows spans
+# half a turn a loop: the two arrows look the same after it
+RING_TURN = 180
 NS = "{http://www.w3.org/2000/svg}"
 
 
@@ -266,15 +274,20 @@ def shapes_of(el, style, offset):
 
 def main():
     src, dst = sys.argv[1:3]
-    drain = sys.argv[3:] == ["drain"]
+    mode = sys.argv[3] if len(sys.argv) > 3 else None
+    drain, pending = mode == "drain", mode == "pending"
     root = ET.parse(src).getroot()
-    vb = numbers(root.attrib["viewBox"])
+    vb = PENDING_VIEW if pending else numbers(root.attrib["viewBox"])
     offset = (-vb[0], -vb[1])
     ox, oy = offset
     op = round((DRAIN_S if drain else LOOP_S) * FPS)
     by_id = {el.attrib["id"]: el for el in root.iter() if "id" in el.attrib}
     style0 = {}
     layers = []
+    burning = not (drain or pending)
+
+    if pending:
+        layers.append(ring(len(layers) + 1, (32 + ox, 36.5 + oy), op))
 
     # the pot, the burner bar: static, on top
     pot = by_id["pot"]
@@ -282,12 +295,12 @@ def main():
     burner = by_id["burner"]
     burner_style = style_of(burner, style0)
     bar = by_id["burner-bar"]
-    if not drain:
+    if burning:
         layers.append(layer(len(layers) + 1, "burner-bar", shapes_of(_wrap(bar), burner_style, offset), op))
 
     # the flames: each about its base (the lowest point of its outline), the
     # scale a whole number of cycles per loop, from rest, the odd ones up first
-    flames = [] if drain else [el for el in burner if el.attrib.get("id", "").startswith("flame")]
+    flames = [el for el in burner if el.attrib.get("id", "").startswith("flame")] if burning else []
     for n, flame in enumerate(flames):
         verts = [v for _, vs in parse_path(flame[0].attrib["d"]) for v in vs]
         xs = [v[0][0] for v in verts]
@@ -330,7 +343,7 @@ def main():
     wave.append([[x0 + period + ox, bottom + oy], [0, 0], [0, 0]])
     wave.append([[x0 - period + ox, bottom + oy], [0, 0], [0, 0]])
     slide_to = period * DRAIN_S / LOOP_S if drain else period   # the loop's speed either way
-    slide = {"a": 1, "k": [keyframe(0, [0, 0], ease=False), {"t": op, "s": [slide_to, 0]}]}
+    slide = static([0, 0]) if pending else {"a": 1, "k": [keyframe(0, [0, 0], ease=False), {"t": op, "s": [slide_to, 0]}]}
     wave_group = {"ty": "gr", "it": [shape(wave, True)] + paint(style_of(liquid, style0)) + [transform(slide)]}
     if drain:   # the strip sunk until its surface is under the mask's bottom
         drop = {"a": 1, "k": [keyframe(0, [0, 0]), {"t": op, "s": [0, bottom - top]}]}
@@ -341,14 +354,45 @@ def main():
             "pt": static({"c": True, "v": [v[0] for v in mask_verts], "i": [v[1] for v in mask_verts], "o": [v[2] for v in mask_verts]})}
     layers.append(layer(len(layers) + 1, "liquid", [wave_group], op, masks=[mask]))
 
-    # the background, underneath
+    # the background, underneath, over the whole composition
     background = by_id["background"]
-    layers.append(layer(len(layers) + 1, "background", shapes_of(background, style_of(background, style0), offset), op))
+    if pending:
+        fill = {"fill": background.find(NS + "rect").attrib["fill"]}
+        layers.append(layer(len(layers) + 1, "background", [group([rect(0, 0, vb[2], vb[3], 0)], fill)], op))
+    else:
+        layers.append(layer(len(layers) + 1, "background", shapes_of(background, style_of(background, style0), offset), op))
 
-    doc = {"v": "5.7.4", "fr": FPS, "ip": 0, "op": op, "w": round(vb[2]), "h": round(vb[3]), "nm": "chutney-drain" if drain else "chutney", "ddd": 0,
+    doc = {"v": "5.7.4", "fr": FPS, "ip": 0, "op": op, "w": round(vb[2]), "h": round(vb[3]), "nm": "chutney-" + mode if mode else "chutney", "ddd": 0,
            "assets": [], "layers": layers}
     with open(dst, "w") as f:
         json.dump(doc, f, separators=(",", ":"))
+
+
+def ring(ind, centre, op):
+    """Two arrows round centre, clockwise, turning RING_TURN a loop"""
+    cx, cy = centre
+    shapes = []
+    for start in (20, 20 + 180):
+        a0, a1 = math.radians(start), math.radians(start + RING_ARC)
+        p0 = (cx + RING_R * math.cos(a0), cy + RING_R * math.sin(a0))
+        p1 = (cx + RING_R * math.cos(a1), cy + RING_R * math.sin(a1))
+        verts = [[list(p0), [0, 0], [0, 0]]]
+        prev = p0
+        for c1, c2, e in arc_to_cubics(p0, RING_R, RING_R, 0, False, True, p1):
+            verts[-1][2] = [c1[0] - prev[0], c1[1] - prev[1]]
+            verts.append([list(e), [c2[0] - e[0], c2[1] - e[1]], [0, 0]])
+            prev = e
+        shapes.append(shape(verts, False))
+        # the head: a chevron on the arc's end, along its tangent (t) and radius (n)
+        t = (-math.sin(a1), math.cos(a1))
+        n = (math.cos(a1), math.sin(a1))
+        tip = (p1[0] + t[0], p1[1] + t[1])
+        wings = [(tip[0] - 4 * t[0] + s * 3.5 * n[0], tip[1] - 4 * t[1] + s * 3.5 * n[1]) for s in (1, -1)]
+        shapes.append(shape([[list(p), [0, 0], [0, 0]] for p in (wings[0], tip, wings[1])], False))
+    style = {"fill": "none", "stroke": "#FFFFFF", "stroke-width": "3", "stroke-linecap": "round", "stroke-linejoin": "round"}
+    lay = layer(ind, "ring", [group(shapes, style)], op, anchor=centre)
+    lay["ks"]["r"] = {"a": 1, "k": [keyframe(0, [0], ease=False), {"t": op, "s": [RING_TURN]}]}
+    return lay
 
 
 def _wrap(el):

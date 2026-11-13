@@ -13,7 +13,7 @@
 , onion
 , osd
 , covers
-, charging
+, pot
 , achivmentsd
 , lighttpd
 , deps
@@ -171,7 +171,7 @@ let
       is_charging=$([ $(($axp_status & 0x4)) -eq 4 ] && echo 1 || echo 0)
     fi
     if [ "$is_charging" = 1 ]; then
-      PATH=${chargingBin}/bin:$PATH ${charging}/bin/charging
+      PATH=${chargingBin}/bin:$PATH ${pot}/bin/pot charge
       if [ -f /run/charging-off ]; then
         [ "$model" = 283 ] && reboot || poweroff   # the Mini has no power-off
         exit 1
@@ -357,6 +357,7 @@ let
       # instance copies and must write its supervise/ into.
       games = {
         type = "longrun";
+        pending = false;
         run = ''
           ${el}/foreground { ${bb}/mkdir -p instance instances }
           ${el}/foreground { ${bb}/chmod -R u+w template }
@@ -367,9 +368,19 @@ let
       };
       covers = {
         type = "longrun";
+        pending = false;
         run = uiEnv + ''
           ${covers}/bin/covers'';
         dependencies = uiDependencies ++ [ "games" ];
+      };
+      # The waiting screen, in firmware-pending only. osd is up beside it and
+      # owns the power button.
+      pot-pending = {
+        type = "longrun";
+        boot = false;
+        pending = true;
+        run = "${pot}/bin/pot pending";
+        dependencies = [ "display" "charging" "osd" ];
       };
     };
   };

@@ -131,6 +131,7 @@ runCommand "chutney-rootfs"
   ln -s /mnt/store/profile $R/nix/profile   # the card's Nix profile (store-seed)
   cp ${./mdev.conf} $R/etc/mdev.conf
   install -D -m 755 ${./input-link.sh} $R/etc/mdev/input-link
+  install -D -m 755 ${./store-switch.sh} $R/etc/mdev/store-switch
   ${lib.optionalString (fs != null) ''
     mkdir -p $R/lib/modules/${fs.version}
     cp ${fs}/modules/${fs.version}/*.ko $R/lib/modules/${fs.version}/

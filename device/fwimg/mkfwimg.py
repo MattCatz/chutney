@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build a miyoo354_fw.img: U-Boot script header (16 KiB, 0xFF padded), then
 each payload at a 4 KiB boundary.
-usage: mkfwimg.py <build-version> <out.img> KERNEL=<uImage.xz> [rootfs=<squashfs>] [miservice=<squashfs>] [LOGO=<logo.img>]"""
+usage: mkfwimg.py <build-version> <id> <out.img> KERNEL=<uImage.xz> [rootfs=<squashfs>] [miservice=<squashfs>] [LOGO=<logo.img>]"""
 import sys
-ver, out = sys.argv[1], sys.argv[2]
-parts = dict(a.split('=', 1) for a in sys.argv[3:])
+ver, fwid, out = sys.argv[1:4]
+parts = dict(a.split('=', 1) for a in sys.argv[4:])
 HDR = 0x4000
 SIZE = {'KERNEL': 0x200000, 'rootfs': 0x1c0000, 'miservice': 0x370000, 'LOGO': 0x20000}   # the MXP table's partitions
 assert 'KERNEL' in parts and set(parts) <= set(SIZE), parts
@@ -34,9 +34,9 @@ setenv miyoo_version {ver}
     payload += data + b'\xff' * (-len(data) % 0x1000)
 # Stock's bootargs with a 1 MiB MMA heap: mi_sys's own allocations are all
 # that is left in it (128 KiB CMDMEM and 4 KiB of log config).
-script += """
+script += f"""
 # File Partition: set_config
-setenv bootargs console=ttyS0,115200 root=/dev/mtdblock4 rootfstype=squashfs ro init=/linuxrc LX_MEM=0x7f00000 mma_heap=mma_heap_name0,miu=0,sz=0x100000 mma_memblock_remove=1 highres=off mmap_reserved=fb,miu=0,sz=0x300000,max_start_off=0x7C00000,max_end_off=0x7F00000
+setenv bootargs console=ttyS0,115200 root=/dev/mtdblock4 rootfstype=squashfs ro init=/linuxrc LX_MEM=0x7f00000 mma_heap=mma_heap_name0,miu=0,sz=0x100000 mma_memblock_remove=1 highres=off mmap_reserved=fb,miu=0,sz=0x300000,max_start_off=0x7C00000,max_end_off=0x7F00000 chutney.fw={fwid}
 saveenv
 reset
 % <- this is end of script symbol

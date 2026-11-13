@@ -49,9 +49,8 @@ let
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
   miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { };
   opencrossing = crossPkgs.callPackage ./packages/opencrossing { };
-  charging = crossPkgs.callPackage ./packages/charging { inherit lvgl; };
+  pot = crossPkgs.callPackage ./packages/pot { inherit lvgl; };
   covers = crossPkgs.callPackage ./packages/covers { inherit lvgl onion platforms; deps = onionDeps; retroarchSrc = retroarch.src; };
-  draining = crossPkgs.callPackage ./packages/draining { inherit lvgl; };
   osdWrapped = nativePkgs.runCommand "osd-wrapped" {} (''
     mkdir -p $out/bin
   '' + wrapStore "osd" "${osd}/libexec/osd/osd" ./onion/store-wrapper.sh);
@@ -127,7 +126,7 @@ let
   # are pinned to (onion/pin.py).
   onionDeps = nativePkgs.buildEnv {
     name = "onion-deps";
-    paths = [ retroarchPlus retroarchCores miyooBlobs wpaSupplicant storeTools draining
+    paths = [ retroarchPlus retroarchCores miyooBlobs wpaSupplicant storeTools pot
               (nativePkgs.lib.lowPrio storeBusybox) ];
   };
 
@@ -137,12 +136,19 @@ let
   # sessions.
   profile = nativePkgs.buildEnv {
     name = "onion-profile";
-    paths = [ onion osdWrapped (nativePkgs.lib.lowPrio onionDeps) storeServices nix (if mk64Debug then miyoo64.mario-kart-64-dbg else miyoo64.mario-kart-64) ];
+    paths = [ onion osdWrapped (nativePkgs.lib.lowPrio onionDeps) storeServices nix firmware (if mk64Debug then miyoo64.mario-kart-64-dbg else miyoo64.mario-kart-64) ];
   };
+  # The firmware the profile runs on: chutney-switch stages a profile whose
+  # id is not the flashed one, store-switch activates it once U-Boot flashed it.
+  firmware = nativePkgs.runCommand "chutney-firmware" {} ''
+    mkdir -p $out/share/chutney/firmware
+    ln -s ${fwimgRootfs}/miyoo354_fw.img $out/share/chutney/firmware/miyoo354_fw.img
+    cp ${fwimgRootfs}/id $out/share/chutney/firmware/id
+  '';
   # Nix from ssh sessions: measuring it on the unit.
   nix = crossPkgs.callPackage ./packages/nix {};
   storeServices = crossPkgs.callPackage ./onion/services {
-    inherit miyooBlobs wpaSupplicant onion charging achivmentsd chutneyDrm fsModules covers lighttpd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
+    inherit miyooBlobs wpaSupplicant onion pot achivmentsd chutneyDrm fsModules covers lighttpd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
   };
   lighttpd = crossPkgs.lighttpd.override { enableWebDAV = true; };
   # Busybox's halt, poweroff and reboot signal PID 1 as busybox init reads
@@ -227,7 +233,7 @@ let
 in
 {
   inherit tarball profile kernel fwimg fwimgRootfs miservice logo device all allRootfs onionDeps cores miyooBlobs storeTools retroarch retroarchMini retroarchPlus onion perf strace chutneyDrm nix rootfs qemu storeServices;
-  inherit lvgl osd charging draining miyoo64 opencrossing achivmentsd covers platforms;
+  inherit lvgl osd pot miyoo64 opencrossing achivmentsd covers platforms;
   bootstrapGui = crossPkgs.callPackage ./packages/bootstrap-gui { inherit lvgl; };
   sdl3 = crossPkgs.sdl3;
   fbtest = crossPkgs.callPackage ./tests/fbtest.nix {};

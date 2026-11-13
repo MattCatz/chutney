@@ -44,7 +44,7 @@ and down with `s6-rc -u|-d change`.
 | `lcdvolt` | oneshot | `device-info` | `lcdvolt.sh` when Tweaks has it on | |
 | `clock` | oneshot | `mount-sdcard` | last saved time (no RTC), only ever forward; Tweaks' offset is not applied | saves the time, unless the clock is behind the saved one |
 | `boot-flags` | oneshot | `mount-sdcard` | no hotspot or VNC carried over; file browser first run | |
-| `charging` | oneshot | `device-info`, `settings`, `display`, `lcdvolt`, `backlight` | the charging screen (packages/charging) when on charge; `/tmp/no_charging_ui`. Unplugged, it boots; its `shutdown` (display timeout) only flags: the service powers off and fails, since s6-rc's teardown waits on the boot transaction | |
+| `charging` | oneshot | `device-info`, `settings`, `display`, `lcdvolt`, `backlight` | the charging screen (packages/pot) when on charge; `/tmp/no_charging_ui`. Unplugged, it boots; its `shutdown` (display timeout) only flags: the service powers off and fails, since s6-rc's teardown waits on the boot transaction | |
 | `osd` | longrun | `device-info`, `screen-resolution`, `settings`, `clear-logs`, `charging`, `sound` | keymon, batmon and the game switcher as one daemon on the overlay plane (osd.md), after the charging screen (which reads the power button itself) | |
 | `suspend` | longrun, not at boot | `osd` | sleep: every process but osd and s6 stopped, screen off, power save, power off after the sleep timer; down resumes | osd, on the power button or idle |
 | `blue-light-schedule` | longrun | `blue-light`, `settings` | `blue_light.sh check` every 15 s while Tweaks' schedule is on | |
