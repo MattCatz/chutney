@@ -34,7 +34,7 @@ let
   chutneyDrmHeaders = crossPkgs.chutneyDrmHeaders;   # from packages/sdl, shared with sdl3's video driver
   lvgl = crossPkgs.callPackage ./packages/lvgl { inherit chutneyDrmHeaders; };
   inherit (crossPkgs.callPackage ./packages/retroarch { }) retroarch cores;   # Plus
-  platforms = nativePkgs.callPackage ./packages/platforms { inherit cores; };
+  platforms = nativePkgs.callPackage ./packages/platforms { inherit cores opencrossing mk64; };
   retroarchMini = crossPkgs.callPackage ./packages/retroarch/retroarch.nix { miyoo354 = false; };
   miyooBlobs = crossPkgs.callPackage ./onion/miyoo-blobs {
     onionSrc = resolvedOnionSrc;
@@ -49,6 +49,7 @@ let
   # miyoo64's native N64 ports, built from your ROMs (packages/miyoo64)
   miyoo64 = crossPkgs.callPackage ./packages/miyoo64 { };
   opencrossing = crossPkgs.callPackage ./packages/opencrossing { };
+  mk64 = if mk64Debug then miyoo64.mario-kart-64-dbg else miyoo64.mario-kart-64;
   pot = crossPkgs.callPackage ./packages/pot { inherit lvgl; };
   covers = crossPkgs.callPackage ./packages/covers { inherit lvgl onion platforms; deps = onionDeps; retroarchSrc = retroarch.src; };
   osdWrapped = nativePkgs.runCommand "osd-wrapped" {} (''
@@ -136,7 +137,7 @@ let
   # sessions.
   profile = nativePkgs.buildEnv {
     name = "onion-profile";
-    paths = [ onion osdWrapped (nativePkgs.lib.lowPrio onionDeps) storeServices nix firmware (if mk64Debug then miyoo64.mario-kart-64-dbg else miyoo64.mario-kart-64) ];
+    paths = [ onion osdWrapped (nativePkgs.lib.lowPrio onionDeps) storeServices nix firmware mk64 opencrossing ];
   };
   # The firmware the profile runs on: chutney-switch stages a profile whose
   # id is not the flashed one, store-switch activates it once U-Boot flashed it.

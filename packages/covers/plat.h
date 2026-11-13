@@ -11,6 +11,7 @@
 
 typedef struct {
     char *dir, *core;   /* the folder under ROMS; the core's .so */
+    char *exec;         /* a program run with the game's file in place of RetroArch, "" for none */
     char **ext;         /* without dots */
     int next;
     int ss[4], nss;     /* ScreenScraper's systems */

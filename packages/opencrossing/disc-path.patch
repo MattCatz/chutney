@@ -1,0 +1,16 @@
+--- a/pc/src/pc_disc.c
++++ b/pc/src/pc_disc.c
+@@ -284,8 +284,13 @@
+ 
+ static int find_disc_image(char* out_path, int out_sz) {
+     static const char* dirs[] = { ".", "orig", "rom", NULL };
++    const char* disc = getenv("AC_DISC");
+     int d;
+ 
++    if (disc && *disc) {
++        snprintf(out_path, out_sz, "%s", disc);
++        return 1;
++    }
+     for (d = 0; dirs[d]; d++) {
+         DIR* dp = opendir(dirs[d]);
+         struct dirent* ent;

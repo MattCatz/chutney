@@ -48,6 +48,7 @@ static void load(void)
         memset(p, 0, sizeof *p);
         p->dir = strdup(e->string);
         p->core = str(e, "core");
+        p->exec = str(e, "exec");
         cJSON_ArrayForEach(x, cJSON_GetObjectItemCaseSensitive(e, "ext")) {
             if (!cJSON_IsString(x)) continue;
             p->ext = realloc(p->ext, (p->next + 1) * sizeof *p->ext);

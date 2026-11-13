@@ -1,7 +1,7 @@
 # A folder game's ROM is its first file with one of ext. ss: ScreenScraper's
 # systems; ra: RetroAchievements' console. alias: the folder shares its
 # console with another one, which an import by that console goes to.
-{ lib, formats, cores }:
+{ lib, formats, cores, opencrossing, mk64 }:
 
 let
   so = c: "${c}${c.libretroCore}/${lib.replaceStrings [ "-" ] [ "_" ] c.core}_libretro.so";
@@ -16,7 +16,7 @@ let
     ZX81 = 31; SG1000 = 33; VIC20 = 34; AMIGA = 35; ATARI_ST = 36; "3DO" = 43; COLECOVISION = 44;
     INTELLIVISION = 45; VECTREX = 46; PC9800 = 48; PCFX = 49; ATARI_5200 = 50; ATARI_7800 = 51;
     WONDERSWAN = 53; NEO_GEO_CD = 56; ZX_SPECTRUM = 59; GAME_AND_WATCH = 60; TIC80 = 65;
-    PC_ENGINE_CD = 76; FAMICOM_DISK_SYSTEM = 81;
+    PC_ENGINE_CD = 76; FAMICOM_DISK_SYSTEM = 81; NINTENDO_64 = 2; GAMECUBE = 16;
   };
 
   platforms = with cores; {
@@ -77,6 +77,10 @@ let
     DOOM                = { core = prboom;              ext = e "wad|iwad|pwad"; };
     EASYRPG             = { core = easyrpg;             ext = e "ldb|easyrpg|zip"; };
     SCUMMVM             = { core = scummvm;             ext = e "scummvm"; };
+
+    # native programs, not cores: exec is run with the game's file
+    GC                  = { exec = "${opencrossing}/libexec/opencrossing/launch-disc"; ext = e "iso|gcm|ciso"; ss = [ 13 ]; ra = rc.GAMECUBE; };
+    N64                 = { exec = "${mk64}/share/chutney/launch/App/MarioKart64/launch.sh"; ext = e "z64|n64|v64"; ss = [ 14 ]; ra = rc.NINTENDO_64; };
   };
 
   # ports with no file: covers lists them as the platform PORTS
@@ -85,7 +89,8 @@ let
     "Mr. Boom" = { core = mrboom; };
   };
 
-  entry = p: { core = so p.core; ext = p.ext; ss = p.ss or [ ]; ra = p.ra or 0; alias = p.alias or false; };
+  entry = p: { ext = p.ext; ss = p.ss or [ ]; ra = p.ra or 0; alias = p.alias or false; }
+    // (if p ? exec then { inherit (p) exec; } else { core = so p.core; });
 in
 (formats.json { }).generate "platforms.json" {
   platforms = lib.mapAttrs (_: entry) platforms;

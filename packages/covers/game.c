@@ -245,7 +245,7 @@ bool game_default_core(const char *path, char *core, size_t size)
     const char *base, *slash = strrchr(path, '/');
     if (!slash) return false;
     snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
-    if (!(plat = plat_in(dir))) return false;
+    if (!(plat = plat_in(dir)) || *plat->exec) return false;
     base = strrchr(plat->core, '/');
     base = base ? base + 1 : plat->core;
     snprintf(core, size, "%.*s", (int)(strlen(base) > 3 ? strlen(base) - 3 : strlen(base)), base);   /* less .so */
@@ -367,8 +367,9 @@ int game_run(const char *name)
         fprintf(stderr, "covers: %s: nothing in it the core takes\n", rom);
         return 1;
     }
+    const char *prog = plat && *plat->exec ? plat->exec : NULL;
     if (!app) snprintf(core, sizeof core, "%s", port ? port->core : plat->core);
-    if (plat) core_override(rom, core, sizeof core);
+    if (plat && !prog) core_override(rom, core, sizeof core);
 
     if (getpgrp() != getpid()) setpgid(0, 0);
     if ((f = fopen("pgid", "w"))) {
@@ -377,6 +378,7 @@ int game_run(const char *name)
     }
 
     if (app) snprintf(cmd, sizeof cmd, "\"%s\"\n", rom);
+    else if (prog) snprintf(cmd, sizeof cmd, "\"%s\" \"%s\"\n", prog, content);
     else if (port) snprintf(cmd, sizeof cmd, "retroarch -v -L \"%s\"\n", core);
     else snprintf(cmd, sizeof cmd, "retroarch -v -L \"%s\" \"%s\"\n", core, content);
     put(CMD_CARD, cmd);
@@ -386,7 +388,7 @@ int game_run(const char *name)
         spawn(play, false);
     }
     /* the retroarch wrapper appends RA_APPENDCONFIG, whichever way it is run */
-    if (!app && (exists(GAME_RESET) || (exists(CONFIG ".noAutoLoad") && !exists(GAME_LOAD)))) {
+    if (!app && !prog && (exists(GAME_RESET) || (exists(CONFIG ".noAutoLoad") && !exists(GAME_LOAD)))) {
         put("/tmp/reset.cfg", "savestate_auto_load = \"false\"\nconfig_save_on_exit = \"false\"\n");
         setenv("RA_APPENDCONFIG", "/tmp/reset.cfg", 1);
     }
@@ -406,11 +408,14 @@ int game_run(const char *name)
     if (app) {
         char *argv[] = { "/bin/sh", rom, NULL };
         execv(argv[0], argv);
+    } else if (prog) {
+        char *argv[] = { (char *)prog, content, NULL };
+        execv(argv[0], argv);
     } else {
         char *argv[] = { "retroarch", "-v", "-L", core, port ? NULL : content, NULL };
         execvp(argv[0], argv);
     }
-    fprintf(stderr, "covers: %s: %s\n", app ? rom : "retroarch", strerror(errno));
+    fprintf(stderr, "covers: %s: %s\n", app ? rom : prog ? prog : "retroarch", strerror(errno));
     return 1;
 }
 

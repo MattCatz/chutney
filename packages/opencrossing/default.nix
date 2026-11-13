@@ -19,6 +19,8 @@ stdenv.mkDerivation {
     ./lazy-zero.patch
     # the frame pacing's wait is exact where a sleep rounds up to a 10 ms tick
     ./pacing.patch
+    # AC_DISC names the disc image (covers' GC platform)
+    ./disc-path.patch
   ];
   postPatch = ''
     cp -r ${./soft} pc/soft
@@ -41,6 +43,9 @@ stdenv.mkDerivation {
     substitute ${./launch.sh} $out/share/chutney/launch/App/AnimalCrossing/launch.sh \
       --subst-var-by exe $out/libexec/opencrossing/AnimalCrossing
     chmod 755 $out/share/chutney/launch/App/AnimalCrossing/launch.sh
+    substitute ${./launch-disc.sh} $out/libexec/opencrossing/launch-disc \
+      --subst-var-by exe $out/libexec/opencrossing/AnimalCrossing
+    chmod 755 $out/libexec/opencrossing/launch-disc
 
     # the card folder MainUI lists
     install -D -m 644 ${./config.json} $out/share/chutney/apps/App/AnimalCrossing/config.json
