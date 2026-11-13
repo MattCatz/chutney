@@ -63,7 +63,7 @@ the UI from starting.
 | Service | Type | After | Does | Brought up / down by |
 |---|---|---|---|---|
 | `wifi` | oneshot | `wifi-module`, `load-modules` | chip power (`axp_test wifion`), `wlan0` up, power saving off | `network-sync.sh`. Down: `wifioff`, and everything below with it |
-| `wpa_supplicant` | longrun | `wifi`, `mount-appconfigs` | Miyoo's, on `/appconfigs/wpa_supplicant.conf` | `network-sync.sh` |
+| `wpa_supplicant` | longrun | `wifi`, `mount-appconfigs` | nixpkgs', on `/appconfigs/wpa_supplicant.conf` | `network-sync.sh` |
 | `udhcpc` | longrun | `wifi` | DHCP with stock's script (`udhcpc.script`) | `network-sync.sh` |
 | `ntp` | oneshot | `udhcpc` | busybox `ntpd -q` once there is a lease, `hwclock -w`; saves the time for `clock` | `network-sync.sh`, whenever Wi-Fi is up; Tweaks' NTP switch only re-syncs |
 | `achivmentsd-sync` | oneshot | `ntp`, `achivmentsd` | SIGUSR1 to achivmentsd: replays its queued awards | `network-sync.sh`, whenever Wi-Fi is up |

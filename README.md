@@ -42,7 +42,7 @@ flowchart LR
     onion["onion<br/>applets, scripts, res"]
     retroarch["packages/retroarch"]
     cores["packages/retroarch<br/>libretro cores"]
-    blobs["onion/miyoo-blobs<br/>wpa, axp_test, ..."]
+    blobs["onion/miyoo-blobs<br/>axp_test, tinymix, ..."]
     tools["storeTools<br/>dropbear, jq, sqlite3, iw, 7z"]
     ui["packages/covers, packages/osd<br/>LVGL on chutney_drm"]
     services["onion/services<br/>store s6-rc db"]
@@ -214,7 +214,7 @@ onion/                 Onion in the store
   default.nix          Onion's applets and shell side as one output, paths pinned (pin.py)
   applets/             the applets' path rewrite (c-paths.sed) and patch
   runtime/             power, shutdown and network scripts, patches, the shell path rewrite (shell-paths.sed)
-  miyoo-blobs/         wpa_supplicant, axp_test, riu_r, tinymix
+  miyoo-blobs/         axp_test, riu_r, tinymix
   services/            the store's s6-rc database: stock boot, the UI and games supervised (services.md)
   *.sh                 store-program wrappers
 device/                what boots the unit

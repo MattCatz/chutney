@@ -4,11 +4,9 @@
 }:
 
 # Miyoo's prebuilt programs, rewired to the store's glibc so nothing runs
-# against the rootfs copies. Onion's static/build/miyoo carries three of
-# Miyoo's programs; this directory has what only the 0628 firmware carries.
-#   lib/libnl-tiny.so      for wpa_supplicant
-#   bin/                   wpa_supplicant, wpa_cli (Miyoo),
-#                          axp_test (eb5510f4…) and tinymix (788ede12…,
+# against the rootfs copies. This directory has what only the 0628 firmware
+# carries.
+#   bin/                   axp_test (eb5510f4…) and tinymix (788ede12…,
 #                          tinyalsa built in) from the firmware;
 #                          riu_r, the register reader read_uuid runs, built
 #                          here (riu_r.c): Miyoo's needs /dev/msys
@@ -31,9 +29,7 @@ stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     M=static/build/miyoo
-    mkdir -p $out/lib $out/bin $out/share/miyoo/app
-    install -m 755 -t $out/lib $M/lib/libnl-tiny.so
-    install -m 755 -t $out/bin $M/app/wpa_supplicant $M/app/wpa_cli
+    mkdir -p $out/bin $out/share/miyoo/app
     install -m 755 ${./axp_test} $out/bin/axp_test
     install -m 755 riu_r $out/bin/riu_r
     install -m 755 ${./tinymix} $out/bin/tinymix

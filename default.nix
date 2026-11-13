@@ -42,6 +42,9 @@ let
   miyooBlobs = crossPkgs.callPackage ./onion/miyoo-blobs {
     onionSrc = resolvedOnionSrc;
   };
+  wpaSupplicant = crossPkgs.wpa_supplicant.override {
+    dbusSupport = false; withPcsclite = false; withReadline = false;
+  };
   onion = crossPkgs.callPackage ./onion {
     inherit libmi; onionSrc = resolvedOnionSrc; deps = onionDeps;
   };
@@ -127,7 +130,7 @@ let
   # are pinned to (onion/pin.py).
   onionDeps = nativePkgs.buildEnv {
     name = "onion-deps";
-    paths = [ retroarchPlus retroarchCores miyooBlobs storeTools draining
+    paths = [ retroarchPlus retroarchCores miyooBlobs wpaSupplicant storeTools draining
               (nativePkgs.lib.lowPrio storeBusybox) ];
   };
 
@@ -142,7 +145,7 @@ let
   # Nix from ssh sessions: measuring it on the unit.
   nix = crossPkgs.callPackage ./packages/nix {};
   storeServices = crossPkgs.callPackage ./onion/services {
-    inherit miyooBlobs onion charging achivmentsd chutneyDrm fsModules covers lighttpd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
+    inherit miyooBlobs wpaSupplicant onion charging achivmentsd chutneyDrm fsModules covers lighttpd; osd = osdWrapped; deps = onionDeps; busybox = storeBusybox;
   };
   lighttpd = crossPkgs.lighttpd.override { enableWebDAV = true; };
   # Busybox's halt, poweroff and reboot signal PID 1 as busybox init reads

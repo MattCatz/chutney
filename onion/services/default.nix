@@ -9,6 +9,7 @@
 , execline
 , s6
 , miyooBlobs
+, wpaSupplicant
 , onion
 , osd
 , covers
@@ -325,7 +326,7 @@ let
       wpa_supplicant = {
         type = "longrun";
         boot = false;
-        run = "${miyooBlobs}/bin/wpa_supplicant -D nl80211 -i wlan0 -c /appconfigs/wpa_supplicant.conf";
+        run = "${wpaSupplicant}/bin/wpa_supplicant -D nl80211 -i wlan0 -c /appconfigs/wpa_supplicant.conf";
         dependencies = [ "wifi" "mount-appconfigs" ];
       };
       udhcpc = {
