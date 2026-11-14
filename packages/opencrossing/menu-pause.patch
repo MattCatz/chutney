@@ -1,0 +1,225 @@
+--- a/pc/include/pc_pause_menu.h
++++ b/pc/include/pc_pause_menu.h
+@@ -18,6 +18,9 @@
+ extern int g_pc_pause_input_drain;
+ 
+ void pc_pause_menu_toggle(void);
++/* Menu (Escape): the game, its input and its sound stop under the pause
++ * sheet; Menu again resumes. On the Options page it is Back. */
++void pc_pause_menu_sheet_toggle(void);
+ /* Feed SDL events while paused; 1 = consumed. */
+ int  pc_pause_menu_handle_event(const SDL_Event* e);
+ /* graph.c, after game_main: draws the page into this frame's font list. */
+--- a/pc/include/pc_settings_menu.h
++++ b/pc/include/pc_settings_menu.h
+@@ -30,6 +30,15 @@
+  * behind the page. The caller has already loaded the font projection. */
+ void pc_settings_menu_draw(struct game_s* game, int with_dim_backdrop);
+ 
++/* The pause sheet (Menu), laid out as the Options page: Resume or Quit
++ * game, then Quit's question. */
++enum { PC_PAUSE_STAY, PC_PAUSE_RESUME, PC_PAUSE_QUIT };
++void pc_pause_sheet_open(void);
++void pc_pause_sheet_nav(int dir);
++int  pc_pause_sheet_confirm(void);
++int  pc_pause_sheet_cancel(void);
++void pc_pause_sheet_draw(struct game_s* game);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/pc/src/pc_main.c
++++ b/pc/src/pc_main.c
+@@ -500,6 +500,12 @@
+             pc_pause_menu_toggle();
+             continue;
+         }
++        /* Menu arrives as Escape. The quit dialog it would open cannot be
++         * shown here, and its failure quits without saving. */
++        if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE) {
++            if (!event.key.repeat) pc_pause_menu_sheet_toggle();
++            continue;
++        }
+         if (pc_pause_menu_handle_event(&event)) {
+             continue;
+         }
+--- a/pc/src/pc_pause_menu.c
++++ b/pc/src/pc_pause_menu.c
+@@ -16,15 +16,68 @@
+ int g_pc_paused = 0;
+ int g_pc_title_main_menu_visible = 0;
+ int g_pc_pause_input_drain = 0;
++static int s_sheet; /* paused by Menu: the pause sheet, not the Options page */
+ 
+ extern int g_pc_nes_active; /* pc_gx.c: pausing an NES game crashes it */
++extern int g_pc_running;
++/* pc_audio.c: pause and resume SDL's audio device */
++extern void AIStopDMA(void);
++extern void AIStartDMA(void);
+ 
+ static void pause_close(void) {
++    if (s_sheet) AIStartDMA();
+     g_pc_paused = 0;
++    s_sheet = 0;
+     g_pc_pause_input_drain = 1;
+ }
+ 
++void pc_pause_menu_sheet_toggle(void) {
++    if (s_sheet) {
++        pause_close();
++        return;
++    }
++    if (g_pc_paused) {
++        if (!pc_settings_menu_cancel()) pause_close();
++        return;
++    }
++    if (g_pc_nes_active) return;
++    g_pc_paused = 1;
++    s_sheet = 1;
++    AIStopDMA();
++    pc_pause_sheet_open();
++}
++
++static void sheet_result(int r) {
++    if (r == PC_PAUSE_STAY) return;
++    pause_close();
++    if (r == PC_PAUSE_QUIT) g_pc_running = 0;
++}
++
++static int sheet_key(SDL_Keycode k) {
++    switch (k) {
++        case SDLK_UP:        pc_pause_sheet_nav(-1); break;
++        case SDLK_DOWN:      pc_pause_sheet_nav(+1); break;
++        case SDLK_SPACE:
++        case SDLK_RETURN:
++        case SDLK_KP_ENTER:  sheet_result(pc_pause_sheet_confirm()); break;
++        case SDLK_LCTRL:
++        case SDLK_BACKSPACE: sheet_result(pc_pause_sheet_cancel()); break;
++    }
++    return 1;
++}
++
++static int sheet_button(int button) {
++    switch (button) {
++        case SDL_CONTROLLER_BUTTON_DPAD_UP:    pc_pause_sheet_nav(-1); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  pc_pause_sheet_nav(+1); break;
++        case SDL_CONTROLLER_BUTTON_A:          sheet_result(pc_pause_sheet_confirm()); break;
++        case SDL_CONTROLLER_BUTTON_B:          sheet_result(pc_pause_sheet_cancel()); break;
++    }
++    return 1;
++}
++
+ void pc_pause_menu_toggle(void) {
++    if (s_sheet) return;
+     if (g_pc_paused) {
+         /* Select again: same as Back, so unapplied changes still ask */
+         if (!pc_settings_menu_cancel()) pause_close();
+@@ -110,6 +163,11 @@
+ 
+ int pc_pause_menu_handle_event(const SDL_Event* e) {
+     if (!g_pc_paused) return 0;
++    if (s_sheet) {
++        if (e->type == SDL_KEYDOWN) return e->key.repeat || sheet_key(e->key.keysym.sym);
++        if (e->type == SDL_CONTROLLERBUTTONDOWN) return sheet_button(e->cbutton.button);
++        return e->type == SDL_KEYUP || e->type == SDL_CONTROLLERBUTTONUP || e->type == SDL_CONTROLLERAXISMOTION;
++    }
+ 
+     switch (e->type) {
+         case SDL_KEYDOWN:
+@@ -127,6 +185,12 @@
+ 
+ void pc_pause_menu_draw(struct game_s* game) {
+     if (!g_pc_paused || game == NULL || game->graph == NULL) return;
++    if (s_sheet) {
++        mFont_SetMatrix(game->graph, mFont_MODE_FONT);
++        pc_pause_sheet_draw(game);
++        mFont_UnSetMatrix(game->graph, mFont_MODE_FONT);
++        return;
++    }
+     if (!pc_settings_menu_active()) { /* closed from inside */
+         pause_close();
+         return;
+--- a/pc/src/pc_settings_menu.c
++++ b/pc/src/pc_settings_menu.c
+@@ -922,3 +922,81 @@
+                THA_GA_getFreeBytes(&graph->font_thaga), THA_GA_getFreeBytes(&graph->polygon_opaque_thaga));
+     }
+ }
++
++/* ======================================================================
++ * The pause sheet
++ * ====================================================================== */
++
++static int s_pause_sel;  /* the row */
++static int s_pause_ask;  /* Quit's question is up */
++
++void pc_pause_sheet_open(void) {
++    s_pause_sel = 0;
++    s_pause_ask = 0;
++}
++
++void pc_pause_sheet_nav(int dir) {
++    s_pause_sel = dir < 0 ? 0 : 1;
++}
++
++int pc_pause_sheet_confirm(void) {
++    if (!s_pause_ask) {
++        if (s_pause_sel == 0) return PC_PAUSE_RESUME;
++        s_pause_ask = 1;
++        s_pause_sel = 0;
++        return PC_PAUSE_STAY;
++    }
++    if (s_pause_sel == 1) return PC_PAUSE_QUIT;
++    s_pause_ask = 0;
++    s_pause_sel = 1;
++    return PC_PAUSE_STAY;
++}
++
++int pc_pause_sheet_cancel(void) {
++    if (!s_pause_ask) return PC_PAUSE_RESUME;
++    s_pause_ask = 0;
++    s_pause_sel = 1;
++    return PC_PAUSE_STAY;
++}
++
++static void draw_pause_page(void) {
++    static const char* const rows[2][2] = {
++        { "Resume", "Quit game" },
++        { "Keep playing", "Quit without saving" },
++    };
++    static const char* const help[2][2] = {
++        { "Back to the game", "Leave the game for the menu" },
++        { "Back to the game", "Anything since your last save is lost" },
++    };
++    int i;
++
++    ui_sheet(SHEET_X0, SHEET_Y0, SHEET_X1, SHEET_Y1);
++    ui_name_tag(s_pause_ask ? "Quit game?" : "Paused", TAG_X, TAG_Y);
++    for (i = 0; i <= ROW_SLOTS; i++) ui_rule(ROWS_Y + i * ROW_H - 1.0f);
++    ui_rule(FOOT_Y);
++    for (i = 0; i < 2; i++) {
++        f32 y = ROWS_Y + i * ROW_H;
++        if (s_pause_sel == i) ui_row_band(y, ROW_H - 1.0f);
++        ui_text(rows[s_pause_ask][i], LABEL_X, y - 0.5f, s_pause_sel == i ? k_ink : k_ink_soft, 1.0f);
++    }
++    ui_text_fit(help[s_pause_ask][s_pause_sel], SHEET_CX, FOOT_Y + 3.0f, k_ink_soft, INNER_W);
++    ui_text_fit("A: choose     B: back", SHEET_CX, FOOT_Y + 20.0f, k_ink_faint, INNER_W);
++}
++
++void pc_pause_sheet_draw(struct game_s* game) {
++    GRAPH* graph;
++    Gfx* gfx;
++    if (!game || !game->graph) return;
++    graph = game->graph;
++    s_ui.game = game;
++    s_ui.nv = s_ui.nt = 0;
++    s_ui.anim++;
++    ui_backdrop(graph, k_backdrop);
++    draw_pause_page();
++    ui_flush();
++    OPEN_DISP(graph);
++    gfx = NOW_FONT_DISP;
++    mFont_gppSetMode(&gfx);
++    SET_FONT_DISP(gfx);
++    CLOSE_DISP(graph);
++}

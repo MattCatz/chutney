@@ -21,6 +21,8 @@ stdenv.mkDerivation {
     ./pacing.patch
     # AC_DISC names the disc image (covers' GC platform)
     ./disc-path.patch
+    # Menu pauses the game and its sound under a Resume / Quit game sheet
+    ./menu-pause.patch
   ];
   postPatch = ''
     cp -r ${./soft} pc/soft
