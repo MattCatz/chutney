@@ -1159,7 +1159,7 @@ static void menu_close(void)
     lv_obj_set_hidden(menu, true);
     if (memcmp(menu_on, filter_on, nplatforms * sizeof *menu_on) || menu_fav != filter_fav
         || strcmp(menu_text, filter_text)) {
-        int order[ngames];
+        int order[ngames], n, keep = focus_game();
         bool was[nplatforms + 1], was_fav = filter_fav;
         char was_text[SEARCH_MAX];
         memcpy(was, filter_on, nplatforms * sizeof *was);
@@ -1167,13 +1167,20 @@ static void menu_close(void)
         memcpy(filter_on, menu_on, nplatforms * sizeof *filter_on);
         filter_fav = menu_fav;
         memcpy(filter_text, menu_text, sizeof filter_text);
-        if (!shown_games(order)) {
+        if (!(n = shown_games(order))) {
             memcpy(filter_on, was, nplatforms * sizeof *filter_on);
             filter_fav = was_fav;
             memcpy(filter_text, was_text, sizeof filter_text);
             return;
         }
-        shuffle();
+        shuffle_ints(order, n);
+        for (int i = 0; i < n; i++)
+            if (order[i] == keep) {
+                order[i] = order[0];
+                order[0] = keep;
+                break;
+            }
+        arrange(order, n);
     }
 }
 
