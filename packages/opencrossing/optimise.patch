@@ -1,0 +1,22 @@
+--- a/pc/CMakeLists.txt
++++ b/pc/CMakeLists.txt
+@@ -512,8 +512,8 @@
+ # () means "unspecified args" → compatible. Use gnu89 for all decomp C sources.
+ # -fpermissive: on GCC 12+ also downgrades unnamed-param errors to warnings;
+ # on GCC <12 it's silently ignored for C (unnamed params fixed in source).
+-set(DECOMP_C_WARN_FLAGS "-w;-std=gnu89;-fpermissive")
+-set(DECOMP_CXX_WARN_FLAGS "-w;-fpermissive")
++set(DECOMP_C_WARN_FLAGS "-w;-std=gnu89;-fpermissive;-O2;-flto;-ffp-contract=off")
++set(DECOMP_CXX_WARN_FLAGS "-w;-fpermissive;-O2;-flto;-ffp-contract=off")
+ set_source_files_properties(${GAME_C_SOURCES}
+     PROPERTIES COMPILE_OPTIONS "${DECOMP_C_WARN_FLAGS}"
+ )
+@@ -531,7 +531,7 @@
+ # jaudio_NES and libforest decomp files contain PC-port additions using C99/C11
+ # features (for-loop declarations, declarations after labels). Override all of them
+ # to gnu11. Files already set to LANGUAGE CXX above are unaffected (CXX wins).
+-set(DECOMP_C11_WARN_FLAGS "-w;-std=gnu11;-fpermissive")
++set(DECOMP_C11_WARN_FLAGS "-w;-std=gnu11;-fpermissive;-O2;-flto;-ffp-contract=off")
+ file(GLOB _JAUDIO_C_FILES
+     "${DECOMP_ROOT}/src/static/jaudio_NES/game/*.c"
+     "${DECOMP_ROOT}/src/static/jaudio_NES/internal/*.c"

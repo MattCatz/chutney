@@ -25,6 +25,10 @@ stdenv.mkDerivation {
     ./menu-pause.patch
     # GX draws reach the rasteriser without passing through the gl* names
     ./gx-direct.patch
+    # out-of-bounds accesses and a missing return in the decomp, found with UBSan
+    ./decomp-fixes.patch
+    # the game's own code at -O2 with LTO; upstream leaves it unoptimised
+    ./optimise.patch
   ];
   postPatch = ''
     cp -r ${./soft} pc/soft
