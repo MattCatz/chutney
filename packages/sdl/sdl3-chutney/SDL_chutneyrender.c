@@ -29,9 +29,6 @@
   - Textures are cached mappings and the DRM pages write-combined. An
     invalidate drops lines the CPU dirtied since the last clean: every CPU
     write goes through CHUTNEY_CPU* first.
-    buffers it wrote cleaned; before the CPU touches a buffer, CHUTNEY_CPU*
-    engine wrote. An invalidate drops lines the CPU dirtied since the last
-    clean: every CPU write goes through CHUTNEY_CPU* first.
   - A texture the app updates every frame waits for the engine to finish
     the previous frame's copy of it: such an app alternates two textures.
   - Engine textures are never RLE-encoded: the engine reads the pixels raw.
@@ -1664,6 +1661,10 @@ static bool CHUTNEY_CreateRendererForSurface(SDL_Renderer *renderer, SDL_Surface
     renderer->name = CHUTNEY_RENDERER_NAME;
 
     SW_SelectBestFormats(renderer, surface->format);
+    /* the engine swaps red and blue in its copy: a texture in this order
+       needs no converted shadow */
+    SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_XBGR8888);
+    SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_ABGR8888);
     /* the engine converts these as it copies; SDL would otherwise convert
        every update to an 8888 texture on the CPU */
     SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_RGB565);
