@@ -22,10 +22,7 @@
 , fsModules
 }:
 
-# The store's half of the boot, as services in the store's s6-rc database
-# (etc/s6-rc/compiled, which the rootfs switches to once the store is up):
-# what stock /etc/profile, /customer/demo.sh and /customer/main do before
-# lists them, who brings each up and down, and the ones still to do.
+# The store's half of the boot, as services in the store's s6-rc database.
 let
   # The rootfs's /bin holds only what the rootfs's own services call: store
   # services name their programs by store path.
@@ -360,6 +357,8 @@ let
         pending = false;
         run = ''
           ${el}/foreground { ${bb}/mkdir -p instance instances }
+          # a finished game's instance is still here, and s6-svscan would run it
+          ${el}/foreground { ${bb}/sh -c "rm -rf instance/* instances/*" }
           ${el}/foreground { ${bb}/chmod -R u+w template }
           ${el}/fdmove -c 2 1 ${s6}/bin/s6-svscan -d3 -c4 -- instance'';
         notification-fd = 3;
