@@ -1,0 +1,18 @@
+--- a/pc/src/pc_gx.c
++++ b/pc/src/pc_gx.c
+@@ -1025,6 +1025,15 @@
+         default:               pc_gx_prim_draws[4]++; break;
+     }
+ 
++#ifdef PC_SOFT
++    /* the software renderer takes the draw from g_gx; nothing goes through GL */
++    softgl_gx_flush(g_gx.current_primitive, count, quad_index_buf);
++    g_gx.dirty = 0;
++    s_flush_pending_attr = 1;
++    s_flush_time_acc += SDL_GetPerformanceCounter() - t_flush_start;
++    return;
++#endif
++
+     GLuint shader = pc_gx_tev_get_shader(&g_gx);
+     unsigned int* prog_gens = pc_gx_uniform_shadow ? pc_gx_tev_last_gens : NULL;
+     if (shader && shader != g_gx.current_shader) {

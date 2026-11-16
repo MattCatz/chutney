@@ -228,6 +228,8 @@ SDL_GLContext softgl_create_context(SDL_Window* win);
 void softgl_delete_context(SDL_GLContext ctx);
 void softgl_swap_window(SDL_Window* win);
 void softgl_get_drawable_size(SDL_Window* win, int* w, int* h);
+/* a GX draw, from g_gx: prim is a GX primitive, quad_idx six indices a quad */
+void softgl_gx_flush(int prim, int count, const unsigned short* quad_idx);
 
 #define SDL_WINDOW_OPENGL 0
 static inline int softgl_ignore(int a, int b) { (void)a; (void)b; return 0; }

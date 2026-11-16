@@ -68,6 +68,7 @@ static __thread struct Rast {
     struct {
         int on, variant;
         int fold;             /* raster colour and fog may be folded in per chunk */
+        int fogpost;          /* folded fog is applied after the pixel's clamp, not in the constants */
         /* hot: one texture, colour from its RGB (or constant), alpha from
          * its alpha (or constant), the frame's alpha kept, nothing clamped.
          * hz: 0 no depth test, 1 test, 2 test and write; hzle: <= for <;
@@ -82,8 +83,12 @@ static __thread struct Rast {
         float htws, hths;
         int nu, us[2];        /* texture units fetched, and the stage each is */
         int cu, calpha;       /* colour's unit or -1; reads the texel's alpha */
+        int c2u, cm2[3];      /* the unit whose RGB times cm2 is added to the colour, or -1 */
         int au[2];            /* alpha's units, -1 for none */
         int cras, crasa, aras;
+        /* hot only: the texel's components (tperm, as shifts) or the raster
+         * colour's (rperm) are permuted before use: a stage's swap table */
+        int tperm, rperm, tsh[4], rc[4];
         int cb[3], cm[3], ab, am;
         int ck[3], ak;        /* added after the raster colour */
         int asum;             /* alpha's two texels are summed, not multiplied */
@@ -112,12 +117,18 @@ static __thread struct TriS {
     /* a bit per stage: its texture steps over FILT_STEP texels a pixel on
      * this triangle and is filtered */
     int filt;
+    /* hot draws, when step is set: depth, colour (16.16) and, in a linear
+     * triangle, texel position and fog at pixel (xref, yref), with their
+     * steps down a row. The value at a pixel is the reference plus whole
+     * steps, in 32 bits that wrap: right wherever the true value fits. */
+    int step, xref, yref;
+    int z00, dzy, c00[4], u00, v00, duy, dvy, f00, dfy;
 } T;
 
 unsigned sgl_stat_tris, sgl_stat_pixels, sgl_stat_zfail;
 uint64_t sgl_stat_ns[2];
 pthread_mutex_t sgl_stat_mu = PTHREAD_MUTEX_INITIALIZER;
-int sgl_census_on, sgl_no_fast, sgl_exact, sgl_onecore;
+int sgl_census_on, sgl_no_fast, sgl_exact, sgl_onecore, sgl_oldrows;
 /* a thread's counts for the band it is rasterising, added to the totals at its end */
 static __thread unsigned tl_px, tl_zfail, tl_plain, tl_linear, tl_spans, tl_runs, tl_empty;
 
@@ -132,6 +143,16 @@ static inline int f2i(float f)
     if (!(f > -1.0e9f)) return -1000000000;
     if (f > 1.0e9f) return 1000000000;
     return (int)f;
+}
+
+/* out of range saturates on ARM, which is all its callers need */
+static inline int f2s(float f)
+{
+#ifdef __arm__
+    return (int)f;
+#else
+    return f2i(f);
+#endif
 }
 
 static inline int wrap(int x, int n, int mode)
@@ -226,6 +247,7 @@ static int combine_kind(int a, int b, int c)
 
 static struct Cen* census_find(const SglDraw* d);
 static void fast_compile(const SglDraw* d);
+static void compile_cached(const SglDraw* d);
 
 static int prepare(SglTarget* tg, const SglState* gs, const SglDraw* d)
 {
@@ -313,7 +335,7 @@ static int prepare(SglTarget* tg, const SglState* gs, const SglDraw* d)
         st->cclamp = in->cclamp != 0; st->aclamp = in->aclamp != 0;
         st->cout = in->cout & 3; st->aout = in->aout & 3;
     }
-    fast_compile(d);
+    compile_cached(d);
     R.cen = sgl_census_on ? census_find(d) : NULL;
     return 1;
 }
@@ -544,11 +566,12 @@ static void span(int y, int xs, int xe)
 
 /* c0 + ((X * c1) >> 8), X the product (or, sum set, the sum) of the named
  * stages' texels (x: a bit per stage) read at component comp. When r, that
- * is times raster component rcomp, plus k; k is 0 without r. */
-typedef struct { int c0, c1, k; u8 x, comp, r, rcomp, sum; } Val;
+ * is times raster component rcomp, plus k; k is 0 without r. x2 adds stage
+ * x2's texel at component comp2 times c2, outside the raster colour. */
+typedef struct { int c0, c1, k, c2; u8 x, comp, r, rcomp, sum, x2, comp2; } Val;
 
 static Val v_k(int k) { Val v; memset(&v, 0, sizeof(v)); v.c0 = k; return v; }
-static int v_is_const(const Val* v) { return !v->x && !v->r; }
+static int v_is_const(const Val* v) { return !v->x && !v->r && !v->x2; }
 
 static int v_scale(Val* v, int k)
 {
@@ -557,12 +580,19 @@ static int v_scale(Val* v, int k)
     v->c0 = (v->c0 * k) >> 8;
     v->c1 = (v->c1 * k) >> 8;
     v->k = (v->k * k) >> 8;
+    v->c2 = (v->c2 * k) >> 8;
     return 1;
 }
 
 static int v_mul(Val a, Val b, Val* out)
 {
     if (a.r && b.r) return 0;
+    if (a.x2 || b.x2) {
+        Val o = a.x2 ? a : b, k = a.x2 ? b : a;
+        if (!v_is_const(&k) || !v_scale(&o, k.c0)) return 0;
+        *out = o;
+        return 1;
+    }
     if (!a.x || !b.x) {
         Val k = a.x ? b : a, o = a.x ? a : b;
         if (k.k || !v_scale(&o, k.c0)) return 0;
@@ -588,13 +618,24 @@ static int v_add(Val a, Val b, int sign, Val* out)
         return 1;
     }
     if (v_is_const(&a)) {
+        if (b.x2 && sign < 0) return 0;
         b.c0 *= sign; b.c1 *= sign; b.k *= sign;
         if (b.r) b.k += a.c0;
         else b.c0 += a.c0;
         *out = b;
         return 1;
     }
+    /* a second texture's colour over a first one's times the raster colour */
+    if (sign > 0 && a.r != b.r && a.x && b.x && !(a.x & b.x) && !a.x2 && !b.x2) {
+        Val p = a.r ? b : a, o = a.r ? a : b;
+        if ((p.x & (p.x - 1)) || p.sum || p.comp == 3) return 0;
+        o.x2 = p.x; o.c2 = p.c1; o.comp2 = p.comp;
+        o.k += p.c0;
+        *out = o;
+        return 1;
+    }
     if (a.r != b.r || (a.r && a.rcomp != b.rcomp)) return 0;
+    if (a.x2 || b.x2) return 0;
     /* two different texels' alphas with one multiplier: their sum */
     if (sign > 0 && a.x && b.x && !(a.x & b.x) && !(a.x & (a.x - 1)) && !(b.x & (b.x - 1)) &&
         a.comp == 3 && b.comp == 3 && a.c1 == b.c1) {
@@ -624,6 +665,11 @@ static void v_range(const Val* v, int* lo, int* hi)
         if (*hi < 0) *hi = 0;
         *lo += v->k; *hi += v->k;
     }
+    if (v->x2) {
+        const int t = (255 * v->c2) >> 8;
+        if (t < 0) *lo += t;
+        else *hi += t;
+    }
 }
 
 /* id: a GX_CC_* number; ch 3 with the alpha-reading ids serves alpha inputs */
@@ -635,14 +681,12 @@ static int v_input(Val regs[4][4], int s, int id, int ch, Val* out)
     case 1: case 3: case 5: case 7: *out = regs[id >> 1][3]; return 1;
     case 8: case 9:
         if (!st->pix) { *out = v_k(255); return 1; }
-        if (!st->tident) return 0;
         *out = v_k(0);
-        out->c1 = 256; out->x = (u8)(1 << s); out->comp = id == 9 ? 3 : ch;
+        out->c1 = 256; out->x = (u8)(1 << s); out->comp = st->tswap[id == 9 ? 3 : ch];
         return 1;
     case 10: case 11:
-        if (!st->rident) return 0;
         *out = v_k(255);
-        out->r = 1; out->rcomp = id == 11 ? 3 : ch;
+        out->r = 1; out->rcomp = st->rswap[id == 11 ? 3 : ch];
         return 1;
     case 12: *out = v_k(255); return 1;
     case 13: *out = v_k(128); return 1;
@@ -694,19 +738,32 @@ static void fast_compile(const SglDraw* d)
 
     /* the three colour channels must read the same things */
     for (k = 1; k < 3; k++)
-        if (f[k].x != f[0].x || f[k].r != f[0].r) return;
+        if (f[k].x != f[0].x || f[k].r != f[0].r || f[k].x2 != f[0].x2) return;
     if (f[0].x & (f[0].x - 1)) return;
+    if (f[3].x2) return;
+    for (k = 0; k < 3; k++) {
+        if (f[0].x2 && f[k].comp2 != k) return;
+        R.f.cm2[k] = f[k].c2;
+    }
     R.f.calpha = f[0].x && f[0].comp == 3;
     R.f.crasa = f[0].r && f[0].rcomp == 3;
+    R.f.tperm = R.f.rperm = 0;
     for (k = 0; k < 3; k++) {
-        if (f[0].x && f[k].comp != (R.f.calpha ? 3 : k)) return;
-        if (f[0].r && f[k].rcomp != (R.f.crasa ? 3 : k)) return;
+        if (f[0].x && f[k].comp != (R.f.calpha ? 3 : k)) R.f.tperm = 1;
+        if (f[0].r && f[k].rcomp != (R.f.crasa ? 3 : k)) R.f.rperm = 1;
         R.f.cb[k] = f[k].c0;
         R.f.cm[k] = f[0].x ? f[k].c1 : 0;
         R.f.ck[k] = f[k].k;
     }
-    if (f[3].x && f[3].comp != 3) return;
-    if (f[3].r && f[3].rcomp != 3) return;
+    if (f[3].x && f[3].comp != 3) R.f.tperm = 1;
+    if (f[3].r && f[3].rcomp != 3) R.f.rperm = 1;
+    /* permuted, the texel and the raster colour read as plain RGB and alpha */
+    if (R.f.tperm) R.f.calpha = 0;
+    if (R.f.rperm) R.f.crasa = 0;
+    for (k = 0; k < 4; k++) {
+        R.f.tsh[k] = 8 * (f[k].x ? f[k].comp : k);
+        R.f.rc[k] = f[k].r ? f[k].rcomp : k;
+    }
     R.f.cras = f[0].r;
     R.f.aras = f[3].r;
     R.f.ab = f[3].c0;
@@ -714,14 +771,15 @@ static void fast_compile(const SglDraw* d)
     R.f.ak = f[3].k;
     R.f.asum = f[3].sum;
 
-    used = f[0].x | f[3].x;
+    used = f[0].x | f[3].x | f[0].x2;
     R.f.nu = 0;
-    R.f.cu = -1;
+    R.f.cu = R.f.c2u = -1;
     R.f.au[0] = R.f.au[1] = -1;
     for (s = 0; s < 3; s++) {
         if (!(used & (1 << s))) continue;
         if (R.f.nu == 2) return;
         if (f[0].x & (1 << s)) R.f.cu = R.f.nu;
+        if (f[0].x2 & (1 << s)) R.f.c2u = R.f.nu;
         if (f[3].x & (1 << s)) R.f.au[R.f.au[0] < 0 ? 0 : 1] = R.f.nu;
         R.f.us[R.f.nu++] = s;
     }
@@ -733,9 +791,10 @@ static void fast_compile(const SglDraw* d)
         if (lo < 0 || hi > 255) { in_range = 0; if (k < 3) colour_in_range = 0; }
         if (f[k].k) post = 1;
     }
-    /* folding moves the pixel's clamp after the fog: the same only while the
-     * colour cannot leave 0..255 */
-    R.f.fold = !sgl_exact && (colour_in_range || !R.fog);
+    /* fog in the constants moves the pixel's clamp after the fog: the same
+     * only while the colour cannot leave 0..255 */
+    R.f.fogpost = R.fog && (!colour_in_range || R.f.c2u >= 0);
+    R.f.fold = !sgl_exact;
     R.f.on = 1;
 
     {
@@ -744,6 +803,8 @@ static void fast_compile(const SglDraw* d)
         /* the hot loop has no clamp and no constant after the raster colour */
         R.f.why = (!R.f.fold || !in_range || post) | (R.f.nu != 1) << 1 | (R.f.calpha != 0) << 2 | (R.f.au[1] >= 0) << 3 |
                   (R.cmask_a != 0) << 4 | (st && (st->ws == W_MOD || st->wt == W_MOD)) << 5 | (cut < 0) << 6;
+        /* only the hot path permutes */
+        if ((R.f.tperm || R.f.rperm) && R.f.why) { R.f.on = 0; return; }
         if (!R.f.why) {
             int ax, general = st->ws != W_MASK || st->wt != W_MASK;
             R.f.hpix = st->pix;
@@ -784,11 +845,14 @@ static inline __attribute__((always_inline)) void span_fast_core(int y, int xs, 
     uint32_t* const cp = tg->row0 + y * tg->stride;
     uint32_t* const zp = ZMODE ? tg->depth + y * tg->w : NULL;
     const int nu = NU >= 0 ? NU : R.f.nu, cu = R.f.cu, calpha = R.f.calpha;
+    const int c2u = NU == 1 ? -1 : R.f.c2u, cm2[3] = { R.f.cm2[0], R.f.cm2[1], R.f.cm2[2] };
     const int au0 = R.f.au[0], au1 = NU == 1 ? -1 : R.f.au[1], asum = R.f.asum;
     const int ck[3] = { R.f.ck[0], R.f.ck[1], R.f.ck[2] }, ak = R.f.ak;
     const int zle = R.zfunc == 3, flat = T.flat, affine = T.affine, dz = T.dz;
     const int atest = ATEST >= 0 ? ATEST : R.atest, keep_a = !R.cmask_a;
     const int fog_on = FOLD ? 0 : (FOG >= 0 ? FOG : R.fog), fog_c = FOLD && R.fog;
+    const int fog_post = NU < 0 && FOLD && R.f.fogpost;
+    int fg = 256, fa[3] = { 0, 0, 0 };
     const int acomp0 = R.acomp0, aref0 = R.aref0, aop = R.aop, acomp1 = R.acomp1, aref1 = R.aref1;
     const int vary_c = R.f.cras && !flat, vary_a = R.f.aras && !flat, crasa = R.f.crasa;
     const int cras = !FOLD && RASV != 0 && vary_c, aras = !FOLD && RASV != 0 && vary_a;
@@ -891,9 +955,14 @@ static inline __attribute__((always_inline)) void span_fast_core(int y, int xs, 
                 int f = (fog + dfog * h) >> 16, g;
                 f = f < 0 ? 0 : f > 256 ? 256 : f;
                 g = 256 - f;
-                for (k = 0; k < 3; k++) {
-                    cb[k] = (cb[k] * g + fogc[k] * f) >> 8;
-                    cm[k] = (cm[k] * g) >> 8;
+                if (fog_post) {
+                    fg = g;
+                    for (k = 0; k < 3; k++) fa[k] = (fogc[k] * f) >> 8;
+                } else {
+                    for (k = 0; k < 3; k++) {
+                        cb[k] = (cb[k] * g + fogc[k] * f) >> 8;
+                        cm[k] = (cm[k] * g) >> 8;
+                    }
                 }
             }
         }
@@ -948,6 +1017,12 @@ static inline __attribute__((always_inline)) void span_fast_core(int y, int xs, 
                 }
                 if (aras) a = ((a * r3) >> 8) + ak;
             }
+            if (c2u >= 0) {
+                const uint32_t p2 = t[c2u];
+                o0 += ((int)(p2 & 255) * cm2[0]) >> 8;
+                o1 += ((int)((p2 >> 8) & 255) * cm2[1]) >> 8;
+                o2 += ((int)((p2 >> 16) & 255) * cm2[2]) >> 8;
+            }
             o0 = clamp8(o0); o1 = clamp8(o1); o2 = clamp8(o2); a = clamp8(a);
 
             if (atest) {
@@ -960,6 +1035,11 @@ static inline __attribute__((always_inline)) void span_fast_core(int y, int xs, 
             }
             if (ZMODE == 2) zp[x] = (uint32_t)z;
 
+            if (fog_post) {
+                o0 = ((o0 * fg) >> 8) + fa[0];
+                o1 = ((o1 * fg) >> 8) + fa[1];
+                o2 = ((o2 * fg) >> 8) + fa[2];
+            }
             if (fog_on) {
                 int f = fog >> 16;
                 f = f < 0 ? 0 : f > 256 ? 256 : f;
@@ -1006,10 +1086,53 @@ static inline __attribute__((always_inline)) void span_fast_core(int y, int xs, 
 #define LOOSE(Z, B, FOLD) \
     case (Z) * 2 + (B): span_fast_core(y, xs, xe, Z, B, -1, FOLD ? 0 : -1, FOLD ? 0 : -1, -1, FOLD); return;
 
+/* fast_compile's result, kept by everything it reads */
+static void compile_cached(const SglDraw* d)
+{
+    typedef struct {
+        int ns, reg[4][4], state[17];
+        SglStage st[3];
+        const uint32_t* pix[3];
+        int dim[3][4];
+    } Key;
+    static __thread struct { unsigned hash; int used; Key key; __typeof__(R.f) f; } memo[128];
+    __typeof__(&memo[0]) e;
+    Key k;
+    const unsigned* w = (const unsigned*)&k;
+    unsigned h = 0, i;
+    int s;
+
+    memset(&k, 0, sizeof(k));
+    k.ns = R.ns;
+    memcpy(k.reg, d->reg, sizeof(k.reg));
+    {
+        const int state[17] = { R.depth_only, R.cmask_rgb, R.cmask_a, R.bmode, R.ztest, R.zfunc, R.zwrite, R.atest,
+                                R.acomp0, R.aref0, R.aop, R.acomp1, R.aref1, R.fog, sgl_no_fast, sgl_exact, 0 };
+        memcpy(k.state, state, sizeof(k.state));
+    }
+    for (s = 0; s < R.ns; s++) {
+        const Stage* st = &R.st[s];
+        k.st[s] = d->st[s];
+        k.pix[s] = st->pix;
+        if (st->pix) { k.dim[s][0] = st->tw; k.dim[s][1] = st->th; k.dim[s][2] = st->ws; k.dim[s][3] = st->wt; }
+    }
+    for (i = 0; i < sizeof(k) / sizeof(unsigned); i++) h = (h ^ w[i]) * 0x9E3779B1u;
+    e = &memo[(h >> 16) & 127];
+    if (e->used && e->hash == h && memcmp(&e->key, &k, sizeof(k)) == 0) {
+        R.f = e->f;
+        return;
+    }
+    fast_compile(d);
+    e->used = 1;
+    e->hash = h;
+    e->key = k;
+    e->f = R.f;
+}
+
 static void span_fast(int y, int xs, int xe)
 {
     if (R.f.fold) {
-        if (R.f.nu == 1) {
+        if (R.f.nu == 1 && !R.f.fogpost) {
             switch (R.f.variant * 2 + (R.atest != 0)) {
             TIGHT(0, 0) TIGHT(0, 1) TIGHT(1, 0) TIGHT(1, 1) TIGHT(2, 0) TIGHT(2, 1)
             }
@@ -1119,6 +1242,15 @@ KERNEL unsigned cut_ge(const uint32_t* restrict buf, int n, int ab, int am, int 
     return m;
 }
 
+/* cut_ge where the alpha is the texel's own: t is the least texel that passes */
+KERNEL unsigned cut_raw(const uint32_t* restrict buf, int n, uint32_t t)
+{
+    unsigned m = 0;
+    int i;
+    for (i = 0; i < n; i++) m |= (unsigned)(buf[i] >= t) << i;
+    return m;
+}
+
 #define PUT_ONE(BLEND) do { \
         const uint32_t p = buf[i], d = cp[i]; \
         int o0 = cb0 + (((int)(p & 255) * cm0) >> 8); \
@@ -1176,6 +1308,27 @@ KERNEL void get_plain(uint32_t* restrict buf, const Gather* g, int n)
     const int pum = g->pum, pux = g->pux, pvm = g->pvm, pvx = g->pvx, tw = g->tw, dU = g->dU, dV = g->dV;
     int U = g->U, V = g->V, i;
     for (i = 0; i < n; i++, U += dU, V += dV) buf[i] = pix[(((V >> 16) & pvm) ^ pvx) * tw + (((U >> 16) & pum) ^ pux)];
+}
+
+/* filtered: each texel a blend of the four around it */
+KERNEL void get_lin(uint32_t* restrict buf, const Gather* g, int n)
+{
+    const Stage* st = &R.st[R.f.hstage];
+    const uint32_t* pix = st->pix;
+    const int tw = st->tw, th = st->th, ws = st->ws, wt = st->wt, dU = g->dU, dV = g->dV;
+    int U = g->U, V = g->V, i;
+    for (i = 0; i < n; i++, U += dU, V += dV) buf[i] = bilinear(pix, tw, th, ws, wt, U, V);
+}
+
+/* the texels' components moved: component k from the bits at shift sh[k] */
+KERNEL void permute(uint32_t* restrict buf, int n, const int* sh)
+{
+    const int s0 = sh[0], s1 = sh[1], s2 = sh[2], s3 = sh[3];
+    int i;
+    for (i = 0; i < n; i++) {
+        const uint32_t p = buf[i];
+        buf[i] = ((p >> s0) & 255) | ((p >> s1) & 255) << 8 | ((p >> s2) & 255) << 16 | ((p >> s3) & 255) << 24;
+    }
 }
 
 /* any wrap: clamp to lo..hi, AND am, XOR xm when bit sh is set */
@@ -1359,6 +1512,10 @@ typedef struct {
     int ras[4];
     float xl, xm, yt, ym, slong, stop, sbot;
     int ys, ye;
+    /* t.step: the edges less half a pixel, 12.20. The long one and the top
+     * one at row ys, the bottom one at row ymid, its first; each with its
+     * step down a row. */
+    int fxa, fdxa, fxt, fdxt, fxb, fdxb, ymid;
 } TriRec;
 
 enum { REC_DRAW, REC_CLEAR };
@@ -1471,6 +1628,10 @@ static void rows_hot(const TriRec* q, int y0, int y1)
     int64_t crow[4] = { 0, 0, 0, 0 };
     unsigned zfail = 0, plain = 0, npx = 0, spans = 0, runs = 0, empty = 0;
     int y, k, yrow = y0;
+    /* stepped: this row's values at column xref, and its edges */
+    const int stp = T.step, sref = T.xref;
+    const int filt = (T.filt >> hs) & 1, tperm = R.f.tperm, rperm = R.f.rperm;
+    uint32_t zr = 0, ur = 0, vr = 0, fr = 0, cr[4] = { 0, 0, 0, 0 }, xaf = 0, xbf = 0, dxbf = 0;
 
     g.pix = R.f.hpix; g.um = R.f.hum; g.vm = R.f.hvm; g.tsh = R.f.hshift; g.tw = R.f.htw;
     g.dU = T.ldU; g.dV = T.ldV;
@@ -1491,44 +1652,73 @@ static void rows_hot(const TriRec* q, int y0, int y1)
             base.fadd[k] = (R.fogc[k] * f) >> 8;
         }
     }
-    if (vary_c || vary_a) {
+    if (stp) {
+        const uint32_t dy = (uint32_t)(y0 - T.yref), de = (uint32_t)(y0 - q->ys);
+        zr = (uint32_t)T.z00 + (uint32_t)T.dzy * dy;
+        if (linear) {
+            ur = (uint32_t)T.u00 + (uint32_t)T.duy * dy;
+            vr = (uint32_t)T.v00 + (uint32_t)T.dvy * dy;
+            fr = (uint32_t)T.f00 + (uint32_t)T.dfy * dy;
+        }
+        if (vary_c || vary_a)
+            for (k = 0; k < 4; k++) cr[k] = (uint32_t)T.c00[k] + (uint32_t)T.dcy[k] * dy;
+        xaf = (uint32_t)q->fxa + (uint32_t)q->fdxa * de;
+        if (y0 < q->ymid) { xbf = (uint32_t)q->fxt + (uint32_t)q->fdxt * de; dxbf = (uint32_t)q->fdxt; }
+        else { xbf = (uint32_t)q->fxb + (uint32_t)q->fdxb * (uint32_t)(y0 - q->ymid); dxbf = (uint32_t)q->fdxb; }
+    } else if (vary_c || vary_a) {
         const float px = (float)xref + 0.5f - T.x0, py = (float)y0 + 0.5f - T.y0;
         for (k = 0; k < 4; k++) crow[k] = (int64_t)((double)AT(T.c[k]) * 65536.0);
     }
 
     for (y = y0; y < y1; y++) {
         const float yc = (float)y + 0.5f;
-        float xa = q->xl + (yc - q->yt) * q->slong;
-        float xb = yc < q->ym ? q->xl + (yc - q->yt) * q->stop : q->xm + (yc - q->ym) * q->sbot;
-        float px, py, iw = 0, uw = 0, vw = 0, fw = 0;
+        float px = 0, py = 0, iw = 0, uw = 0, vw = 0, fw = 0;
         uint32_t* cp;
         uint32_t* zp = NULL;
         int xs, xe, n, x, z = 0, fog = 0;
-        if (xa > xb) { float t = xa; xa = xb; xb = t; }
-        xs = iceil(xa - 0.5f); xe = iceil(xb - 0.5f);
+        if (stp) {
+            int a, b;
+            if (y == q->ymid) { xbf = (uint32_t)q->fxb; dxbf = (uint32_t)q->fdxb; }
+            a = (int)(xaf + 0xFFFFFu) >> 20; b = (int)(xbf + 0xFFFFFu) >> 20;
+            xs = a < b ? a : b; xe = a < b ? b : a;
+        } else {
+            float xa = q->xl + (yc - q->yt) * q->slong;
+            float xb = yc < q->ym ? q->xl + (yc - q->yt) * q->stop : q->xm + (yc - q->ym) * q->sbot;
+            if (xa > xb) { float t = xa; xa = xb; xb = t; }
+            xs = iceil(xa - 0.5f); xe = iceil(xb - 0.5f);
+        }
         if (xs < R.x0) xs = R.x0;
         if (xe > R.x1) xe = R.x1;
-        if (xs >= xe) continue;
+        if (xs >= xe) goto next_row;
         n = xe - xs;
         npx += (unsigned)n;
         spans++;
-        px = (float)xs + 0.5f - T.x0; py = yc - T.y0;
+        if (!stp || !linear) { px = (float)xs + 0.5f - T.x0; py = yc - T.y0; }
         cp = tg->row0 + y * tg->stride + xs;
-        if (hz) { zp = tg->depth + y * tg->w + xs; z = (int)(AT(T.z) * SGL_ZSCALE); }
-        if (vary_c || vary_a) {
+        if (hz) {
+            zp = tg->depth + y * tg->w + xs;
+            z = stp ? (int)(zr + (uint32_t)dz * (uint32_t)(xs - sref)) : (int)(AT(T.z) * SGL_ZSCALE);
+        }
+        if (!stp && (vary_c || vary_a)) {
             for (k = 0; k < 4; k++) crow[k] += (int64_t)T.dcy[k] * (y - yrow);
             yrow = y;
         }
         x = xs;
         if (linear) {
-            g.U = f2i(AT(T.lu)); g.V = f2i(AT(T.lv));
-            if (fog_c) fog = f2i(AT(T.lf));
+            if (stp) {
+                const uint32_t dx = (uint32_t)(xs - sref);
+                g.U = (int)(ur + (uint32_t)T.ldU * dx); g.V = (int)(vr + (uint32_t)T.ldV * dx);
+                if (fog_c) fog = (int)(fr + (uint32_t)T.ldfog * dx);
+            } else {
+                g.U = f2i(AT(T.lu)); g.V = f2i(AT(T.lv));
+                if (fog_c) fog = f2i(AT(T.lf));
+            }
         } else {
             float w;
             iw = AT(T.iw); w = 1.0f / iw;
             uw = AT(T.uw[tc]); vw = AT(T.vw[tc]);
-            g.U = f2i(uw * w * tws); g.V = f2i(vw * w * ths);
-            if (fog_c) { fw = AT(T.fw); fog = f2i(fw * w * 16777216.0f); }
+            g.U = f2s(uw * w * tws); g.V = f2s(vw * w * ths);
+            if (fog_c) { fw = AT(T.fw); fog = f2s(fw * w * 16777216.0f); }
         }
 
         while (n > 0) {
@@ -1543,11 +1733,15 @@ static void rows_hot(const TriRec* q, int y0, int y1)
                 float w;
                 iw += T.iw.dx * fl; w = 1.0f / iw;
                 uw += T.uw[tc].dx * fl; vw += T.vw[tc].dx * fl;
-                nU = f2i(uw * w * tws); nV = f2i(vw * w * ths);
-                g.dU = (int)(((int64_t)(nU - g.U) * rcp16[len]) >> 16);
-                g.dV = (int)(((int64_t)(nV - g.V) * rcp16[len]) >> 16);
+                nU = f2s(uw * w * tws); nV = f2s(vw * w * ths);
+                if (len == 16) {
+                    g.dU = (nU - g.U) >> 4; g.dV = (nV - g.V) >> 4;
+                } else {
+                    g.dU = (int)(((int64_t)(nU - g.U) * rcp16[len]) >> 16);
+                    g.dV = (int)(((int64_t)(nV - g.V) * rcp16[len]) >> 16);
+                }
                 nfog = fog;
-                if (fog_c) { fw += T.fw.dx * fl; nfog = f2i(fw * w * 16777216.0f); }
+                if (fog_c) { fw += T.fw.dx * fl; nfog = f2s(fw * w * 16777216.0f); }
             }
             if (hz) {
                 m = (hz == 2 && !hcut) ? zboth(zp, z, dz, len) : ztest(zp, z, dz, len);
@@ -1556,7 +1750,9 @@ static void rows_hot(const TriRec* q, int y0, int y1)
             runs++;
             if (!m) empty++;
             if (m) {
-                if (!hgen) {
+                if (filt) {
+                    get_lin(buf, &g, len);
+                } else if (!hgen) {
                     get_mask(buf, &g, len);
                 } else {
                     /* texel positions are linear along the run: its two ends bound it */
@@ -1570,18 +1766,27 @@ static void rows_hot(const TriRec* q, int y0, int y1)
                         get_any(buf, &g, len);
                     }
                 }
+                if (tperm) permute(buf, len, R.f.tsh);
                 if (need_fold) {
                     /* the raster colour and the fog at the run's middle */
                     int c[4] = { 0, 0, 0, 0 };
                     if (vary_c || vary_a) {
                         const int off = x + (len >> 1) - xref;
-                        for (k = 0; k < 4; k++) c[k] = clamp8((int)((crow[k] + (int64_t)T.dc[k] * off) >> 16));
+                        if (stp)
+                            for (k = 0; k < 4; k++) c[k] = clamp8((int)(cr[k] + (uint32_t)T.dc[k] * (uint32_t)off) >> 16);
+                        else
+                            for (k = 0; k < 4; k++) c[k] = clamp8((int)((crow[k] + (int64_t)T.dc[k] * off) >> 16));
+                        if (rperm) {
+                            const int t0 = c[R.f.rc[0]], t1 = c[R.f.rc[1]], t2 = c[R.f.rc[2]], t3 = c[R.f.rc[3]];
+                            c[0] = t0; c[1] = t1; c[2] = t2; c[3] = t3;
+                        }
                     }
                     fold(&sh, &base, vary_c ? c : NULL, vary_a ? c[3] : -1, crasa,
                          fog_c ? ((fog >> 1) + (nfog >> 1)) >> 16 : -1);
                 }
                 if (hcut) {
-                    m &= cut_ge(buf, len, sh.ab, sh.am, aref);
+                    if (sh.ab == 0 && sh.am == 256 && aref > 0 && aref < 256) m &= cut_raw(buf, len, (uint32_t)aref << 24);
+                    else m &= cut_ge(buf, len, sh.ab, sh.am, aref);
                     if (m && hz == 2) z_put(zp, z, dz, m, len);
                 }
                 if (m) put(cp, buf, len, m, &sh);
@@ -1593,6 +1798,14 @@ static void rows_hot(const TriRec* q, int y0, int y1)
             else { g.U = nU; g.V = nV; }
             fog = nfog;
             n -= len;
+        }
+    next_row:
+        if (stp) {
+            xaf += (uint32_t)q->fdxa; xbf += dxbf;
+            zr += (uint32_t)T.dzy;
+            if (linear) { ur += (uint32_t)T.duy; vr += (uint32_t)T.dvy; fr += (uint32_t)T.dfy; }
+            if (vary_c || vary_a)
+                for (k = 0; k < 4; k++) cr[k] += (uint32_t)T.dcy[k];
         }
     }
     tl_px += npx;
@@ -1612,7 +1825,7 @@ static unsigned tri_rows(const TriRec* q, int y0, int y1)
     memcpy(R.ras, q->ras, sizeof(R.ras));
     if (y0 < q->ys) y0 = q->ys;
     if (y1 > q->ye) y1 = q->ye;
-    if (R.f.hot && !T.filt) {
+    if (R.f.hot) {
         rows_hot(q, y0, y1);
         return tl_px - px0;
     }
@@ -1704,13 +1917,14 @@ static void tri(const SglVert* v0, const SglVert* v1, const SglVert* v2)
             for (k = 0; k < 3; k++) { T.kb[k] = R.f.cb[k]; T.km[k] = R.f.cm[k]; }
             if (T.flat && R.f.cras)
                 for (k = 0; k < 3; k++) {
-                    int r = R.ras[R.f.crasa ? 3 : k];
+                    int r = R.ras[R.f.rperm ? R.f.rc[k] : R.f.crasa ? 3 : k];
                     r += r >> 7;
                     T.kb[k] = (T.kb[k] * r) >> 8;
                     T.km[k] = (T.km[k] * r) >> 8;
                 }
             if (T.flat && R.f.aras) {
-                int r = R.ras[3] + (R.ras[3] >> 7);
+                int r = R.ras[R.f.rperm ? R.f.rc[3] : 3];
+                r += r >> 7;
                 T.kab = (T.kab * r) >> 8;
                 T.kam = (T.kam * r) >> 8;
             }
@@ -1789,6 +2003,10 @@ static void tri(const SglVert* v0, const SglVert* v1, const SglVert* v2)
                 }
                 fa = (v0->fog + v1->fog + v2->fog) * (256.0f / 3.0f);
                 T.sfog = fa < 0.0f ? 0 : fa > 256.0f ? 256 : (int)fa;
+                if (R.f.rperm && !T.flat) {
+                    const int t0 = T.sc[R.f.rc[0]], t1 = T.sc[R.f.rc[1]], t2 = T.sc[R.f.rc[2]], t3 = T.sc[R.f.rc[3]];
+                    T.sc[0] = t0; T.sc[1] = t1; T.sc[2] = t2; T.sc[3] = t3;
+                }
                 T.steady_c = !T.flat && cs <= STEADY;
                 T.steady_f = R.fog && (fmx - fmn) * 256.0f <= STEADY;
                 if (!T.flat)
@@ -1804,6 +2022,34 @@ static void tri(const SglVert* v0, const SglVert* v1, const SglVert* v2)
                     T.ldfog = f2i(T.lf.dx);
                 }
             }
+            /* The stepped form, for a triangle whose values and steps all
+             * fit 32 bits; the edges are checked where they are recorded. */
+            T.step = 0;
+            if (!sgl_oldrows) {
+                const float px = (float)(int)T.x0 + 0.5f - T.x0, py = (float)(int)T.y0 + 0.5f - T.y0;
+                int ok = fabsf(T.z.dx) < 0.5f && fabsf(T.z.dy) < 0.5f;
+#define FITS(pl, lim) (fabsf(AT(pl)) < (lim) && fabsf((pl).dx) < (lim) && fabsf((pl).dy) < (lim))
+                T.xref = (int)T.x0; T.yref = (int)T.y0;
+                if (!T.flat)
+                    for (k = 0; k < 4; k++) ok = ok && FITS(T.c[k], 16000.0f);
+                if (T.linear) {
+                    ok = ok && FITS(T.lu, 1.0e9f) && FITS(T.lv, 1.0e9f);
+                    if (R.fog) ok = ok && FITS(T.lf, 1.0e9f);
+                }
+#undef FITS
+                if (ok) {
+                    T.step = 1;
+                    T.z00 = (int)(AT(T.z) * SGL_ZSCALE); T.dzy = (int)(T.z.dy * SGL_ZSCALE);
+                    if (!T.flat)
+                        for (k = 0; k < 4; k++) T.c00[k] = (int)(AT(T.c[k]) * 65536.0f);
+                    T.u00 = T.v00 = T.duy = T.dvy = T.f00 = T.dfy = 0;
+                    if (T.linear) {
+                        T.u00 = (int)AT(T.lu); T.duy = (int)T.lu.dy;
+                        T.v00 = (int)AT(T.lv); T.dvy = (int)T.lv.dy;
+                        if (R.fog) { T.f00 = (int)AT(T.lf); T.dfy = (int)T.lf.dy; }
+                    }
+                }
+            }
         }
     }
 #undef PLANE
@@ -1811,13 +2057,29 @@ static void tri(const SglVert* v0, const SglVert* v1, const SglVert* v2)
     sgl_stat_tris++;
     {
         TriRec* q = rec_tri();
-        q->t = T;
         memcpy(q->ras, R.ras, sizeof(q->ras));
         q->xl = sx[i0]; q->xm = sx[i1]; q->yt = yt; q->ym = ym;
         q->slong = yb > yt ? (sx[i2] - sx[i0]) / (yb - yt) : 0.0f;
         q->stop = ym > yt ? (sx[i1] - sx[i0]) / (ym - yt) : 0.0f;
         q->sbot = yb > ym ? (sx[i2] - sx[i1]) / (yb - ym) : 0.0f;
         q->ys = ys; q->ye = ye;
+        if (R.f.hot && T.step) {
+            /* 12.20 holds an edge inside +-2048 pixels; the steps wrap */
+            if (fabsf(q->slong) < 1000.0f && fabsf(q->stop) < 1000.0f && fabsf(q->sbot) < 1000.0f &&
+                fabsf(sx[0]) < 1500.0f && fabsf(sx[1]) < 1500.0f && fabsf(sx[2]) < 1500.0f) {
+                const float fy = (float)ys + 0.5f - yt;
+                q->ymid = iceil(ym - 0.5f);
+                q->fxa = (int)((q->xl + fy * q->slong - 0.5f) * 1048576.0f);
+                q->fdxa = (int)(q->slong * 1048576.0f);
+                q->fxt = (int)((q->xl + fy * q->stop - 0.5f) * 1048576.0f);
+                q->fdxt = (int)(q->stop * 1048576.0f);
+                q->fxb = (int)((q->xm + ((float)q->ymid + 0.5f - ym) * q->sbot - 0.5f) * 1048576.0f);
+                q->fdxb = (int)(q->sbot * 1048576.0f);
+            } else {
+                T.step = 0;
+            }
+        }
+        q->t = T;
     }
 }
 

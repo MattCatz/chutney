@@ -67,6 +67,7 @@ static Uint64 stat_ticks;
 static unsigned stat_frames;
 static Uint32 stat_start;
 static unsigned stat_reports;
+static unsigned stat_direct, stat_via_gl;   /* GX draws from softgl_gx_flush, and through glDraw* */
 
 SDL_GLContext softgl_create_context(SDL_Window* win)
 {
@@ -81,6 +82,7 @@ SDL_GLContext softgl_create_context(SDL_Window* win)
     sgl_no_fast = getenv("PC_SOFT_NOFAST") != NULL;
     sgl_exact = getenv("PC_SOFT_EXACT") != NULL;
     sgl_onecore = getenv("PC_SOFT_ONECORE") != NULL;
+    sgl_oldrows = getenv("PC_SOFT_OLDROWS") != NULL;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
     ren = SDL_CreateRenderer(win, -1, 0);
     if (!ren) return NULL;
@@ -238,10 +240,13 @@ void softgl_swap_window(SDL_Window* win)
         Uint32 now = SDL_GetTicks();
         double f = 1000.0 / (double)SDL_GetPerformanceFrequency() / 60.0;
         pthread_mutex_lock(&sgl_stat_mu);
-        fprintf(stderr, "[softgl] %.1f fps, per frame: %.2f ms record, %.2f + %.2f ms raster, %u tris, %u px\n",
+        fprintf(stderr, "[softgl] %.1f fps, per frame: %.2f ms record, %.2f + %.2f ms raster, %u tris, %u px, "
+                "%u draws direct, %u through GL\n",
                 60000.0 / (double)(now - stat_start + 1), (double)stat_ticks * f,
-                (double)sgl_stat_ns[0] / 60e6, (double)sgl_stat_ns[1] / 60e6, sgl_stat_tris / 60, sgl_stat_pixels / 60);
+                (double)sgl_stat_ns[0] / 60e6, (double)sgl_stat_ns[1] / 60e6, sgl_stat_tris / 60, sgl_stat_pixels / 60,
+                stat_direct / 60, stat_via_gl / 60);
         sgl_stat_tris = sgl_stat_pixels = 0;
+        stat_direct = stat_via_gl = 0;
         sgl_stat_ns[0] = sgl_stat_ns[1] = 0;
         pthread_mutex_unlock(&sgl_stat_mu);
         stat_start = now;
@@ -849,6 +854,7 @@ static void draw(GLenum mode, int first, int count, int indexed)
             if (!eb->data || (size_t)count * 2 > eb->size) return;
             idx = (const GLushort*)eb->data;
         }
+        stat_via_gl++;
         sgl_gx_draw(&tg, &gs, mode, g_gx.current_vertex_idx, idx, count);
     } else if (!indexed) {
         draw_2d(&tg, p, mode, first, count);
@@ -858,6 +864,64 @@ static void draw(GLenum mode, int first, int count, int indexed)
 }
 
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) { draw(mode, first, count, 0); }
+
+/* GX's depth, mask, cull and blend settings, as the GL state the port's
+ * glEnable/glDepthFunc/glBlendFunc calls would leave. */
+static void gx_state(void)
+{
+    static const int zf[8] = { GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS };
+    static const int bs[8] = { GL_ZERO, GL_ONE, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA,
+                               GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA };
+    static const int bd[8] = { GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA,
+                               GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA };
+    unsigned f = (unsigned)g_gx.z_compare_func, src = (unsigned)g_gx.blend_src, dst = (unsigned)g_gx.blend_dst;
+
+    gs.ztest = g_gx.z_compare_enable != 0;
+    if (gs.ztest) gs.zfunc = f < 8 ? zf[f] : GL_LEQUAL;
+    gs.zmask = g_gx.z_update_enable != 0;
+    gs.cmask_rgb = g_gx.color_update_enable != 0;
+    gs.cmask_a = g_gx.alpha_update_enable != 0;
+    gs.cull = g_gx.cull_mode != 0;   /* GX_CULL_NONE, FRONT, BACK, ALL */
+    if (gs.cull) gs.cull_face = g_gx.cull_mode == 1 ? GL_FRONT : g_gx.cull_mode == 2 ? GL_BACK : GL_FRONT_AND_BACK;
+    gs.blend = g_gx.blend_mode == 1 || g_gx.blend_mode == 3;   /* GX_BM_BLEND, GX_BM_SUBTRACT */
+    gs.beq = GL_FUNC_ADD;
+    if (g_gx.blend_mode == 3) {
+        gs.beq = GL_FUNC_REVERSE_SUBTRACT;
+        gs.bsrc = gs.bdst = GL_ONE;
+    } else if (g_gx.blend_mode == 1) {
+        gs.bsrc = src < 8 ? bs[src] : GL_ONE;
+        gs.bdst = dst < 8 ? bd[dst] : GL_ZERO;
+        /* the EFB's alpha is not GL's: destination alpha stands for the source's */
+        if (src == 6 && dst == 7) { gs.bsrc = GL_SRC_ALPHA; gs.bdst = GL_ONE_MINUS_SRC_ALPHA; }
+    }
+}
+
+/* pc_gx_flush_vertices' draw: count vertices in g_gx.vertex_buffer under
+ * g_gx's state. quad_idx turns each four vertices into two triangles. */
+void softgl_gx_flush(int prim, int count, const unsigned short* quad_idx)
+{
+    SglTarget tg;
+    Uint64 t0 = 0;
+    GLenum mode;
+    switch (prim) {
+    case 0x98: mode = GL_TRIANGLE_STRIP; break;
+    case 0xA0: mode = GL_TRIANGLE_FAN; break;
+    case 0xA8: mode = GL_LINES; break;
+    case 0xB0: mode = GL_LINE_STRIP; break;
+    case 0xB8: mode = GL_POINTS; break;
+    default: mode = GL_TRIANGLES; break;
+    }
+    gx_state();
+    if (draw_fbo) sync_all();
+    if (!get_target(draw_fbo, 1, &tg)) return;
+    if (stats) t0 = SDL_GetPerformanceCounter();
+    stat_direct++;
+    if (prim == 0x80) sgl_gx_draw(&tg, &gs, GL_TRIANGLES, count, quad_idx, count / 4 * 6);   /* GX_QUADS */
+    else sgl_gx_draw(&tg, &gs, mode, count, NULL, count);
+    gs.beq = GL_FUNC_ADD;
+    if (stats) stat_ticks += SDL_GetPerformanceCounter() - t0;
+    if (draw_fbo) sgl_flush();
+}
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices)
 {

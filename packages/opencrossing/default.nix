@@ -23,6 +23,8 @@ stdenv.mkDerivation {
     ./disc-path.patch
     # Menu pauses the game and its sound under a Resume / Quit game sheet
     ./menu-pause.patch
+    # GX draws reach the rasteriser without passing through the gl* names
+    ./gx-direct.patch
   ];
   postPatch = ''
     cp -r ${./soft} pc/soft

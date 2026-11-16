@@ -89,7 +89,7 @@ const SglTex* sgl_tex(GLuint id);
 extern unsigned sgl_stat_tris, sgl_stat_pixels, sgl_stat_zfail;
 extern uint64_t sgl_stat_ns[2];   /* time in bands: the calling thread, the second */
 extern pthread_mutex_t sgl_stat_mu;   /* guards the sgl_stat_ counters while a frame is in flight */
-extern int sgl_census_on, sgl_no_fast, sgl_exact, sgl_onecore;
+extern int sgl_census_on, sgl_no_fast, sgl_exact, sgl_onecore, sgl_oldrows;
 void sgl_census_report(unsigned frames);
 
 #endif
