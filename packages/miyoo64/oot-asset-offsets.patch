@@ -1,0 +1,53 @@
+--- a/tools/assets/extract/extase/__init__.py
++++ b/tools/assets/extract/extase/__init__.py
+@@ -744,6 +744,12 @@
+                         "#endif\n",
+                     )
+                 )
++
++        # Each symbol's offset in the ROM file, for layouts built from native
++        # objects (the handheld asset packer): a compiler may align them differently.
++        with self.source_c_path.with_suffix(".offsets").open("w") as o:
++            for resource in self._resources:
++                o.write(f"{resource.symbol_name} 0x{resource.range_start:06X}\n")
+ 
+     def str_report(self):
+         return "\n".join(
+--- a/tools/psp_port_asset_segments.py
++++ b/tools/psp_port_asset_segments.py
+@@ -276,6 +276,7 @@
+         self.global_symbol_values: dict[str, int] = {}
+         self._load_xml_offsets()
+         self._discover_native_objects()
++        self._load_extracted_offsets()
+         self.global_symbol_values.update(RUNTIME_SYMBOL_SENTINELS)
+         self._infer_section_relative_offsets()
+         self._infer_source_order_offsets()
+@@ -396,7 +397,27 @@
+                 f"assets/misc/{segment_name}/*.o",
+                 f"extracted/{self.version}/assets/misc/{segment_name}/*.o",
+             )
++
++    def _load_extracted_offsets(self) -> None:
++        # The extractor's offset of every symbol it wrote (<source>.offsets). Inferring
++        # them from the native objects goes wrong where the compiler aligns a symbol
++        # more than the N64 did (GCC 12+ raises arrays to 8 bytes at -O2).
++        for segment_name, paths in self.segment_object_paths.items():
++            offsets = self.xml_symbol_offsets.setdefault(segment_name, {})
+ 
++            for path in paths:
++                source = self._source_path_for_object(path)
++                if source is None:
++                    continue
++
++                listing = source.with_suffix(".offsets")
++                if not listing.is_file():
++                    continue
++
++                for line in listing.read_text().splitlines():
++                    name, offset = line.split()
++                    offsets.setdefault(name, int(offset, 0))
++
+     def _load_object(self, path: Path) -> ElfObject:
+         obj = self.elf_cache.get(path)
+ 

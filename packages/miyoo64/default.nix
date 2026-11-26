@@ -16,4 +16,6 @@ in
   inherit torch;
   mario-kart-64 = callPackage ./mario-kart-64.nix { inherit src torch; };
   mario-kart-64-dbg = callPackage ./mario-kart-64.nix { inherit src torch; debugInfo = true; };
+  ocarina-of-time = callPackage ./ocarina-of-time.nix { };
+  ocarina-of-time-ubsan = callPackage ./ocarina-of-time.nix { ubsan = true; };
 }
